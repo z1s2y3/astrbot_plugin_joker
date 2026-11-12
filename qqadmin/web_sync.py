@@ -254,6 +254,7 @@ _DEFAULT_DATABASE_SNAPSHOT_RETRY_SECONDS = 30
 # failure. Retrying it every 30 seconds only floods logs until activation.
 _INACTIVE_GAME_CARD_RETRY_SECONDS = 300
 _MAX_PORTAL_ERROR_BODY_BYTES = 64 * 1024
+_MAX_MESSAGE_CACHE_UPLOAD_BYTES = 768 * 1024
 _DEFAULT_REPLY_IMAGE_DOWNLOAD_CONCURRENCY = 4
 _DEFAULT_REPLY_IMAGE_RETRY_SECONDS = 300
 _DATABASE_SNAPSHOT_PENDING_FILE = "database_snapshot_upload_pending.json"
@@ -283,6 +284,9 @@ _HEARTBEAT_TIMEOUT_SECONDS = 8.0
 # before the FastAPI application sees the request, so it is not a card or
 # portal-binding association error.
 _SYNC_ERROR_MESSAGES = {
+    "http_status_413": (
+        "同步内容超过外部反向代理限制；请更新 Windows 插件，新的版本会自动拆分聊天记录上传。"
+    ),
     "http_status_525": (
         "CDN/代理无法与 Linux 源站完成 TLS 握手；不是卡密、令牌或群关联问题。"
         "请检查源站 443 证书、SNI/Host、反向代理和 CDN 源站 HTTPS 设置。"
@@ -933,7 +937,10 @@ def _message_cache_projection(raw: object) -> dict[str, Any] | None:
                 for item in media_items
                 if str(item.get("kind", "")).lower() != "image"
             ][: max(0, 8 - len(archived))]
-            media_urls = [str(item.get("url", "")) for item in archived]
+            # ``media_items`` already carries the archived data URL. Keeping
+            # it in the legacy URL list would send the same Base64 image a
+            # second time and can exceed a CDN request-size limit.
+            media_urls = []
     except Exception:
         pass
     return {
@@ -974,6 +981,73 @@ def _message_cache_projection(raw: object) -> dict[str, Any] | None:
         "forward_count": sum(1 for kind in segment_types if kind in {"forward", "node"}),
         "message_types": ",".join(sorted(set(segment_types)))[:120],
     }
+
+
+def _json_payload_size(payload: dict[str, Any]) -> int:
+    """Return encoded request size before it reaches an external proxy."""
+
+    try:
+        return len(
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        )
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return _MAX_MESSAGE_CACHE_UPLOAD_BYTES + 1
+
+
+def _compact_message_cache_media(row: dict[str, Any]) -> dict[str, Any]:
+    """Drop only embedded previews when one message cannot fit in a request."""
+
+    compact = dict(row)
+    media_items = compact.get("media_items", [])
+    if isinstance(media_items, list):
+        compact["media_items"] = [
+            item
+            for item in media_items
+            if isinstance(item, dict)
+            and not str(item.get("url", "") or "").startswith("data:image/")
+        ]
+    media_urls = compact.get("media_urls", [])
+    if isinstance(media_urls, list):
+        compact["media_urls"] = [
+            str(url)
+            for url in media_urls
+            if not str(url or "").startswith("data:image/")
+        ]
+    return compact
+
+
+def _message_cache_upload_payloads(
+    base_payload: dict[str, Any], rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Split cache rows by encoded bytes, not just row count.
+
+    A normal image archive is harmless by itself but Base64 expands it by a
+    third. A hundred such rows previously travelled in one request and could
+    be rejected by a CDN before Linux or Nginx saw it.
+    """
+
+    payloads: list[dict[str, Any]] = []
+    current_rows: list[dict[str, Any]] = []
+    for raw_row in rows:
+        if not isinstance(raw_row, dict):
+            continue
+        row = raw_row
+        candidate = {**base_payload, "messages": current_rows + [row]}
+        if current_rows and _json_payload_size(candidate) > _MAX_MESSAGE_CACHE_UPLOAD_BYTES:
+            payloads.append({**base_payload, "messages": current_rows})
+            current_rows = []
+            candidate = {**base_payload, "messages": [row]}
+        if _json_payload_size(candidate) > _MAX_MESSAGE_CACHE_UPLOAD_BYTES:
+            row = _compact_message_cache_media(row)
+        current_rows.append(row)
+    if current_rows or not rows:
+        payloads.append({**base_payload, "messages": current_rows})
+    return payloads
 
 
 def build_runtime_summary(group_id: str) -> dict[str, Any]:
@@ -1488,28 +1562,17 @@ def build_runtime_summary(group_id: str) -> dict[str, Any]:
     except Exception:
         logger.debug("Unable to build Windows recall runtime summary", exc_info=True)
 
-    try:
-        from .message_cache import get_cached_messages
-
-        records: list[dict[str, Any]] = []
-        # Keep a bounded, useful history for the portal.  The old 50-record
-        # projection meant a busy group could lose a member's messages before
-        # an administrator had time to inspect them.  Records remain compact
-        # summaries; media bytes and Windows-local paths are never uploaded.
-        raw_records = get_cached_messages(str(group_id), limit=None)
-        if isinstance(raw_records, list):
-            for raw in raw_records:
-                projected = _message_cache_projection(raw)
-                if projected is not None:
-                    records.append(projected)
-        summary["message_cache"] = {
-            "available": True,
-            "source": "windows_local_cache",
-            "count": len(records),
-            "records": records,
-        }
-    except Exception:
-        logger.debug("Unable to build Windows message-cache runtime summary", exc_info=True)
+    # Chat history has its own incrementally uploaded endpoint.  Including
+    # the entire local cache in every configuration heartbeat duplicates image
+    # previews, makes a busy group slow, and can exceed a CDN body-size limit.
+    # The server preserves previously received message rows when this empty
+    # heartbeat panel arrives; startup reconciliation and new messages use
+    # ``upload_message_cache`` below to carry history in byte-sized batches.
+    summary["message_cache"] = {
+        "available": True,
+        "source": "windows_incremental_sync",
+        "records": [],
+    }
     try:
         from .audit import get_operation_logs
 
@@ -2575,34 +2638,35 @@ class PortalSyncClient:
         # stale count instead of leaving the page stuck at an old number.
         if not rows and not has_completed_member:
             return {"status": "ok", "stored_count": 0, "unchanged": True}
-        payload = {
+        base_payload = {
             "client_id": self.client_id,
             "group_id": normalized_group,
-            "messages": rows,
         }
         if has_completed_member:
-            payload["complete_user_id"] = normalized_complete_user
+            base_payload["complete_user_id"] = normalized_complete_user
             try:
-                payload["complete_count"] = max(0, min(5000, int(complete_count or 0)))
+                base_payload["complete_count"] = max(0, min(5000, int(complete_count or 0)))
             except (TypeError, ValueError, OverflowError):
-                payload["complete_count"] = 0
+                base_payload["complete_count"] = 0
         if is_private:
-            payload["scope_type"] = "private"
-            payload["scope_id"] = str(
+            base_payload["scope_type"] = "private"
+            base_payload["scope_id"] = str(
                 private_rows[0].get("private_user_id")
                 or private_rows[0].get("user_id")
                 or ""
             )[:32]
-        result = await self._post_json(
-            "/api/sync/v1/message-cache",
-            payload,
-            httpx.Timeout(8.0, connect=3.0),
-            client_kind="message_cache",
-        )
-        if str(result.get("status", "")).strip().lower() != "ok":
-            raise _PortalSyncProtocolError(
-                str(result.get("code", "message_cache_rejected"))
+        result: dict[str, Any] = {"status": "ok", "stored_count": 0}
+        for payload in _message_cache_upload_payloads(base_payload, rows):
+            result = await self._post_json(
+                "/api/sync/v1/message-cache",
+                payload,
+                httpx.Timeout(8.0, connect=3.0),
+                client_kind="message_cache",
             )
+            if str(result.get("status", "")).strip().lower() != "ok":
+                raise _PortalSyncProtocolError(
+                    str(result.get("code", "message_cache_rejected"))
+                )
         return result
 
     async def fetch_reply_asset(

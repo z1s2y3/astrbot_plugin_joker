@@ -10,6 +10,15 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.465",
+        "date": "2026-11-12",
+        "title": "修复网页同步 413",
+        "items": (
+            "聊天记录媒体不再随常规心跳重复上传。",
+            "消息图片和表情按请求大小自动分包，避免 CDN 或反向代理拒绝大请求。",
+        ),
+    },
+    {
         "version": "1.11.464",
         "date": "2026-11-12",
         "title": "修复聊天表情包显示",
