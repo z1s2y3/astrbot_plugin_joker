@@ -309,7 +309,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "SCUM 查询与 QQ 群管插件", "1.11.474")
+@register("astrbot_plugin_joker", "Joker", "SCUM 查询与 QQ 群管插件", "1.11.475")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3700,7 +3700,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.474")
+        logger.debug("Joker 插件初始化完成，版本 1.11.475")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -26009,7 +26009,8 @@ class MyPlugin(Star):
                 yield self._yield_plain(
                     event,
                     "用法：/设置艾特禁言 @触发对象 @禁言对象 5m；"
-                    "单人格式 /设置艾特禁言 @目标 5m（有人艾特目标时禁言发言人）。",
+                    "单人格式 /设置艾特禁言 @目标 5m（有人艾特目标时禁言发言人）。"
+                    "时长使用 30s、5m 或 3d。",
                 )
                 return
             if command.startswith("取消"):
@@ -26021,7 +26022,7 @@ class MyPlugin(Star):
                 tokens = duration_text.split()
                 duration = next((self._parse_duration_token(token) for token in tokens if self._parse_duration_token(token)), 0)
                 if not duration:
-                    yield self._yield_plain(event, "请填写禁言时长，例如 30s、5m；裸数字按分钟计算。")
+                    yield self._yield_plain(event, "请填写禁言时长，例如 30s、5m、3d；裸数字按分钟计算。")
                     return
                 rules[rule_key] = duration
         value = self._format_mention_mute_rules(rules)
@@ -29612,11 +29613,12 @@ class MyPlugin(Star):
 
         enabled = mute_detail.get("enabled", self.qqadmin_enable_mute)
         help_text = f"""禁言系统｜{'开'if enabled else '关'}｜默认 {mute_settings.get('duration', mute_detail.get('duration', 300))}秒
-/禁言 @用户 [时长] [理由]　/解除禁言 @用户
+/禁言 @用户 [时长: 30s/5m/3d] [理由]　/解除禁言 @用户
 /全体禁言　/全体解禁　/查看禁言列表
 /开启禁言　/关闭禁言　/设置禁言时长 秒数
 /设置艾特禁言 @用户 5m（艾特该用户时禁言发言人）
-/设置艾特禁言 @触发对象 @禁言对象 5m　/取消艾特禁言 @用户　/查看艾特禁言"""
+/设置艾特禁言 @触发对象 @禁言对象 5m　/取消艾特禁言 @用户　/查看艾特禁言
+时长格式：30s（秒）、5m（分钟）、3d（天）"""
 
         yield self._yield_plain(event,help_text)
 
@@ -30639,14 +30641,18 @@ class MyPlugin(Star):
 
     @staticmethod
     def _parse_duration_token(value: object) -> int:
-        """Parse command duration: bare numbers mean minutes, suffixes are seconds/minutes."""
+        """Parse command duration: bare numbers mean minutes; use s/m/d explicitly."""
         token = str(value or "").strip().lower()
-        match = re.fullmatch(r"(\d+)(s|秒|m|分)?", token)
+        match = re.fullmatch(r"(\d+)(s|m|d)?", token)
         if not match:
             return 0
         amount = int(match.group(1))
         unit = match.group(2) or "m"
-        seconds = amount if unit in {"s", "秒"} else amount * 60
+        seconds = amount
+        if unit == "m":
+            seconds *= 60
+        elif unit == "d":
+            seconds *= 86_400
         return max(1, min(seconds, 2_592_000))
 
     def _parse_user_id(self, message: str, command_prefixes: list[str]) -> str | None:
@@ -30738,24 +30744,12 @@ class MyPlugin(Star):
             if user_id is None:
                 user_id = part
             elif duration == 0:
-                if part.lower().endswith("s"):
-                    try:
-                        duration = int(part[:-1])
-                    except ValueError:
-                        reason = "".join(parts[i:])
-                        break
-                elif part.lower().endswith("m"):
-                    try:
-                        duration = int(part[:-1]) * 60
-                    except ValueError:
-                        reason = "".join(parts[i:])
-                        break
-                else:
-                    try:
-                        duration = int(part) * 60
-                    except ValueError:
-                        reason = "".join(parts[i:])
-                        break
+                parsed_duration = self._parse_duration_token(part)
+                if parsed_duration:
+                    duration = parsed_duration
+                    continue
+                reason = " ".join(parts[i:])
+                break
             else:
                 reason = "".join(parts[i:])
                 break
@@ -30792,7 +30786,7 @@ class MyPlugin(Star):
         
         if not user_id:
             logger.warning("[禁言] 未找到用户ID")
-            msg = "用法: /禁言 @用户 [时长] [理由]\n时长单位: 分钟(默认), 秒(5s表示5秒)"
+            msg = "用法: /禁言 @用户 [时长] [理由]\n时长格式: 30s(秒)、5m(分钟)、3d(天)；不带单位默认分钟"
             self._log_send(event, msg, "禁言命令")
             yield self._yield_plain(event,msg)
             return

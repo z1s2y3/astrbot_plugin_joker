@@ -10,6 +10,15 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.475",
+        "date": "2026-11-17",
+        "title": "禁言时长格式统一",
+        "items": (
+            "禁言和艾特禁言支持 30s、5m、3d 三种时长格式。",
+            "不带单位的数字继续按分钟处理。",
+        ),
+    },
+    {
         "version": "1.11.474",
         "date": "2026-11-17",
         "title": "禁言执行修复",
