@@ -610,7 +610,7 @@ def get_default_feature_config():
             "member_name_prefix_include_admins": True,
             "member_names": [],
             "auto_member_title": False,
-            "member_titles": ["*=群成员"],
+            "member_titles": [],
         },
         "keyword_filter": {
             "enabled": False,

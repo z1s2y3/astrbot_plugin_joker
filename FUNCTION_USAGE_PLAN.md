@@ -12,7 +12,7 @@
 
 | 控制点 | 当前实现 | 策划要求 |
 | --- | --- | --- |
-| 群消息最终发送 | `qqadmin/send_guard.py` 的 `can_send_group_message()` 要求 `features.power_status == "on"`；配置读取失败时拒绝发送 | 保持“默认拒绝”，所有新发送入口必须复用此函数或等价的统一服务 |
+| 群消息最终发送 | `qqadmin/send_guard.py` 的 `can_send_group_message()` 只把明确的 `features.power_status = "off"` 视为关机；旧配置缺少该字段时按历史默认开机，配置读取失败仍拒绝发送 | 所有新发送入口必须复用此函数或等价的统一服务 |
 | 授权判断 | 仅当 `auth.enable_auth=true` 时检查 `is_group_authorized()`；该开关默认值为 `false` | 生产群若要求“未授权绝不发言”，必须启用严格授权策略，不能把关闭授权系统当作普通运行模式 |
 | 常规群命令 | `handle_message()` 对非授权命令执行授权门禁，对非开关机命令执行开机门禁，并用 `stop_event()` 阻断后续处理 | 将此判断前置为确定的事件预处理器；不能依赖多个装饰器的注册顺序 |
 | 框架回复和直接发送 | `_yield_plain()`、`_yield_chain()`、`_send_plain()`、`_send_chain()`、`_send_group_msg()`、`_send_group_msg_with_id()` 与 `qqadmin/api_client.py` 已接入群消息门禁 | 继续保留“发送瞬间复检”，延迟欢迎、定时任务和重试任务不得只在创建时检查 |

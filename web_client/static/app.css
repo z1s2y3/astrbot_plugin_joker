@@ -680,6 +680,16 @@ th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spa
 .sync-diagnostic { display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-subtle); color: var(--muted); font-size: 12px; line-height: 1.5; }
 .sync-diagnostic strong { flex: 0 0 auto; color: var(--text-soft); }
 .sync-diagnostic span { min-width: 0; overflow-wrap: anywhere; }
+.execution-binding-list { display: grid; gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.execution-binding-heading { display: grid; gap: 3px; }
+.execution-binding-heading strong { color: var(--text-soft); font-size: 13px; }
+.execution-binding-heading small { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.execution-binding-item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 9px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-subtle); }
+.execution-binding-item > strong { min-width: 0; color: var(--text-soft); font-size: 13px; overflow-wrap: anywhere; }
+.execution-binding-item > small { grid-column: 2; min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.execution-binding-state { align-self: start; min-width: 34px; padding: 2px 6px; border-radius: 999px; font-size: 11px; line-height: 1.4; text-align: center; }
+.execution-binding-state.online { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
+.execution-binding-state.offline { color: var(--muted); background: var(--surface-raised); }
 .integration-status-panel { margin-top: 18px; }
 .integration-status-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .integration-status-item { display: grid; gap: 5px; min-width: 0; padding: 13px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-subtle); }

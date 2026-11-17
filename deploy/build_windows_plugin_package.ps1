@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.465",
+    [string]$Version = "1.11.474",
     [string]$ArchiveSuffix = "windows-plugin",
     [switch]$PreservePreviousReleases
 )
@@ -81,6 +81,7 @@ try {
             "astrbot_plugin_joker/metadata.yaml",
             "astrbot_plugin_joker/qqadmin/im3_socketio_client.py",
             "astrbot_plugin_joker/web_client/__init__.py",
+            "astrbot_plugin_joker/web_client/control_websocket.py",
             "astrbot_plugin_joker/web_client/feature_schema.py",
             "astrbot_plugin_joker/web_client/sync_projection.py"
         )

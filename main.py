@@ -309,7 +309,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "SCUM 查询与 QQ 群管插件", "1.11.446")
+@register("astrbot_plugin_joker", "Joker", "SCUM 查询与 QQ 群管插件", "1.11.474")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -1138,6 +1138,34 @@ class MyPlugin(Star):
                         continue
         except Exception:
             pass
+        explicit_priorities = self._group_bot_priority_map(str(group_id))
+        explicit_accounts = {
+            account: priority
+            for account, priority in explicit_priorities.items()
+            if account != "*"
+        }
+        if explicit_accounts:
+            configured_winner = max(
+                explicit_accounts.items(),
+                key=lambda item: (int(item[1]), -int(item[0])),
+            )[0]
+            member_clients = [
+                candidate
+                for candidate in member_clients
+                if self._client_account_id(candidate) == configured_winner
+            ]
+            if not member_clients:
+                # The full web revision is delivered to every bound Windows
+                # endpoint. Only the endpoint hosting the configured QQ
+                # account may execute one-shot moderation requests; other
+                # endpoints still ACK the revision but leave the action for
+                # the selected endpoint instead of duplicating it.
+                logger.info(
+                    "网页群成员操作等待优先机器人 group=%s account=%s",
+                    group_id,
+                    configured_winner,
+                )
+                return []
         unique_actions: list[dict] = []
         seen_action_keys: set[tuple[str, str, str, str]] = set()
         action_claims = getattr(self, "_portal_member_action_claims", None)
@@ -3663,8 +3691,7 @@ class MyPlugin(Star):
         # group events with a stale or missing ``self_id``.  Cache the login
         # account used by the connected client so moderation never handles
         # the bot's own messages.
-        self._bot_self_id_cache = ""
-        self._bot_self_id_cache_checked_at = 0.0
+        self._bot_self_id_cache = {}
         self._bot_self_id_cache_ttl = 300
         # QQ/NapCat may echo a sent JSON/music card as a new group event. Keep
         # a short content-level claim so the echo cannot trigger another card
@@ -3673,7 +3700,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.446")
+        logger.debug("Joker 插件初始化完成，版本 1.11.474")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -4153,7 +4180,7 @@ class MyPlugin(Star):
         group_data = get_group_data(group_id, "features", {})
 
         # 开机状态限制所有人，主人也不能在关机群触发文转图。
-        power_status = group_data.get("power_status", "")
+        power_status = str(group_data.get("power_status") or "on").strip().lower()
         if power_status != "on":
             return False
         
@@ -4373,8 +4400,9 @@ class MyPlugin(Star):
 
         from .qqadmin.group_config import get_group_data
         features = get_group_data(group_id, "features", {})
-        power_status = features.get("power_status", "")
-        # Only an explicit on state is active; missing state fails closed.
+        # Legacy group snapshots may not contain the runtime power flag.  Keep
+        # their historical behavior and only stop an explicit off state.
+        power_status = str(features.get("power_status") or "on").strip().lower()
         return power_status == "on"
 
     def _can_send_group_message(self, group_id: str) -> bool:
@@ -4394,7 +4422,10 @@ class MyPlugin(Star):
         from .qqadmin.group_config import get_group_data
 
         features = get_group_data(normalized_group_id, "features", {})
-        if not isinstance(features, dict) or features.get("power_status") != "on":
+        if not isinstance(features, dict):
+            return "power_off"
+        power_status = str(features.get("power_status") or "on").strip().lower()
+        if power_status != "on":
             return "power_off"
         if self.enable_auth and not is_group_authorized(normalized_group_id):
             return "unauthorized"
@@ -4687,6 +4718,7 @@ class MyPlugin(Star):
             portal_action_callback=self._apply_portal_member_actions,
             local_group_ids_callback=self._get_portal_sync_local_group_ids,
             execution_control_callback=self._apply_portal_execution_control,
+            runtime_bot_accounts_callback=self._get_portal_sync_group_bot_accounts,
         )
         if not client.configured:
             self._cancel_portal_console_sync()
@@ -4701,6 +4733,45 @@ class MyPlugin(Star):
             "portal_sync", client.run_forever
         )
         self._portal_sync_signature = signature
+
+    def _get_portal_sync_group_bot_accounts(self, group_id: str) -> list[str]:
+        """Return QQ accounts this Windows installation observed in one group.
+
+        The list is read-only sync metadata. It helps the Linux portal show
+        which accounts belong to each Windows execution endpoint without
+        changing shared group configuration or choosing a second executor.
+        """
+
+        normalized_group = self._normalize_positive_id(group_id)
+        if not normalized_group:
+            return []
+        candidates = getattr(self, "_group_platform_bot_candidates", {}).get(
+            normalized_group, {}
+        )
+        if not isinstance(candidates, dict):
+            return []
+        accounts: list[str] = []
+        ordered = sorted(
+            candidates.items(),
+            key=lambda item: int(
+                item[1].get("seen_at", 0) or 0
+            )
+            if isinstance(item[1], dict)
+            else 0,
+            reverse=True,
+        )
+        for candidate_id, candidate in ordered:
+            raw_account = (
+                candidate.get("account_id", candidate_id)
+                if isinstance(candidate, dict)
+                else candidate_id
+            )
+            account_id = self._normalize_positive_id(raw_account)
+            if account_id and account_id not in accounts:
+                accounts.append(account_id)
+            if len(accounts) >= 20:
+                break
+        return accounts
 
     async def _get_portal_sync_local_group_ids(self):
         """List QQ groups visible to this Windows bot for config bootstrap."""
@@ -6281,10 +6352,10 @@ class MyPlugin(Star):
         if not normalized_group_id:
             return {}
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_group_action_client(normalized_group_id)
+            if not client:
                 return {}
-            response = await platform.get_client().call_action(
+            response = await client.call_action(
                 action="get_group_info",
                 group_id=int(normalized_group_id),
             )
@@ -6437,13 +6508,11 @@ class MyPlugin(Star):
                     return name
 
         clients = []
-        if event is not None:
-            clients.append(getattr(event, "bot", None))
-        try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            clients.append(platform.get_client() if platform else None)
-        except Exception:
-            clients.append(None)
+        event_client = getattr(event, "bot", None) if event is not None else None
+        if callable(getattr(event_client, "call_action", None)):
+            clients.append(event_client)
+        else:
+            clients.append(self._get_group_action_client(normalized_group_id))
         for client in clients:
             call_action = getattr(client, "call_action", None)
             if not callable(call_action) or not normalized_group_id:
@@ -6509,8 +6578,7 @@ class MyPlugin(Star):
                 except Exception:
                     client = None
             if client is None:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+                client = self._get_group_action_client(normalized_group)
             call_action = getattr(client, "call_action", None)
             if not callable(call_action):
                 return None
@@ -6703,11 +6771,10 @@ class MyPlugin(Star):
                 return owner
 
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_group_action_client(group_id)
+            if not client:
                 logger.warning(f"获取群主: 未找到 aiocqhttp 平台")
                 return ""
-            client = platform.get_client()
 
             # 方法1: get_group_info (OneBot标准 API)
             try:
@@ -6841,6 +6908,10 @@ class MyPlugin(Star):
         if not isinstance(detail, dict):
             return {}
         raw = detail.get("bot_account_priorities", "")
+        if str(raw or "").strip().casefold() in {
+            "", "空", "留空", "无", "不限", "全部", "none", "null",
+        }:
+            return {}
         if isinstance(raw, (dict, list, tuple)):
             items = raw.items() if isinstance(raw, dict) else raw
             parsed = {}
@@ -6897,40 +6968,14 @@ class MyPlugin(Star):
         if not explicit:
             return True
 
-        active_accounts = set()
-        candidates = getattr(self, "_group_platform_bot_candidates", {}).get(
-            str(group_id or "").strip(), {}
-        )
-        now = time.time()
-        if isinstance(candidates, dict):
-            for candidate_id, value in candidates.items():
-                if not isinstance(value, dict):
-                    continue
-                candidate_account = self._normalize_positive_id(
-                    value.get("account_id") or candidate_id
-                )
-                if not candidate_account:
-                    continue
-                try:
-                    seen_at = float(value.get("seen_at", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if (
-                    seen_at < 1_000_000_000
-                    or now - seen_at <= getattr(self, "_GROUP_BOT_ACTIVITY_TTL_SECONDS", 120)
-                ):
-                    active_accounts.add(candidate_account)
-        if callable(getattr(getattr(event, "bot", None), "call_action", None)):
-            active_accounts.add(account_id)
-
-        ranked_accounts = [
-            (
-                candidate_account,
-                priorities.get(candidate_account, priorities.get("*", 0)),
-            )
-            for candidate_account in active_accounts
-        ]
-        winner = max(ranked_accounts or explicit, key=lambda item: (item[1], -int(item[0])))
+        # Priority must be calculated from the complete web configuration,
+        # not from the accounts this one Windows process has seen. Otherwise
+        # two separate Windows computers, each hosting one QQ account, both
+        # treat themselves as the winner and issue duplicate moderation calls.
+        # The selected account is intentionally fixed until the administrator
+        # changes the web setting; this favors predictable one-time actions
+        # such as mute, recall, and kick over automatic but unsafe failover.
+        winner = max(explicit, key=lambda item: (item[1], -int(item[0])))
         return account_id == winner[0]
 
     def _event_allows_primary_group_bot(
@@ -7057,7 +7102,7 @@ class MyPlugin(Star):
         return True
 
     def _is_primary_group_account(self, group_id: str, account_id: str) -> bool:
-        """Process-safe priority check for background tasks."""
+        """Use the portal-configured winner for background tasks."""
         priorities = self._group_bot_priority_map(group_id)
         explicit = [(key, value) for key, value in priorities.items() if key != "*"]
         if not explicit:
@@ -7065,49 +7110,22 @@ class MyPlugin(Star):
         normalized = self._normalize_positive_id(account_id)
         if not normalized:
             return False
-        active_accounts = set()
-        candidates = getattr(self, "_group_platform_bot_candidates", {}).get(
-            str(group_id or "").strip(), {}
-        )
-        now = time.time()
-        if isinstance(candidates, dict):
-            for candidate_id, value in candidates.items():
-                if not isinstance(value, dict):
-                    continue
-                candidate_account = self._normalize_positive_id(
-                    value.get("account_id") or candidate_id
-                )
-                if not candidate_account:
-                    continue
-                try:
-                    seen_at = float(value.get("seen_at", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if (
-                    seen_at < 1_000_000_000
-                    or now - seen_at <= getattr(self, "_GROUP_BOT_ACTIVITY_TTL_SECONDS", 120)
-                ):
-                    active_accounts.add(candidate_account)
-        ranked_accounts = [
-            (
-                candidate_account,
-                priorities.get(candidate_account, priorities.get("*", 0)),
-            )
-            for candidate_account in active_accounts
-        ]
-        winner = max(ranked_accounts or explicit, key=lambda item: (item[1], -int(item[0])))
+        winner = max(explicit, key=lambda item: (item[1], -int(item[0])))
         return normalized == winner[0]
 
     def _claim_group_admission_event(
-        self, kind: str, group_id: str, user_id: str, token: str = ""
+        self,
+        kind: str,
+        group_id: str,
+        user_id: str,
+        token: str = "",
+        account_id: str = "",
     ) -> bool:
         """Accept only one copy of a duplicated QQ admission event.
 
-        When two QQ accounts are in the same group, NapCat can fan the same
-        request/join notice out to both adapters.  Processing both copies can
-        leave a pending record without its challenge.  This is intentionally
-        process-local and short-lived: it guards duplicate delivery, not later
-        legitimate rejoin attempts.
+        The same QQ account may receive a request through more than one
+        adapter path.  Deduplicate those copies, but keep different bot
+        accounts independent when they share one group.
         """
         group_key = str(group_id or "").strip()
         user_key = str(user_id or "").strip()
@@ -7122,7 +7140,12 @@ class MyPlugin(Star):
             if now - float(created_at or 0) > 45:
                 claims.pop(key, None)
         normalized_token = str(token or "").strip()
-        claim_key = f"{str(kind or '').strip()}:{group_key}:{user_key}:{normalized_token}"
+        normalized_account = self._normalize_positive_id(account_id)
+        account_scope = f":account:{normalized_account}" if normalized_account else ""
+        claim_key = (
+            f"{str(kind or '').strip()}:{group_key}:{user_key}"
+            f"{account_scope}:{normalized_token}"
+        )
         if claim_key in claims:
             return False
         claims[claim_key] = now
@@ -7140,6 +7163,14 @@ class MyPlugin(Star):
         if platform_id:
             self._group_platform_ids[normalized_group] = platform_id
         bot = getattr(event, "bot", None)
+        if not callable(getattr(bot, "call_action", None)) and platform_id:
+            try:
+                platform = self.context.get_platform_inst(str(platform_id))
+                candidate = platform.get_client() if platform else None
+                if callable(getattr(candidate, "call_action", None)):
+                    bot = candidate
+            except Exception:
+                bot = None
         if not callable(getattr(bot, "call_action", None)):
             return
         if not hasattr(self, "_group_platform_bots"):
@@ -7156,6 +7187,7 @@ class MyPlugin(Star):
             "bot": bot,
             "account_id": account_id,
             "platform_id": platform_id,
+            "event": event,
             "seen_at": int(time.time()),
         }
 
@@ -7696,6 +7728,8 @@ class MyPlugin(Star):
                     return bot
                 if target_platform and candidate_platform == target_platform:
                     return bot
+        if target_account:
+            return None
         bot = getattr(self, "_group_platform_bots", {}).get(normalized_group)
         return bot if callable(getattr(bot, "call_action", None)) else None
     def _select_timed_task_client(self, group_id: str) -> tuple[object, str, int]:
@@ -7859,7 +7893,7 @@ class MyPlugin(Star):
                         except Exception as e:
                             logger.error(f"获取平台实例失败: {e}")
                         client = bot if callable(getattr(bot, "call_action", None)) else (
-                            platform.get_client() if platform else None
+                            self._get_group_action_client(group_id)
                         )
                         if not client:
                             mark_timed_message_retry(
@@ -7935,10 +7969,8 @@ class MyPlugin(Star):
                                     mark_timed_message_retry(group_id, msg_id, reason="QQ 未返回成功回执")
                                     self._timed_task_operation_log(group_id, msg, "failed", "QQ 未返回成功回执")
                             elif action_type == "whole_ban":
-                                api_result = await client.call_action(
-                                    action="set_group_whole_ban",
-                                    group_id=int(group_id),
-                                    enable=True
+                                api_result = await self._set_group_whole_ban_action(
+                                    client, group_id, True
                                 )
                                 if not self._api_result_succeeded(api_result):
                                     raise RuntimeError("QQ 平台拒绝了定时全体禁言请求")
@@ -7946,10 +7978,8 @@ class MyPlugin(Star):
                                 self._timed_task_operation_log(group_id, msg, "success", "全体禁言已执行")
                                 logger.debug(f"定时全体禁言执行成功: group={group_id}, name={msg_name}")
                             elif action_type == "whole_unban":
-                                api_result = await client.call_action(
-                                    action="set_group_whole_ban",
-                                    group_id=int(group_id),
-                                    enable=False
+                                api_result = await self._set_group_whole_ban_action(
+                                    client, group_id, False
                                 )
                                 if not self._api_result_succeeded(api_result):
                                     raise RuntimeError("QQ 平台拒绝了定时全体解禁请求")
@@ -8776,8 +8806,7 @@ class MyPlugin(Star):
                 )
             client = bot if callable(getattr(bot, "call_action", None)) else None
             if client is None:
-                platform = ctx.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+                client = self._get_group_action_client(group_id)
             if client:
                 try:
                     result = await client.call_action(
@@ -9056,8 +9085,7 @@ class MyPlugin(Star):
             ctx = context if context is not None else self.context
             client = bot if callable(getattr(bot, "call_action", None)) else None
             if client is None:
-                platform = ctx.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+                client = self._get_group_action_client(group_id)
             if client:
                 task = asyncio.create_task(
                     self._recall_bot_message(client, message_id, recall_time, str(group_id))
@@ -9078,8 +9106,7 @@ class MyPlugin(Star):
             ctx = context if context is not None else self.context
             client = bot if callable(getattr(bot, "call_action", None)) else None
             if client is None:
-                platform = ctx.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+                client = self._get_group_action_client(group_id)
             if client:
                 try:
                     result = await client.call_action(
@@ -9222,6 +9249,29 @@ class MyPlugin(Star):
         if result is None:
             return {"status": "ok", "retcode": 0, "data": {}}
         return result
+
+    async def _set_group_whole_ban_action(
+        self, client: object, group_id: str, enable: bool
+    ) -> object:
+        """Set whole-group mute across typed and generic OneBot clients."""
+        if client is None:
+            raise RuntimeError("当前机器人连接不可用")
+        typed_method = getattr(client, "set_group_whole_ban", None)
+        if callable(typed_method):
+            try:
+                result = await typed_method(group_id=int(group_id), enable=bool(enable))
+            except TypeError:
+                result = await typed_method(int(group_id), bool(enable))
+        else:
+            call_action = getattr(client, "call_action", None)
+            if not callable(call_action):
+                raise RuntimeError("当前机器人不支持全体禁言接口")
+            result = await call_action(
+                action="set_group_whole_ban",
+                group_id=int(group_id),
+                enable=bool(enable),
+            )
+        return self._normalize_action_result(result)
 
     @staticmethod
     def _member_info_explicitly_absent(result: object) -> bool:
@@ -9396,8 +9446,12 @@ class MyPlugin(Star):
             return f"{action}失败，请检查 QQ/NapCat 连接。"
         return f"{action}失败。"
 
+    def _verification_message_key(self, group_id, user_id, bot=None) -> str:
+        account_id = self._client_account_id(bot) if bot else "default"
+        return f"{group_id}_{user_id}_{account_id or 'default'}"
+
     def _remember_verification_message(self, group_id, user_id, message_id, bot=None):
-        key = f"{group_id}_{user_id}"
+        key = self._verification_message_key(group_id, user_id, bot)
         self._verification_msg_ids[key] = message_id
         if callable(getattr(bot, "call_action", None)):
             self._verification_msg_bots[key] = bot
@@ -9432,9 +9486,18 @@ class MyPlugin(Star):
         self, group_id: str, user_id: str, context=None, bot=None
     ):
         """延迟撤回入群验证消息（按撤回功能设置的时间）。"""
-        key = f"{group_id}_{user_id}"
+        key = self._verification_message_key(group_id, user_id, bot)
         msg_id = self._verification_msg_ids.pop(key, 0)
         recall_bot = self._verification_msg_bots.pop(key, None)
+        if not msg_id and not callable(getattr(bot, "call_action", None)):
+            prefix = f"{group_id}_{user_id}_"
+            for fallback_key in list(self._verification_msg_ids):
+                if not str(fallback_key).startswith(prefix):
+                    continue
+                msg_id = self._verification_msg_ids.pop(fallback_key, 0)
+                recall_bot = self._verification_msg_bots.pop(fallback_key, None)
+                if msg_id:
+                    break
         if not callable(getattr(bot, "call_action", None)):
             bot = recall_bot
         if not msg_id:
@@ -9456,8 +9519,7 @@ class MyPlugin(Star):
                 ctx = context if context is not None else self.context
                 client = bot if callable(getattr(bot, "call_action", None)) else None
                 if client is None:
-                    platform = ctx.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                    client = platform.get_client() if platform else None
+                    client = self._get_group_action_client(group_id)
                 if client:
                     task = asyncio.create_task(
                         self._recall_bot_message(client, msg_id, recall_time, str(group_id))
@@ -9590,8 +9652,7 @@ class MyPlugin(Star):
         try:
             client = bot if callable(getattr(bot, "call_action", None)) else None
             if client is None:
-                platform = ctx.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+                client = self._get_group_action_client(group_id)
             if client:
                 result = await client.call_action(
                     action="send_group_msg",
@@ -10931,7 +10992,7 @@ class MyPlugin(Star):
             if not user_id or not flag:
                 continue
             if not self._claim_group_admission_event(
-                "request", group_id, user_id, flag
+                "request", group_id, user_id, flag, self._client_account_id(client)
             ):
                 continue
             raw_event = dict(record)
@@ -11011,13 +11072,13 @@ class MyPlugin(Star):
             if not flag:
                 continue
             if not self._claim_group_admission_event(
-                "request", group_id, user_id, flag
+                "request", group_id, user_id, flag, self._client_account_id(client)
             ):
                 continue
 
             mode = get_audit_approval_mode(group_id)
             if mode != "direct":
-                event = getattr(self, "_group_platform_event_contexts", {}).get(group_id)
+                event = self._get_group_event_context(group_id, client=client)
                 if event is None:
                     continue
                 raw_event = dict(record)
@@ -11247,10 +11308,10 @@ class MyPlugin(Star):
         # 4. 最后才调用 API 获取真实角色（仅缓存未命中时）
         if group_id and sender_id_str and not has_fresh_cached_role:
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
+                client = self._get_event_action_client(event, group_id)
+                if client:
                     member_info = await asyncio.wait_for(
-                        platform.get_client().call_action(
+                        client.call_action(
                             action="get_group_member_info",
                             group_id=int(group_id),
                             user_id=int(sender_id_str)
@@ -11278,7 +11339,7 @@ class MyPlugin(Star):
                 if cached_role not in {"admin", "owner"}:
                     try:
                         list_response = await asyncio.wait_for(
-                            platform.get_client().call_action(
+                            client.call_action(
                                 action="get_group_member_list",
                                 group_id=int(group_id),
                                 no_cache=True,
@@ -11513,11 +11574,20 @@ class MyPlugin(Star):
                     return True
 
         now = time.monotonic()
-        cached_at = float(getattr(self, "_bot_self_id_cache_checked_at", 0.0) or 0.0)
         cache_ttl = float(getattr(self, "_bot_self_id_cache_ttl", 300) or 300)
-        cached_id = self._normalize_positive_id(
-            getattr(self, "_bot_self_id_cache", "")
-        )
+        cache_store = getattr(self, "_bot_self_id_cache", {})
+        if not isinstance(cache_store, dict):
+            cache_store = {}
+        cache_key = id(bot) if bot is not None else "default"
+        cached_entry = cache_store.get(cache_key)
+        cached_id = ""
+        cached_at = 0.0
+        if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+            cached_id = self._normalize_positive_id(cached_entry[0])
+            try:
+                cached_at = float(cached_entry[1] or 0)
+            except (TypeError, ValueError, OverflowError):
+                cached_at = 0.0
         if now - cached_at >= cache_ttl:
             login_id = ""
             call_action = getattr(bot, "call_action", None)
@@ -11544,8 +11614,8 @@ class MyPlugin(Star):
                     logger.debug(
                         "[撤回系统] 获取机器人登录账号失败: %s", type(exc).__name__
                     )
-            self._bot_self_id_cache = login_id
-            self._bot_self_id_cache_checked_at = now
+            cache_store[cache_key] = (login_id, now)
+            self._bot_self_id_cache = cache_store
             cached_id = login_id
 
         return bool(cached_id and sender_id == cached_id)
@@ -11614,9 +11684,9 @@ class MyPlugin(Star):
                     if now - cached_time < self._role_cache_ttl:
                         return role == "owner"
 
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    member_info = await platform.get_client().call_action(
+                client = self._get_event_action_client(event, group_id)
+                if client:
+                    member_info = await client.call_action(
                         action="get_group_member_info",
                         group_id=int(group_id),
                         user_id=int(sender_id_str)
@@ -11657,10 +11727,10 @@ class MyPlugin(Star):
                 cached = self._group_member_role_cache.get(cache_key)
                 if cached and now - cached[1] < self._role_cache_ttl:
                     return cached[0] in {"admin", "owner"}
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
+                client = self._get_event_action_client(event, group_id)
+                if client:
                     member_info = await asyncio.wait_for(
-                        platform.get_client().call_action(
+                        client.call_action(
                             action="get_group_member_info",
                             group_id=int(group_id),
                             user_id=int(sender_id)
@@ -11709,7 +11779,7 @@ class MyPlugin(Star):
         if group_id and group_id != "None":
             from .qqadmin.group_config import get_group_data
             group_features = get_group_data(group_id, "features", {})
-            power_status = group_features.get("power_status", "")
+            power_status = str(group_features.get("power_status") or "on").strip().lower()
             
             features["power_off"] = (
                 not features["is_whitelist"] and power_status != "on"
@@ -12118,6 +12188,7 @@ class MyPlugin(Star):
         try:
             from .qqadmin.welcome import is_welcome_enabled, format_welcome_message
             from astrbot.core.message.components import At, Plain
+            event_client = self._get_event_action_client(event, group_id)
 
             # 检查是否启用了入群欢迎
             if not is_welcome_enabled(group_id):
@@ -12126,7 +12197,9 @@ class MyPlugin(Star):
                     user_name=user_name,
                     user_id=user_id
                 )
-                await self._send_group_msg(group_id, default_welcome, context=self.context)
+                await self._send_group_msg(
+                    group_id, default_welcome, context=self.context, bot=event_client
+                )
                 return
 
             # 获取格式化后的欢迎消息
@@ -12137,10 +12210,14 @@ class MyPlugin(Star):
                 if is_at_new_member_enabled(group_id):
                     # 使用真正的艾特组件
                     chain = [At(qq=int(user_id)), Plain(" " + welcome_msg)]
-                    await self._send_group_msg_with_id(group_id, chain, context=self.context)
+                    await self._send_group_msg_with_id(
+                        group_id, chain, context=self.context, bot=event_client
+                    )
                     logger.debug(f"自定义欢迎消息发送成功（艾特 @{user_name}）")
                 else:
-                    await self._send_group_msg(group_id, welcome_msg, context=self.context)
+                    await self._send_group_msg(
+                        group_id, welcome_msg, context=self.context, bot=event_client
+                    )
                     logger.debug(f"自定义欢迎消息发送成功")
             else:
                 # 如果没有配置欢迎消息，使用默认
@@ -12148,14 +12225,18 @@ class MyPlugin(Star):
                     user_name=user_name,
                     user_id=user_id
                 )
-                await self._send_group_msg(group_id, default_welcome, context=self.context)
+                await self._send_group_msg(
+                    group_id, default_welcome, context=self.context, bot=event_client
+                )
         except Exception as e:
             logger.error(f"发送入群欢迎消息失败: {e}")
             # 出错时发送默认欢迎消息（使用真正的艾特组件）
             try:
                 from astrbot.core.message.components import At, Plain
                 default_chain = [At(qq=int(user_id)), Plain(" 欢迎入群！")]
-                await self._send_group_msg_with_id(group_id, default_chain, context=self.context)
+                await self._send_group_msg_with_id(
+                    group_id, default_chain, context=self.context, bot=event_client
+                )
             except Exception as e2:
                 logger.error(f"发送默认欢迎消息也失败: {e2}")
 
@@ -13109,7 +13190,10 @@ class MyPlugin(Star):
         muted = False
         if do_delete and message_id is not None:
             deleted = await self._delete_msg(
-                message_id, context=self.context, group_id=group_id
+                message_id,
+                context=self.context,
+                group_id=group_id,
+                bot=self._get_event_action_client(event, group_id),
             )
         # A combined "撤回并禁言" policy is not allowed to become a silent
         # escalation when QQ rejects the recall request (for example because
@@ -13131,10 +13215,10 @@ class MyPlugin(Star):
             except (TypeError, ValueError, OverflowError):
                 mute_seconds = 300
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if not platform:
+                client = self._get_event_action_client(event, group_id)
+                if not client:
                     raise RuntimeError("platform_unavailable")
-                response = await platform.get_client().call_action(
+                response = await client.call_action(
                     action="set_group_ban",
                     group_id=int(group_id),
                     user_id=int(user_id),
@@ -13172,7 +13256,12 @@ class MyPlugin(Star):
                 )
             except Exception:
                 pass
-            await self._send_group_msg(group_id, rendered_notice, context=self.context)
+            await self._send_group_msg(
+                group_id,
+                rendered_notice,
+                context=self.context,
+                bot=self._get_event_action_client(event, group_id),
+            )
         add_operation_log(
             group_id,
             user_id,
@@ -14289,12 +14378,12 @@ class MyPlugin(Star):
                         remaining_likes,
                     )
             elif game == "music":
-                if not argument:
-                    raise ValueError(f"用法：/{settings['music_command']} 歌名")
+                is_recommendation = not str(argument or "").strip()
                 query, selected_sources = resolve_music_search_request(
                     argument,
                     providers=settings["music_sources"],
                     default_provider=settings["music_default_source"],
+                    allow_recommendation=True,
                 )
                 tracks = await search_music_candidates(
                     query,
@@ -14311,7 +14400,10 @@ class MyPlugin(Star):
                 source_names = "、".join(
                     music_provider_label(source) for source in selected_sources
                 )
-                lines = [f"🎵 {source_names}搜索“{query}”找到 {count} 首："]
+                if is_recommendation:
+                    lines = [f"🎵 {source_names}热门推荐（前 {count} 首）："]
+                else:
+                    lines = [f"🎵 {source_names}搜索“{query}”找到 {count} 首："]
                 for index, candidate in enumerate(tracks[:count], start=1):
                     artist = f" - {candidate.artist}" if candidate.artist else ""
                     lines.append(
@@ -15089,7 +15181,11 @@ class MyPlugin(Star):
         # 在线时，下面的 claim 会去重；如果只允许“优先机器人”，申请
         # 可能刚好被另一台 NapCat 收到后直接丢弃。
         if not self._claim_group_admission_event(
-            "request", group_id, user_id, str(raw_event.get("flag", "") or "")
+            "request",
+            group_id,
+            user_id,
+            str(raw_event.get("flag", "") or ""),
+            self._get_event_self_id(event),
         ):
             logger.info("跳过重复入群申请事件 group=%s user=%s", group_id, user_id)
             return
@@ -15149,7 +15245,11 @@ class MyPlugin(Star):
                 # group_increase 本身已经表示成员入群，空值按 approve 处理。
                 notice_token = str(raw_event.get("time", "") or raw_event.get("flag", "") or "")
                 if not self._claim_group_admission_event(
-                    "join", group_id, user_id, notice_token
+                    "join",
+                    group_id,
+                    user_id,
+                    notice_token,
+                    self._get_event_self_id(event),
                 ):
                     logger.info("跳过重复入群通知 group=%s user=%s", group_id, user_id)
                     return
@@ -15327,12 +15427,11 @@ class MyPlugin(Star):
         # 检查用户是否是管理员或群主，如果是则跳过检测（仅分群黑名单）
         is_admin_or_owner = False
         role_known = False
-        platform = None
+        event_client = self._get_event_action_client(event, group_id)
         global_blacklisted = is_in_global_blacklist(user_id, group_id=group_id)
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if platform:
-                member_info = await platform.get_client().call_action(
+            if event_client:
+                member_info = await event_client.call_action(
                     action="get_group_member_info",
                     group_id=int(group_id),
                     user_id=int(user_id),
@@ -15408,12 +15507,7 @@ class MyPlugin(Star):
             logger.debug(f"用户 {user_id} 在全局黑名单中")
             
             try:
-                event_client = getattr(event, "bot", None)
-                action_client = (
-                    event_client
-                    if callable(getattr(event_client, "call_action", None))
-                    else (platform.get_client() if platform else None)
-                )
+                action_client = self._get_event_action_client(event, group_id)
                 if action_client:
                     api_result = await action_client.call_action(
                         action="set_group_kick",
@@ -15436,6 +15530,7 @@ class MyPlugin(Star):
                                  "group_id": group_id},
                                 "已踢出 {user_id}。"),
                             context=self.context,
+                            bot=action_client,
                         )
                     
                     # 记录处理时间，防止重复触发
@@ -15500,12 +15595,7 @@ class MyPlugin(Star):
             logger.debug(f"检测到黑名单用户 {user_id}，踢出群 {group_id}")
             
             try:
-                event_client = getattr(event, "bot", None)
-                action_client = (
-                    event_client
-                    if callable(getattr(event_client, "call_action", None))
-                    else (platform.get_client() if platform else None)
-                )
+                action_client = self._get_event_action_client(event, group_id)
                 if action_client:
                     api_result = await action_client.call_action(
                         action="set_group_kick",
@@ -15526,6 +15616,7 @@ class MyPlugin(Star):
                                  "group_id": group_id},
                                  "已踢出 {user_id}。"),
                             context=self.context,
+                            bot=action_client,
                         )
                     logger.debug(f"黑名单用户 {user_id} 已处理，已安排撤回近期消息")
                     
@@ -15705,9 +15796,9 @@ class MyPlugin(Star):
             # 检查邀请者是否是管理员或群主
             is_admin_or_owner = False
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    member_info = await platform.get_client().call_action(
+                client = self._get_event_action_client(event, group_id)
+                if client:
+                    member_info = await client.call_action(
                         action="get_group_member_info",
                         group_id=int(group_id),
                         user_id=int(inviter_id)
@@ -15814,9 +15905,19 @@ class MyPlugin(Star):
                         if is_at_new_member_enabled(group_id):
                             # 使用真正的艾特组件
                             chain = [At(qq=int(invitee_id)), Plain(" " + welcome_msg)]
-                            await self._send_group_msg_with_id(group_id, chain, context=self.context)
+                            await self._send_group_msg_with_id(
+                                group_id,
+                                chain,
+                                context=self.context,
+                                bot=self._get_event_action_client(event, group_id),
+                            )
                         else:
-                            await self._send_group_msg(group_id, welcome_msg, context=self.context)
+                            await self._send_group_msg(
+                                group_id,
+                                welcome_msg,
+                                context=self.context,
+                                bot=self._get_event_action_client(event, group_id),
+                            )
                         logger.debug("自定义欢迎消息发送成功")
                         log_welcome(group_id, invitee_id, welcome_name, "invite")
                     except Exception as e:
@@ -15828,7 +15929,12 @@ class MyPlugin(Star):
                             f"  欢迎加入群聊！\n"
                             f"邀请记录已更新"
                         )]
-                        await self._send_group_msg_with_id(group_id, chain, context=self.context)
+                        await self._send_group_msg_with_id(
+                            group_id,
+                            chain,
+                            context=self.context,
+                            bot=self._get_event_action_client(event, group_id),
+                        )
                         logger.debug("默认欢迎消息发送成功（艾特）")
                     except Exception as e:
                         logger.error(f"发送默认欢迎消息失败: {e}")
@@ -15871,9 +15977,14 @@ class MyPlugin(Star):
         if not self._can_send_group_message(group_id):
             return
 
+        account_id = self._normalize_positive_id(self._get_event_self_id(event)) or "default"
         pending_card = self._pending_group_card_updates.pop(
-            f"{group_id}:{user_id}", None
+            f"{group_id}:{user_id}:{account_id}", None
         )
+        if not isinstance(pending_card, dict):
+            pending_card = self._pending_group_card_updates.pop(
+                f"{group_id}:{user_id}", None
+            )
         if isinstance(pending_card, dict):
             expires_at = float(pending_card.get("expires_at", 0) or 0)
             if expires_at > time.time():
@@ -15882,7 +15993,7 @@ class MyPlugin(Star):
                     game_name
                     and self._steam_name_as_group_card_enabled(group_id)
                     and not await self._set_group_card_from_game_name(
-                        group_id, user_id, game_name
+                        group_id, user_id, game_name, bot=getattr(event, "bot", None)
                     )
                 ):
                     logger.warning(
@@ -15905,7 +16016,7 @@ class MyPlugin(Star):
                 and self._steam_name_as_group_card_enabled(group_id)
             ):
                 await self._set_group_card_from_game_name(
-                    group_id, user_id, retained_game_name
+                    group_id, user_id, retained_game_name, bot=getattr(event, "bot", None)
                 )
         except Exception:
             logger.exception(
@@ -15924,14 +16035,14 @@ class MyPlugin(Star):
             record_auto_kick,
         )
         from .qqadmin.group_config import is_feature_enabled, get_group_feature_detail
+        event_client = self._get_event_action_client(event, group_id)
 
         # ==================== 全局黑名单检测（不受分群配置限制）====================
         if is_in_global_blacklist(user_id, group_id=group_id):
             global_info = get_global_blacklist_info(user_id, group_id=group_id)
             reason = global_info.get("reason", "全局黑名单用户")
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
+                if event_client:
                     await self._send_group_msg(
                         group_id,
                         self._group_reply_template(
@@ -15940,8 +16051,9 @@ class MyPlugin(Star):
                              "group_id": group_id},
                              "已踢出 {user_id}。"),
                         context=self.context,
+                        bot=event_client,
                     )
-                    api_result = await platform.get_client().call_action(
+                    api_result = await event_client.call_action(
                         action="set_group_kick",
                         group_id=int(group_id),
                         user_id=int(user_id),
@@ -15969,9 +16081,8 @@ class MyPlugin(Star):
                 blacklist_info = get_blacklist_info(group_id, user_id)
                 reason = blacklist_info.get("reason", "黑名单用户")
                 try:
-                    platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                    if platform:
-                        api_result = await platform.get_client().call_action(
+                    if event_client:
+                        api_result = await event_client.call_action(
                             action="set_group_kick",
                             group_id=int(group_id),
                             user_id=int(user_id),
@@ -15992,6 +16103,7 @@ class MyPlugin(Star):
                                      "reason": reason or kick_reason, "group_id": group_id},
                                      "已踢出 {user_id}。"),
                                 context=self.context,
+                                bot=event_client,
                             )
                     logger.debug(f"自动踢出黑名单用户: {user_id}，原因: {reason}")
                 except Exception as e:
@@ -16000,7 +16112,9 @@ class MyPlugin(Star):
 
         # Apply explicitly configured member card/title rules after blacklist
         # admission checks and before welcome/audit messaging.
-        await self._apply_member_identity_policy(group_id, user_id)
+        await self._apply_member_identity_policy(
+            group_id, user_id, self._get_event_self_id(event)
+        )
 
         # ==================== 新成员自动禁言 ====================
         # The policy is kept in the per-group mute feature and its legacy
@@ -16012,10 +16126,9 @@ class MyPlugin(Star):
             mute_settings = get_mute_settings(group_id)
             if mute_settings.get("auto_mute_new_member", False):
                 try:
-                    platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                    if platform:
+                    if event_client:
                         duration = int(mute_settings.get("auto_mute_duration", 300))
-                        api_result = await platform.get_client().call_action(
+                        api_result = await event_client.call_action(
                             action="set_group_ban",
                             group_id=int(group_id),
                             user_id=int(user_id),
@@ -16612,9 +16725,17 @@ class MyPlugin(Star):
                 clients.append(client)
 
         add_client(request_client)
-        add_client(getattr(event, "bot", None))
-        for client in self._group_request_poll_clients():
-            add_client(client)
+        event_client = getattr(event, "bot", None)
+        add_client(event_client)
+        if not clients and event is not None:
+            add_client(self._get_event_action_client(event, self._get_group_id_from_event(event)))
+        # A request must be approved by the account that received or polled
+        # that request. Falling through to another QQ account can approve a
+        # different account's request and makes two bots look coupled.
+        if not clients:
+            group_id = self._get_group_id_from_event(event)
+            for client in self._group_request_poll_clients(group_id):
+                add_client(client)
         if not clients:
             raise RuntimeError("platform_unavailable")
 
@@ -16743,9 +16864,9 @@ class MyPlugin(Star):
         if sub_type == "add":
             # 先检查用户是否已经在群里了
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    member_info = await platform.get_client().call_action(
+                client = self._get_event_action_client(event, group_id)
+                if client:
+                    member_info = await client.call_action(
                         action="get_group_member_info",
                         group_id=int(group_id),
                         user_id=int(user_id)
@@ -16931,9 +17052,9 @@ class MyPlugin(Star):
             # 检查申请者是否是管理员或群主（虽然管理员/群主一般不会自己申请进群，但为了完整性进行检查）
             is_admin_or_owner = False
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    member_info = await platform.get_client().call_action(
+                client = self._get_event_action_client(event, group_id)
+                if client:
+                    member_info = await client.call_action(
                         action="get_group_member_info",
                         group_id=int(group_id),
                         user_id=int(user_id)
@@ -18786,14 +18907,7 @@ class MyPlugin(Star):
         # AstrBot versions reject MessageSession(FRIEND_MESSAGE) even though
         # OneBot can still deliver a private message through send_private_msg.
         try:
-            client = (
-                getattr(event, "bot", None)
-                if callable(getattr(getattr(event, "bot", None), "call_action", None))
-                else None
-            )
-            if client is None:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+            client = self._get_event_action_client(event)
             call_action = getattr(client, "call_action", None)
             if callable(call_action):
                 result = await call_action(
@@ -19758,7 +19872,7 @@ class MyPlugin(Star):
         entertainment_commands = [
             f"{command_text(entertainment, 'time_command', '当前时间')}",
             f"{command_text(entertainment, 'like_command', '赞我')} [QQ号|我|本人|@成员]",
-            f"{command_text(entertainment, 'music_command', '点歌')} 歌名",
+            f"{command_text(entertainment, 'music_command', '点歌')} [歌名或歌手]",
             "/选歌 序号",
             f"{command_text(entertainment, 'video_command', '搜索视频')} 关键词",
             f"{command_text(entertainment, 'dice_command', '骰子')} [面数]",
@@ -20348,10 +20462,7 @@ class MyPlugin(Star):
         except (TypeError, ValueError, OverflowError):
             duration = 300
         try:
-            client = getattr(event, "bot", None)
-            if client is None:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+            client = self._get_event_action_client(event, group_id)
             if client is None:
                 raise RuntimeError("platform_unavailable")
             result = None
@@ -20414,7 +20525,9 @@ class MyPlugin(Star):
                     )
                 except Exception:
                     pass
-                await self._send_group_msg(group_id, notice, context=self.context)
+                await self._send_group_msg(
+                    group_id, notice, context=self.context, bot=client
+                )
             logger.info(
                 "未完成 SteamID 验证，已禁言发言成员 group=%s user=%s duration=%s",
                 group_id,
@@ -21021,8 +21134,7 @@ class MyPlugin(Star):
         try:
             client = bot if callable(getattr(bot, "call_action", None)) else None
             if client is None:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
+                client = self._get_group_action_client(group_id)
             if client is None:
                 return False
             result = self._normalize_action_result(await client.call_action(
@@ -21060,12 +21172,15 @@ class MyPlugin(Star):
         return bool(value)
 
     def _queue_group_card_update(
-        self, group_id: str, user_id: str, game_name: str
+        self, group_id: str, user_id: str, game_name: str, bot=None
     ) -> None:
         """Retry a QQ card update once the approved member actually joins."""
         normalized_name = str(game_name or "").strip()[:60]
         if normalized_name:
-            self._pending_group_card_updates[f"{group_id}:{user_id}"] = {
+            account_id = self._client_account_id(bot) if bot else "default"
+            self._pending_group_card_updates[
+                f"{group_id}:{user_id}:{account_id or 'default'}"
+            ] = {
                 "name": normalized_name,
                 "expires_at": time.time() + 300,
             }
@@ -21158,10 +21273,10 @@ class MyPlugin(Star):
             return False
 
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_event_action_client(event, group_id)
+            if not client:
                 raise RuntimeError("platform_unavailable")
-            approved = await platform.get_client().call_action(
+            approved = await client.call_action(
                 action="set_group_add_request",
                 flag=flag,
                 sub_type="add",
@@ -22309,7 +22424,12 @@ class MyPlugin(Star):
         async def _recall_later() -> None:
             if delay:
                 await asyncio.sleep(delay)
-            await self._delete_msg(message_id, context=self.context, group_id=group_id)
+            await self._delete_msg(
+                message_id,
+                context=self.context,
+                group_id=group_id,
+                bot=self._get_event_action_client(event, group_id),
+            )
 
         task = asyncio.create_task(_recall_later())
         task.add_done_callback(self._remove_recall_task)
@@ -22339,10 +22459,10 @@ class MyPlugin(Star):
                 return
             user_id = self._get_sender_id_from_event(event)
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if not platform:
+                client = self._get_event_action_client(event, group_id)
+                if not client:
                     raise RuntimeError("platform_unavailable")
-                member_result = await platform.get_client().call_action(
+                member_result = await client.call_action(
                     action="get_group_member_info",
                     group_id=int(group_id),
                     user_id=int(user_id),
@@ -22449,10 +22569,12 @@ class MyPlugin(Star):
             card_enabled = self._steam_name_as_group_card_enabled(group_id)
             if card_enabled and game_name and game_name != str(user_id):
                 card_updated = await self._set_group_card_from_game_name(
-                    group_id, user_id, game_name
+                    group_id, user_id, game_name, bot=getattr(event, "bot", None)
                 )
                 if not card_updated:
-                    self._queue_group_card_update(group_id, user_id, game_name)
+                    self._queue_group_card_update(
+                        group_id, user_id, game_name, bot=getattr(event, "bot", None)
+                    )
                     logger.warning(
                         "SteamID 绑定成功但 QQ 群名片暂未更新，将在成员事件重试 "
                         "group=%s user=%s game_name=%s",
@@ -22504,10 +22626,12 @@ class MyPlugin(Star):
             card_enabled = self._steam_name_as_group_card_enabled(group_id)
             if card_enabled and game_name and game_name != str(user_id):
                 card_updated = await self._set_group_card_from_game_name(
-                    group_id, user_id, game_name
+                    group_id, user_id, game_name, bot=getattr(event, "bot", None)
                 )
                 if not card_updated:
-                    self._queue_group_card_update(group_id, user_id, game_name)
+                    self._queue_group_card_update(
+                        group_id, user_id, game_name, bot=getattr(event, "bot", None)
+                    )
             status = (
                 "群名片已设置为：" + game_name
                 if card_updated
@@ -23776,11 +23900,17 @@ class MyPlugin(Star):
             return None, ""
         return str(target_user_id).strip(), payload[:128].strip()
 
-    def _get_group_action_client(self, group_id: str):
-        """Return the QQ client that most recently handled this group."""
+    def _get_group_action_client(self, group_id: str, account_id: str = ""):
+        """Return a concrete QQ client without crossing bot accounts.
+
+        When an account is supplied, only that account is eligible. Without an
+        account, the configured group priority selects the client first and
+        the recent-event fallback is kept for legacy/background callers.
+        """
         normalized_group = self._normalize_positive_id(group_id)
         if not normalized_group:
             return None
+        normalized_account = self._normalize_positive_id(account_id)
 
         candidates = []
         seen_clients: set[int] = set()
@@ -23794,11 +23924,35 @@ class MyPlugin(Star):
             seen_clients.add(marker)
             candidates.append(candidate)
 
-        add(getattr(self, "_group_platform_bots", {}).get(normalized_group))
         known = getattr(self, "_group_platform_bot_candidates", {}).get(
             normalized_group, {}
         )
         if isinstance(known, dict):
+            if normalized_account:
+                for value in known.values():
+                    if not isinstance(value, dict):
+                        continue
+                    candidate_account = self._normalize_positive_id(
+                        value.get("account_id")
+                    )
+                    if candidate_account == normalized_account:
+                        add(value.get("bot"))
+                if candidates:
+                    return candidates[0]
+                return None
+            priorities = self._group_bot_priority_map(normalized_group)
+            explicit = [
+                (key, value) for key, value in priorities.items() if key != "*"
+            ]
+            if explicit:
+                winner = max(explicit, key=lambda item: (item[1], -int(item[0])))[0]
+                for value in known.values():
+                    if not isinstance(value, dict):
+                        continue
+                    if self._normalize_positive_id(value.get("account_id")) == winner:
+                        add(value.get("bot"))
+                if candidates:
+                    return candidates[0]
             ordered = sorted(
                 known.values(),
                 key=lambda value: int(value.get("seen_at", 0) or 0)
@@ -23808,6 +23962,8 @@ class MyPlugin(Star):
             )
             for value in ordered:
                 add(value.get("bot") if isinstance(value, dict) else None)
+        if normalized_account:
+            return None
         if candidates:
             return candidates[0]
 
@@ -23816,6 +23972,55 @@ class MyPlugin(Star):
             return platform.get_client() if platform else None
         except Exception:
             return None
+
+    def _get_event_action_client(
+        self, event: AstrMessageEvent, group_id: str = ""
+    ):
+        """Return the client that owns this event's QQ account."""
+        event_client = getattr(event, "bot", None)
+        if callable(getattr(event_client, "call_action", None)):
+            return event_client
+        platform_id = self._get_event_platform_id(event)
+        if platform_id and callable(getattr(self.context, "get_platform_inst", None)):
+            try:
+                platform = self.context.get_platform_inst(str(platform_id))
+                platform_client = platform.get_client() if platform else None
+                if callable(getattr(platform_client, "call_action", None)):
+                    return platform_client
+            except Exception:
+                pass
+        normalized_group = group_id or self._get_group_id_from_event(event)
+        return self._get_group_action_client(
+            normalized_group, self._get_event_self_id(event)
+        )
+
+    def _get_group_event_context(self, group_id: str, client=None):
+        """Return an event wrapper owned by the requested QQ client."""
+        normalized_group = self._normalize_positive_id(group_id)
+        if not normalized_group:
+            return None
+        candidates = getattr(self, "_group_platform_bot_candidates", {}).get(
+            normalized_group, {}
+        )
+        target_account = self._client_account_id(client) if client else ""
+        if isinstance(candidates, dict):
+            for value in candidates.values():
+                if not isinstance(value, dict):
+                    continue
+                candidate_bot = value.get("bot")
+                candidate_account = self._normalize_positive_id(
+                    value.get("account_id")
+                )
+                if client is not None and candidate_bot is not client:
+                    continue
+                if target_account and candidate_account != target_account:
+                    continue
+                event = value.get("event")
+                if event is not None:
+                    return event
+        if client is not None:
+            return None
+        return getattr(self, "_group_platform_event_contexts", {}).get(normalized_group)
 
     async def _is_bot_group_owner_async(self, group_id: str, client=None) -> bool:
         """Return whether the QQ account handling this group is the owner."""
@@ -24028,15 +24233,9 @@ class MyPlugin(Star):
 
     @staticmethod
     def _default_member_title_rules() -> list[str]:
-        """Return the safe starter rule used when a group enables titles."""
+        """Return an empty starter rule set; titles require an explicit rule."""
 
-        return [
-            json.dumps(
-                {"user_id": "*", "title": "群成员"},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-        ]
+        return []
 
     def _remove_member_identity_rule(
         self, group_id: str, user_id: str, value_key: str
@@ -24080,10 +24279,13 @@ class MyPlugin(Star):
                 type(exc).__name__,
             )
 
-    async def _apply_member_identity_policy(self, group_id: str, user_id: str) -> None:
+    async def _apply_member_identity_policy(
+        self, group_id: str, user_id: str, account_id: str = ""
+    ) -> None:
         """Apply configured card/title rules for one member without chat noise."""
         group_id = self._normalize_positive_id(group_id)
         user_id = self._normalize_positive_id(user_id)
+        account_id = self._normalize_positive_id(account_id)
         if not group_id or not user_id:
             return
         try:
@@ -24114,6 +24316,8 @@ class MyPlugin(Star):
         # its corresponding automatic policy is enabled.
         name_rules = self._parse_member_identity_rules(detail.get("member_names"), "name", 60)
         title_rules = self._parse_member_identity_rules(detail.get("member_titles"), "title", 18)
+        if title_rules == {"*": "群成员"}:
+            title_rules = {}
         include_prefix_for_admins = detail.get("member_name_prefix_include_admins", True)
         if isinstance(include_prefix_for_admins, str):
             include_prefix_for_admins = include_prefix_for_admins.strip().lower() not in {
@@ -24149,7 +24353,7 @@ class MyPlugin(Star):
         if not name and not title:
             return
         try:
-            client = self._get_group_action_client(group_id)
+            client = self._get_group_action_client(group_id, account_id)
         except Exception as exc:
             logger.debug(
                 "获取群成员身份策略客户端失败 group=%s user=%s error=%s",
@@ -24166,7 +24370,7 @@ class MyPlugin(Star):
         failure_cache = getattr(self, "_member_identity_failure_cache", {})
 
         async def apply_action(kind: str, value: str, action: str, **params) -> None:
-            cache_key = (group_id, user_id, kind, value)
+            cache_key = (account_id or "default", group_id, user_id, kind, value)
             cached_at = cache.get(cache_key)
             if cached_at and now - cached_at < getattr(self, "_member_identity_cache_ttl", 21600):
                 return
@@ -24251,20 +24455,23 @@ class MyPlugin(Star):
         self._member_identity_apply_cache = cache
         self._member_identity_failure_cache = failure_cache
 
-    def _schedule_member_identity_policy(self, group_id: str, user_id: str) -> None:
+    def _schedule_member_identity_policy(
+        self, group_id: str, user_id: str, account_id: str = ""
+    ) -> None:
         """Apply group-card rules without delaying message/command handling."""
         group_id = self._normalize_positive_id(group_id)
         user_id = self._normalize_positive_id(user_id)
+        account_id = self._normalize_positive_id(account_id)
         if not group_id or not user_id:
             return
-        key = f"{group_id}:{user_id}"
+        key = f"{account_id or 'default'}:{group_id}:{user_id}"
         if key in self._member_identity_task_keys:
             return
         self._member_identity_task_keys.add(key)
 
         async def runner() -> None:
             try:
-                await self._apply_member_identity_policy(group_id, user_id)
+                await self._apply_member_identity_policy(group_id, user_id, account_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -24391,13 +24598,12 @@ class MyPlugin(Star):
         yield self._yield_plain(event, f"批量修改服务器数据库玩家名称完成：成功 {success} 条，失败 {failed} 条；名称：{target_name}")
 
     async def _bulk_apply_group_member_names(
-        self, group_id: str, *, strip_prefix: str = ""
+        self, group_id: str, *, strip_prefix: str = "", client=None
     ) -> tuple[int, int, str, bool]:
         """Apply configured names/prefix to the current QQ member list."""
-        platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-        if not platform:
+        client = client or self._get_group_action_client(group_id)
+        if not client:
             raise RuntimeError("AIOCQHTTP 平台不可用")
-        client = platform.get_client()
         response = await client.call_action(
             action="get_group_member_list", group_id=int(group_id)
         )
@@ -24565,7 +24771,11 @@ class MyPlugin(Star):
         )
         try:
             applied, failed, failure_detail, has_policy = (
-                await self._bulk_apply_group_member_names(group_id, strip_prefix=old_prefix)
+                await self._bulk_apply_group_member_names(
+                    group_id,
+                    strip_prefix=old_prefix,
+                    client=self._get_event_action_client(event, group_id),
+                )
             )
         except Exception as exc:
             logger.warning(
@@ -24624,7 +24834,10 @@ class MyPlugin(Star):
         if raw_command == "初始化群员名称" and not user_id:
             try:
                 applied, failed, failure_detail, has_policy = (
-                    await self._bulk_apply_group_member_names(group_id)
+                    await self._bulk_apply_group_member_names(
+                        group_id,
+                        client=self._get_event_action_client(event, group_id),
+                    )
                 )
                 if not has_policy:
                     yield self._yield_plain(event, "当前没有可初始化的群员名称方案或全局前缀。")
@@ -24661,10 +24874,10 @@ class MyPlugin(Star):
             return
 
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_event_action_client(event, group_id)
+            if not client:
                 raise RuntimeError("AIOCQHTTP 平台不可用")
-            result = self._normalize_action_result(await platform.get_client().call_action(
+            result = self._normalize_action_result(await client.call_action(
                 action="set_group_card",
                 group_id=int(group_id),
                 user_id=int(user_id),
@@ -24719,10 +24932,10 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "用法：/清除群员名称 <QQ号或@成员>")
             return
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_event_action_client(event, group_id)
+            if not client:
                 raise RuntimeError("AIOCQHTTP 平台不可用")
-            result = self._normalize_action_result(await platform.get_client().call_action(
+            result = self._normalize_action_result(await client.call_action(
                 action="set_group_card",
                 group_id=int(group_id),
                 user_id=int(user_id),
@@ -24788,7 +25001,7 @@ class MyPlugin(Star):
         if not user_id:
             yield self._yield_plain(event, "无法取得你的 QQ 号。")
             return
-        client = self._get_group_action_client(group_id)
+        client = self._get_event_action_client(event, group_id)
         if not await self._is_bot_group_owner_async(group_id, client=client):
             yield self._yield_plain(event, "机器人不是本群群主，不能设置群称号。")
             return
@@ -24958,7 +25171,7 @@ class MyPlugin(Star):
         if not group_id:
             yield self._yield_plain(event, "此命令只能在群聊中使用。")
             return
-        client = self._get_group_action_client(group_id)
+        client = self._get_event_action_client(event, group_id)
         if not await self._is_bot_group_owner_async(group_id, client=client):
             yield self._yield_plain(
                 event,
@@ -25074,7 +25287,7 @@ class MyPlugin(Star):
         if not group_id:
             yield self._yield_plain(event, "此命令只能在群聊中使用。")
             return
-        client = self._get_group_action_client(group_id)
+        client = self._get_event_action_client(event, group_id)
         if not await self._is_bot_group_owner_async(group_id, client=client):
             yield self._yield_plain(
                 event,
@@ -25162,7 +25375,7 @@ class MyPlugin(Star):
         if not group_id:
             yield self._yield_plain(event, "此命令只能在群聊中使用。")
             return
-        client = self._get_group_action_client(group_id)
+        client = self._get_event_action_client(event, group_id)
         if not await self._is_bot_group_owner_async(group_id, client=client):
             yield self._yield_plain(
                 event,
@@ -25849,13 +26062,8 @@ class MyPlugin(Star):
             client = None
             call_action = None
         if not callable(call_action):
-            try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                client = platform.get_client() if platform else None
-                call_action = getattr(client, "call_action", None)
-            except Exception:
-                client = None
-                call_action = None
+            client = self._get_event_action_client(event, group_id)
+            call_action = getattr(client, "call_action", None)
         if not callable(call_action):
             logger.warning("艾特禁言执行失败 group=%s reason=platform_unavailable", group_id)
             return
@@ -26695,6 +26903,7 @@ class MyPlugin(Star):
                 message_id,
                 context=self.context,
                 group_id=group_id,
+                bot=self._get_event_action_client(event, group_id),
             )
             if not recalled:
                 logger.warning(
@@ -26914,7 +27123,11 @@ class MyPlugin(Star):
             or ""
         ).strip()
         if verification_token and not self._claim_group_admission_event(
-            "verification", group_id, user_id, verification_token
+            "verification",
+            group_id,
+            user_id,
+            verification_token,
+            self._get_event_self_id(event),
         ):
             logger.debug(
                 "跳过重复验证答案 group=%s user=%s message=%s",
@@ -27168,7 +27381,10 @@ class MyPlugin(Star):
                     group_id, user_id, game_player_name
                 ):
                     self._queue_group_card_update(
-                        group_id, user_id, game_player_name
+                        group_id,
+                        user_id,
+                        game_player_name,
+                        bot=getattr(event, "bot", None),
                     )
                     logger.warning(
                         "SteamID 已验证但 QQ 群名片设置失败 group=%s user=%s",
@@ -27355,7 +27571,16 @@ class MyPlugin(Star):
                         if platform_id and callable(getattr(self.context, "get_platform_inst", None)):
                             platform = self.context.get_platform_inst(str(platform_id))
                         if platform is None:
-                            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
+                            target_account = self._normalize_positive_id(
+                                current_pending.get("bot_account_id", "")
+                            )
+                            if target_account:
+                                raise RuntimeError(
+                                    f"验证申请所属机器人 {target_account} 当前不可用"
+                                )
+                            platform = self.context.get_platform(
+                                filter.PlatformAdapterType.AIOCQHTTP
+                            )
                         if not platform:
                             raise RuntimeError("无法获取验证消息对应的 QQ 平台实例")
                         verification_bot = platform.get_client()
@@ -27864,7 +28089,12 @@ class MyPlugin(Star):
                     if not await self._set_group_card_from_game_name(
                         group_id, user_id, game_name, bot=getattr(event, "bot", None)
                     ):
-                        self._queue_group_card_update(group_id, user_id, game_name)
+                        self._queue_group_card_update(
+                            group_id,
+                            user_id,
+                            game_name,
+                            bot=getattr(event, "bot", None),
+                        )
                 await self._send_plain(
                     event,
                     f"SteamID 数据库验证成功，已完成入群验证。"
@@ -28382,10 +28612,10 @@ class MyPlugin(Star):
         except Exception:
             pass
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_event_action_client(event, group_id)
+            if not client:
                 return False
-            result = await platform.get_client().call_action(
+            result = await client.call_action(
                 action="set_group_kick",
                 group_id=int(group_id),
                 user_id=int(user_id),
@@ -29838,7 +30068,7 @@ class MyPlugin(Star):
             f"娱乐｜{'开' if enabled else '关'}",
             f"{command_text('time_command')} - 查看当前时间",
             f"{command_text('like_command')} [QQ号 我 本人 @成员] - 给机器人好友点赞（上限 {settings['like_daily_limit']} 次）",
-            f"{command_text('music_command')} [QQ 网易云 酷狗 汽水] 歌名 - 搜索歌曲候选（默认 {music_default_source}）",
+            f"{command_text('music_command')} [QQ 网易云 酷狗 汽水] [歌名或歌手] - 不带内容显示 {music_default_source} 热门推荐",
             f"/选歌 序号 - 发送选择的音乐名片（候选保留 {self._format_music_selection_timeout(settings['music_selection_timeout'])}）",
             f"{command_text('video_command')} 关键词 - 返回视频搜索链接",
             f"{command_text('dice_command')} [面数] - 随机投掷 2-{settings['max_sides']} 面骰子",
@@ -29930,7 +30160,9 @@ class MyPlugin(Star):
             sender_id = self._get_sender_id_from_event(event)
             if sender_id:
                 # Replaces the old blocking ``await self._apply_member_identity_policy(group_id, sender_id)``.
-                self._schedule_member_identity_policy(group_id, sender_id)
+                self._schedule_member_identity_policy(
+                    group_id, sender_id, self._get_event_self_id(event)
+                )
 
         if group_id:
             group_setting = get_group_setting(group_id, "allow_slash_prefix", None)
@@ -29980,12 +30212,10 @@ class MyPlugin(Star):
         # ==================== 步骤1.5: SCUM 动态命令 ====================
         # 查询命令名称可由 Linux 网页按分群修改。装饰器命令只能在
         # 插件加载时注册固定字符串，因此必须在这里按当前配置路由。
-        scum_route = (
-            self._match_scum_dynamic_command(event, cmd)
-            if message.startswith("/")
-            or bool(getattr(event, "is_at_or_wake_command", False))
-            else None
-        )
+        # SCUM commands are intentionally usable without a slash.  The matcher
+        # compares the first token against the configured command names, so
+        # ordinary messages still fall through to replies/other handlers.
+        scum_route = self._match_scum_dynamic_command(event, cmd)
         if scum_route is not None:
             route_kind, route_argument = scum_route
             try:
@@ -30460,6 +30690,20 @@ class MyPlugin(Star):
             if part.isdigit():
                 return part
         return None
+
+    def _resolve_moderation_target_user_id(
+        self,
+        event: AstrMessageEvent,
+        command_prefixes: list[str],
+    ) -> str | None:
+        """Resolve a moderation target from a structured @ mention first."""
+        for mentioned_user_id in self._get_at_user_ids(event):
+            normalized = self._normalize_positive_id(mentioned_user_id)
+            if normalized:
+                return normalized
+        return self._normalize_positive_id(
+            self._parse_user_id(event.message_str or "", command_prefixes)
+        )
     
     def _parse_mute_command(self, message: str) -> tuple[str | None, int, str]:
         """解析禁言命令，提取用户ID、时长和理由"""
@@ -30538,6 +30782,13 @@ class MyPlugin(Star):
             return
         
         user_id, duration, reason = self._parse_mute_command(event.message_str or "")
+        mentioned_user_id = self._resolve_moderation_target_user_id(
+            event, ["/禁言", "禁言"]
+        )
+        if mentioned_user_id:
+            user_id = mentioned_user_id
+        else:
+            user_id = self._normalize_positive_id(user_id)
         
         if not user_id:
             logger.warning("[禁言] 未找到用户ID")
@@ -30629,7 +30880,9 @@ class MyPlugin(Star):
             yield self._yield_plain(event,"此命令只能在群组中使用。")
             return
 
-        user_id = self._get_at_user_id(event) or self._parse_user_id(event.message_str or "", ["/解除禁言", "解除禁言", "/解禁", "解禁"])
+        user_id = self._resolve_moderation_target_user_id(
+            event, ["/解除禁言", "解除禁言", "/解禁", "解禁"]
+        )
 
         if not user_id:
             logger.warning("[解除禁言] 未找到用户ID")
@@ -30707,17 +30960,20 @@ class MyPlugin(Star):
             return
         
         try:
-            api_result = await event.bot.set_group_whole_ban(
-                group_id=int(group_id),
-                enable=enable,
+            api_result = await self._set_group_whole_ban_action(
+                self._get_event_action_client(event, group_id), group_id, enable
             )
             if not self._api_result_succeeded(api_result):
-                raise RuntimeError(f"QQ 平台拒绝了{action_name}请求")
+                raise RuntimeError(
+                    self._onebot_failure_detail(
+                        api_result, f"QQ 平台拒绝了{action_name}请求"
+                    )
+                )
             
             add_operation_log(group_id, self._get_sender_id_from_event(event), "",
                               action_name, "", "", "")
             
-            response = f"✅️ 已开启{action_name}"if enable else f"❌️ 已关闭{action_name}"
+            response = "✅️ 已开启全体禁言" if enable else "✅️ 已解除全体禁言"
             logger.debug(f"[{action_name}] 成功")
             self._log_send(event, response, action_name)
             yield self._yield_plain(event,response)
@@ -31285,10 +31541,13 @@ class MyPlugin(Star):
                 # first account is still executing the platform request.
                 return None
             inflight.add(operation_key)
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
             event_bot = getattr(event, "bot", None)
-            client = platform.get_client() if platform else None
-            if platform or any(
+            client = (
+                event_bot
+                if callable(getattr(event_bot, "call_action", None))
+                else self._get_group_action_client(group_id)
+            )
+            if client or any(
                 callable(getattr(event_bot, method, None))
                 for method in ("set_group_kick", "call_action")
             ):
@@ -31916,9 +32175,9 @@ class MyPlugin(Star):
             return
         
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if platform:
-                await platform.get_client().call_action(
+            client = self._get_event_action_client(event, group_id)
+            if client:
+                await client.call_action(
                     action="set_group_add_request",
                     flag=flag,
                     sub_type="add",
@@ -32020,10 +32279,10 @@ class MyPlugin(Star):
             return
         
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if platform:
+            client = self._get_event_action_client(event, group_id)
+            if client:
                 # 统一使用 set_group_add_request 拒绝入群请求
-                await platform.get_client().call_action(
+                await client.call_action(
                     action="set_group_add_request",
                     flag=flag,
                     sub_type="add",
@@ -32205,11 +32464,11 @@ class MyPlugin(Star):
         flag = pending.get("flag", "")
         if flag:
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if not platform:
+                client = self._get_event_action_client(event, group_id)
+                if not client:
                     yield self._yield_plain(event, "无法获取平台实例")
                     return
-                await platform.get_client().call_action(
+                await client.call_action(
                     action="set_group_add_request",
                     flag=flag,
                     sub_type="add",
@@ -32278,11 +32537,11 @@ class MyPlugin(Star):
             return
 
         try:
-            platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-            if not platform:
+            client = self._get_event_action_client(event, group_id)
+            if not client:
                 yield self._yield_plain(event,"无法获取平台实例")
                 return
-            await platform.get_client().call_action(
+            await client.call_action(
                 action="set_group_add_request",
                 flag=flag,
                 sub_type="add",
@@ -32999,10 +33258,10 @@ class MyPlugin(Star):
             # a normal math/ID group must not remain pending until timeout.
             if approval_mode == "steamid" and pending.get("flag"):
                 try:
-                    platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                    if not platform:
+                    client = self._get_event_action_client(event, group_id)
+                    if not client:
                         raise RuntimeError("platform_unavailable")
-                    result = await platform.get_client().call_action(
+                    result = await client.call_action(
                         action="set_group_add_request",
                         flag=str(pending.get("flag", "")),
                         sub_type="add",
@@ -33061,7 +33320,10 @@ class MyPlugin(Star):
                     group_id, user_id, game_player_name, bot=getattr(event, "bot", None)
                 ):
                     self._queue_group_card_update(
-                        group_id, user_id, game_player_name
+                        group_id,
+                        user_id,
+                        game_player_name,
+                        bot=getattr(event, "bot", None),
                     )
                     logger.warning(
                         "SteamID 已验证但 QQ 群名片设置失败 group=%s user=%s",
@@ -36568,22 +36830,28 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
             str(self.qqadmin_blacklist_message),
         )
         
+        event_client = self._get_event_action_client(event, group_id)
+
         # 执行动作
         if filter_action == "warn":
             # 发送警告消息（带@用户）
             from astrbot.core.message.components import At, Plain
             chain = [At(qq=int(user_id)), Plain(" " + warn_message)]
-            await self._send_group_msg_with_id(group_id, chain, context=self.context)
+            await self._send_group_msg_with_id(
+                group_id,
+                chain,
+                context=self.context,
+                bot=event_client,
+            )
         elif filter_action in {"delete", "delete_warn"}:
             deleted = False
             try:
                 message_id = self._get_event_message_id(event)
                 if message_id is None:
                     raise RuntimeError("事件中没有消息 ID")
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if not platform:
+                if not event_client:
                     raise RuntimeError("AIOCQHTTP 平台不可用")
-                delete_result = await platform.get_client().call_action(
+                delete_result = await event_client.call_action(
                     action="delete_msg", message_id=int(message_id)
                 )
                 if not self._api_result_succeeded(delete_result):
@@ -36601,7 +36869,9 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                 from astrbot.core.message.components import At, Plain
 
                 chain = [At(qq=int(user_id)), Plain(" " + warn_message)]
-                await self._send_group_msg_with_id(group_id, chain, context=self.context)
+                await self._send_group_msg_with_id(
+                    group_id, chain, context=self.context, bot=event_client
+                )
                 logger.debug(
                     "[关键词过滤] 撤回并警告 group=%s user=%s deleted=%s",
                     group_id,
@@ -36610,9 +36880,8 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                 )
         elif filter_action == "mute":
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    api_result = await platform.get_client().call_action(
+                if event_client:
+                    api_result = await event_client.call_action(
                         action="set_group_ban",
                         group_id=int(group_id),
                         user_id=int(user_id),
@@ -36621,11 +36890,15 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                     if not self._api_result_succeeded(api_result):
                         raise RuntimeError("QQ 平台拒绝了过滤禁言请求")
                     logger.debug(f"[关键词过滤] 已禁言用户 {user_id}，时长 {filter_mute_duration}s")
-                    await self._send_group_msg(group_id, mute_message, context=self.context)
+                    await self._send_group_msg(
+                        group_id, mute_message, context=self.context, bot=event_client
+                    )
             except Exception as e:
                 logger.error(f"禁言失败: {e}")
                 # 禁言失败时仍然发送警告消息
-                await self._send_group_msg(group_id, warn_message, context=self.context)
+                await self._send_group_msg(
+                    group_id, warn_message, context=self.context, bot=event_client
+                )
         elif filter_action == "kick":
             try:
                 logger.warning(
@@ -36634,9 +36907,8 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                     user_id,
                     str(matched_content)[:80],
                 )
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    api_result = await platform.get_client().call_action(
+                if event_client:
+                    api_result = await event_client.call_action(
                         action="set_group_kick",
                         group_id=int(group_id),
                         user_id=int(user_id),
@@ -36645,7 +36917,9 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                     if not self._api_result_succeeded(api_result):
                         raise RuntimeError("QQ 平台拒绝了过滤踢出请求")
                     logger.debug(f"[关键词过滤] 已踢出用户 {user_id}，关键词:'{matched_content}'")
-                    await self._send_group_msg(group_id, kick_message, context=self.context)
+                    await self._send_group_msg(
+                        group_id, kick_message, context=self.context, bot=event_client
+                    )
             except Exception as e:
                 logger.error(f"踢人失败: {e}")
         elif filter_action == "blacklist":
@@ -36664,13 +36938,14 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                     user_id,
                     str(matched_content)[:80],
                 )
-                await self._send_group_msg(group_id, warn_message, context=self.context)
+                await self._send_group_msg(
+                    group_id, warn_message, context=self.context, bot=event_client
+                )
                 return
             # 踢出群
             try:
-                platform = self.context.get_platform(filter.PlatformAdapterType.AIOCQHTTP)
-                if platform:
-                    api_result = await platform.get_client().call_action(
+                if event_client:
+                    api_result = await event_client.call_action(
                         action="set_group_kick",
                         group_id=int(group_id),
                         user_id=int(user_id),
@@ -36679,7 +36954,9 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                     if not self._api_result_succeeded(api_result):
                         raise RuntimeError("QQ 平台拒绝了关键词过滤踢出请求")
                     logger.debug(f"[关键词过滤] 已拉黑并踢出用户 {user_id}，关键词:'{matched_content}'")
-                    await self._send_group_msg(group_id, blacklist_message, context=self.context)
+                    await self._send_group_msg(
+                        group_id, blacklist_message, context=self.context, bot=event_client
+                    )
             except Exception as e:
                 logger.error(f"拉黑并踢出失败: {e}")
         

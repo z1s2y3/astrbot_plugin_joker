@@ -135,7 +135,7 @@ class GroupConfigSnapshot(Base):
 
 
 class GroupClientSync(Base):
-    """Per-installation ACK cursor for a group-authorized web projection."""
+    """Explicit Windows execution binding, ACK cursor, and runtime status."""
 
     __tablename__ = "portal_group_client_sync"
     __table_args__ = (
@@ -150,6 +150,13 @@ class GroupClientSync(Base):
     sync_error: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     pull_requested: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False
+    )
+    # Runtime state belongs to one Windows installation, not to the shared
+    # group configuration. Keeping it here prevents a second Windows bot from
+    # replacing the first Windows bot's observed accounts or live panels.
+    runtime_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    runtime_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
     )
 
 

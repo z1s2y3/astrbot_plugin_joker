@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - package imported through its parent
         permission_label,
         split_command_aliases,
     )
-from .models import AuditLog, GroupAccess, GroupConfigSnapshot, User, utcnow
+from .models import AuditLog, GroupAccess, GroupClientSync, GroupConfigSnapshot, User, utcnow
 from . import remote_store, reply_asset_service
 from .security import card_fingerprint, mask_card, normalize_card, validate_group_id
 from .settings import Settings
@@ -2052,7 +2052,7 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
     entertainment_rows = [
         (command_display(entertainment.get("time_command"), "当前时间"), "直接发送", enabled("entertainment") and bool(entertainment.get("time_enabled", True))),
         (command_display(like_command, "赞我"), "QQ号|我|本人|@成员", enabled("entertainment") and bool(entertainment.get("like_enabled", True))),
-        (command_display(entertainment.get("music_command"), "点歌"), "歌名", enabled("entertainment") and bool(entertainment.get("music_enabled", True))),
+        (command_display(entertainment.get("music_command"), "点歌"), "[歌名或歌手]", enabled("entertainment") and bool(entertainment.get("music_enabled", True))),
         (command_display(entertainment.get("video_command"), "搜索视频"), "关键词", enabled("entertainment") and bool(entertainment.get("video_enabled", True))),
         (command_display(entertainment.get("dice_command"), "骰子"), "[面数]", enabled("entertainment") and bool(entertainment.get("dice_enabled", True))),
         (command_display(entertainment.get("rps_command"), "猜拳"), "石头|剪刀|布", enabled("entertainment") and bool(entertainment.get("rps_enabled", True))),
@@ -3020,6 +3020,7 @@ def get_group_view(
         logger.exception("Unable to load player replies group_id=%s", group_id)
         player_replies = []
 
+    execution_bindings: list[dict[str, Any]] = []
     if remote_data_mode():
         snapshot = remote_snapshot
         if snapshot is None:
@@ -3036,6 +3037,75 @@ def get_group_view(
         sync = _safe_sync_state(
             snapshot, offline_after_seconds, client_last_seen_at
         )
+        liveness_map = get_execution_client_liveness_map(db)
+        rows = list(
+            db.scalars(
+                select(GroupClientSync)
+                .where(GroupClientSync.group_id == str(group_id))
+                .order_by(GroupClientSync.client_id)
+            )
+        )
+        known_client_ids = {str(item.client_id or "").strip() for item in rows}
+        primary_client_id = str(getattr(snapshot, "client_id", "") or "").strip()
+        if primary_client_id and primary_client_id not in known_client_ids:
+            rows.append(
+                GroupClientSync(
+                    group_id=str(group_id),
+                    client_id=primary_client_id,
+                    applied_revision=getattr(snapshot, "applied_revision", 0),
+                    last_seen_at=getattr(snapshot, "last_seen_at", None),
+                )
+            )
+        stale_before = utcnow() - timedelta(seconds=offline_after_seconds)
+        for item in rows:
+            client_id = str(item.client_id or "").strip()
+            if not client_id:
+                continue
+            last_seen = liveness_map.get(client_id) or item.last_seen_at
+            if not isinstance(last_seen, datetime):
+                last_seen = None
+            if getattr(last_seen, "tzinfo", None) is not None:
+                last_seen = last_seen.astimezone(timezone.utc).replace(tzinfo=None)
+            online = bool(last_seen and last_seen >= stale_before)
+            if last_seen:
+                china_time = last_seen.replace(tzinfo=timezone.utc).astimezone(
+                    timezone(timedelta(hours=8))
+                )
+                last_seen_text = china_time.strftime("%Y-%m-%d %H:%M")
+            else:
+                last_seen_text = "尚未连接"
+            try:
+                applied_revision = max(0, int(item.applied_revision or 0))
+            except (TypeError, ValueError, OverflowError):
+                applied_revision = 0
+            raw_runtime = getattr(item, "runtime_json", None)
+            runtime_execution = (
+                raw_runtime.get("execution", {})
+                if isinstance(raw_runtime, dict)
+                else {}
+            )
+            raw_accounts = (
+                runtime_execution.get("bot_accounts", [])
+                if isinstance(runtime_execution, dict)
+                else []
+            )
+            bot_accounts: list[str] = []
+            if isinstance(raw_accounts, list):
+                for raw_account in raw_accounts[:20]:
+                    account_id = str(raw_account or "").strip()
+                    if account_id.isdigit() and 5 <= len(account_id) <= 20:
+                        if account_id not in bot_accounts:
+                            bot_accounts.append(account_id)
+            execution_bindings.append(
+                {
+                    "client_suffix": client_id[-10:],
+                    "primary": client_id == primary_client_id,
+                    "online": online,
+                    "applied_revision": applied_revision,
+                    "last_seen_text": last_seen_text,
+                    "bot_accounts_text": "、".join(bot_accounts) or "尚未上报",
+                }
+            )
         blacklist_summary, stats_summary = _remote_runtime_summaries(snapshot)
         runtime_panels = _normalize_runtime_panels(
             getattr(snapshot, "runtime_json", None) if snapshot is not None else None,
@@ -3097,6 +3167,7 @@ def get_group_view(
         "runtime_panels": runtime_panels,
         "global_defaults": global_defaults,
         "sync": sync,
+        "execution_bindings": execution_bindings,
     }
 
 

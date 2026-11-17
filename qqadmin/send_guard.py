@@ -146,7 +146,15 @@ def can_send_group_message(
         logger.warning(f"Unable to read power state for group {normalized_group_id}: {exc}")
         return False
 
-    if not isinstance(features, dict) or features.get("power_status") != "on":
+    if not isinstance(features, dict):
+        logger.debug(f"Blocked group message because group features are invalid: {normalized_group_id}")
+        return False
+
+    # Older group snapshots did not persist the runtime power flag.  Treat a
+    # missing/empty value as the historical default (on), while keeping an
+    # explicit off value authoritative.
+    power_status = str(features.get("power_status") or "on").strip().lower()
+    if power_status != "on":
         logger.debug(f"Blocked group message because group is not powered on: {normalized_group_id}")
         return False
 

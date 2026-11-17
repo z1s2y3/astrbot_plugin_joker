@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import aiohttp
 import httpx
 from astrbot.api import logger
 
@@ -399,6 +400,9 @@ _SERIALIZED_PORTAL_WRITE_ENDPOINTS = frozenset({
     "/api/sync/v1/message-cache",
 })
 _HTTP_KEEPALIVE_SECONDS = 60.0
+_CONTROL_WEBSOCKET_PATH = "/api/sync/v1/control-ws"
+_CONTROL_WEBSOCKET_PROTOCOL = "joker-sync-control-v1"
+_CONTROL_WEBSOCKET_RECONNECT_SECONDS = 5.0
 
 
 def _persistent_client_id() -> str:
@@ -757,12 +761,6 @@ def build_group_payload(
     payload: dict[str, Any] = {"group_id": str(group_id)}
     if include_config:
         payload["config"] = _sync_projection_module().project_group_config(config)
-        # Keep the local edit time outside the privacy-limited projection so
-        # Linux can resolve a Windows command racing a pending web revision.
-        try:
-            payload["local_updated_at"] = max(0, int(config.get("updated_at", 0) or 0))
-        except (TypeError, ValueError, OverflowError):
-            payload["local_updated_at"] = 0
     if include_auth:
         if auth_info is None:
             # Compatibility path for existing callers outside ``sync_once``.
@@ -1050,7 +1048,9 @@ def _message_cache_upload_payloads(
     return payloads
 
 
-def build_runtime_summary(group_id: str) -> dict[str, Any]:
+def build_runtime_summary(
+    group_id: str, *, bot_accounts: Any = None
+) -> dict[str, Any]:
     """Build a small read-only view of Windows runtime records.
 
     The portal uses this to render read-only runtime panels.  It is intentionally
@@ -1063,6 +1063,16 @@ def build_runtime_summary(group_id: str) -> dict[str, Any]:
     # heartbeat timestamp here: it would make an otherwise identical runtime
     # summary appear changed every interval and force a full upload.
     summary: dict[str, Any] = {}
+    normalized_accounts: list[str] = []
+    if isinstance(bot_accounts, (list, tuple, set)):
+        for raw_account in list(bot_accounts)[:20]:
+            account_id = str(raw_account or "").strip()
+            if (
+                re.fullmatch(r"\d{5,20}", account_id)
+                and account_id not in normalized_accounts
+            ):
+                normalized_accounts.append(account_id)
+    summary["execution"] = {"bot_accounts": normalized_accounts}
     # Reuse the latest member directory to turn QQ IDs in runtime records into
     # recognisable group names.  It is a display aid only; moderation state is
     # still read from its dedicated local stores.
@@ -1729,6 +1739,7 @@ class PortalSyncClient:
         portal_action_callback: Callable[[str, list[dict[str, Any]]], Any] | None = None,
         local_group_ids_callback: Callable[[], Any] | None = None,
         execution_control_callback: Callable[[dict[str, Any]], Any] | None = None,
+        runtime_bot_accounts_callback: Callable[[str], Any] | None = None,
     ) -> None:
         self.base_url = str(base_url or "").strip().rstrip("/")
         # SCUM is an isolated read-only path. It may use a dedicated relay
@@ -1756,6 +1767,7 @@ class PortalSyncClient:
         self.portal_action_callback = portal_action_callback
         self.local_group_ids_callback = local_group_ids_callback
         self.execution_control_callback = execution_control_callback
+        self.runtime_bot_accounts_callback = runtime_bot_accounts_callback
         self.last_success_at = 0
         self.last_error = ""
         self._last_error_log_code = ""
@@ -1793,6 +1805,12 @@ class PortalSyncClient:
         # explicit dirty set so the Windows change is sent immediately.
         self._forced_config_group_ids: set[str] = set()
         self._manual_web_pull_group_ids: set[str] = set()
+        # The portal never dials Windows.  This authenticated outbound channel
+        # lets a web save wake an already connected Windows worker immediately;
+        # the normal HTTPS exchange still transfers the authoritative config.
+        self._control_stop_event = asyncio.Event()
+        self._control_task: asyncio.Task[None] | None = None
+        self._control_connected = False
         # ``None`` means the server scope has not been negotiated yet.  The
         # first request is deliberately auth-only and contains no group config,
         # runtime summary or message log.  A new portal returns the bound IDs;
@@ -1932,6 +1950,20 @@ class PortalSyncClient:
                 await result
         except Exception:
             logger.debug("Unable to discard failed portal HTTP client", exc_info=True)
+
+    def _build_runtime_summary(self, group_id: str) -> dict[str, Any]:
+        """Build a summary with the locally observed QQ bot accounts."""
+
+        bot_accounts: Any = []
+        callback = self.runtime_bot_accounts_callback
+        if callable(callback):
+            try:
+                bot_accounts = callback(str(group_id))
+            except Exception:
+                logger.debug(
+                    "读取本机机器人账号列表失败 group=%s", group_id, exc_info=True
+                )
+        return build_runtime_summary(group_id, bot_accounts=bot_accounts)
 
     @property
     def configuration_error(self) -> str:
@@ -2597,7 +2629,7 @@ class PortalSyncClient:
         self._runtime_pending_ack_group_ids.discard(normalized_group)
         self._runtime_dirty_group_ids.discard(normalized_group)
         try:
-            self._last_runtime_summaries[normalized_group] = build_runtime_summary(
+            self._last_runtime_summaries[normalized_group] = self._build_runtime_summary(
                 normalized_group
             )
         except Exception:
@@ -3980,6 +4012,7 @@ class PortalSyncClient:
 
     async def aclose(self) -> None:
         """Cancel portal asset/database work when sync is reconfigured."""
+        await self._close_control_websocket()
         tasks = tuple(self._reply_asset_tasks.values()) + tuple(
             self._database_snapshot_tasks.values()
         )
@@ -4191,10 +4224,128 @@ class PortalSyncClient:
             # a heartbeat failure alone must never discard local data.
             logger.debug("网页轻量心跳失败", exc_info=True)
 
+    def _control_websocket_url(self) -> str:
+        """Build the portal-owned outbound control socket URL."""
+
+        try:
+            parsed = urlsplit(self.base_url)
+        except ValueError:
+            return ""
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            return ""
+        base_path = parsed.path.rstrip("/")
+        return parsed._replace(
+            scheme="wss",
+            path=f"{base_path}{_CONTROL_WEBSOCKET_PATH}",
+            query="",
+            fragment="",
+        ).geturl()
+
+    async def _close_control_websocket(self) -> None:
+        """Stop the optional notification socket without affecting HTTPS sync."""
+
+        self._control_stop_event.set()
+        task = self._control_task
+        self._control_task = None
+        self._control_connected = False
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def _run_control_websocket(self) -> None:
+        """Wake the sync loop immediately after Linux saves a group revision."""
+
+        endpoint = self._control_websocket_url()
+        if not endpoint:
+            return
+        timeout = aiohttp.ClientTimeout(total=None, connect=10.0, sock_read=None)
+        connector = aiohttp.TCPConnector(limit=1, ttl_dns_cache=300)
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            trust_env=False,
+        ) as session:
+            while not self._control_stop_event.is_set():
+                try:
+                    headers = {
+                        "Authorization": f"Bearer {self.token}",
+                        "X-Joker-Client": self.client_id,
+                    }
+                    async with session.ws_connect(
+                        endpoint,
+                        headers=headers,
+                        heartbeat=20.0,
+                        max_msg_size=64 * 1024,
+                    ) as websocket:
+                        self._control_connected = True
+                        await websocket.send_json(
+                            {
+                                "type": "hello",
+                                "protocol": _CONTROL_WEBSOCKET_PROTOCOL,
+                                "client_id": self.client_id,
+                            }
+                        )
+                        async for incoming in websocket:
+                            if incoming.type == aiohttp.WSMsgType.TEXT:
+                                try:
+                                    message = json.loads(incoming.data)
+                                except (TypeError, ValueError, json.JSONDecodeError):
+                                    continue
+                                if not isinstance(message, dict):
+                                    continue
+                                message_type = str(message.get("type", "")).strip().lower()
+                                if message_type == "config_changed":
+                                    group_id = self._valid_failure_group_id(
+                                        message.get("group_id")
+                                    )
+                                    try:
+                                        revision = int(message.get("revision", 0) or 0)
+                                    except (TypeError, ValueError, OverflowError):
+                                        revision = 0
+                                    if group_id and revision > 0:
+                                        # Do not accept a config payload on the
+                                        # socket. The normal token-authenticated
+                                        # exchange remains the only source.
+                                        self.request_sync()
+                                        logger.debug(
+                                            "收到网页分群配置通知 group=%s revision=%s",
+                                            group_id,
+                                            revision,
+                                        )
+                                elif message_type == "ping":
+                                    await websocket.send_json({"type": "ping"})
+                            elif incoming.type in {
+                                aiohttp.WSMsgType.CLOSE,
+                                aiohttp.WSMsgType.CLOSED,
+                                aiohttp.WSMsgType.ERROR,
+                            }:
+                                break
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # The periodic HTTPS exchange is the durable fallback.
+                    # Keep control-channel failures out of user-facing sync
+                    # errors because this optional latency optimization cannot
+                    # make existing saved data unavailable.
+                    logger.debug("网页配置通知通道暂不可用", exc_info=True)
+                finally:
+                    self._control_connected = False
+                try:
+                    await asyncio.wait_for(
+                        self._control_stop_event.wait(),
+                        timeout=_CONTROL_WEBSOCKET_RECONNECT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
     async def run_forever(self) -> None:
         if not self.configured:
             logger.warning("网页同步未启动：%s", self.configuration_error)
             return
+        self._control_stop_event.clear()
+        if self._control_task is None or self._control_task.done():
+            self._control_task = asyncio.create_task(self._run_control_websocket())
         logger.debug("网页数据同步已启动：%s（间隔 %ss）", self.base_url, self.interval_seconds)
         try:
             while True:
@@ -4507,28 +4658,9 @@ class PortalSyncClient:
                 or group_id in self._forced_config_group_ids
             )
         ]
-        # A web save and a Windows-side command can cross in transit.  The
-        # portal deliberately returns a pending web revision before accepting
-        # the local payload in that exchange, which used to let an old web
-        # snapshot restore a reply/rule that Windows had just deleted.  Only
-        # treat a group as locally newer after this client has already
-        # acknowledged a prior full config snapshot.  Initial bootstraps must
-        # still be allowed to receive a legitimate existing web revision.
-        locally_changed_config_group_ids: set[str] = set()
-        for item in changed_groups:
-            group_id = self._valid_failure_group_id(item.get("group_id"))
-            config = item.get("config") if isinstance(item, dict) else None
-            previous = self._last_uploaded.get(group_id) if group_id else None
-            previous_config = (
-                previous.get("config") if isinstance(previous, dict) else None
-            )
-            if (
-                group_id
-                and isinstance(config, dict)
-                and isinstance(previous_config, dict)
-                and previous_config != config
-            ):
-                locally_changed_config_group_ids.add(group_id)
+        # Linux is authoritative for portal-managed group configuration. A
+        # local Windows write is uploaded immediately when no web revision is
+        # pending, but never acknowledges or replaces an un-applied web save.
         # An unchanged bootstrap card is intentionally not part of the wire
         # inventory.  Including every unbound local ID here would make the
         # portal issue a missing-snapshot hint forever and defeat the reduced
@@ -4574,7 +4706,7 @@ class PortalSyncClient:
             else []
         )
         current_runtime_summaries = {
-            group_id: build_runtime_summary(group_id)
+            group_id: self._build_runtime_summary(group_id)
             for group_id in runtime_group_ids
         }
         runtime_summaries = {
@@ -4873,7 +5005,7 @@ class PortalSyncClient:
             # exchange's local projection as canonical yet.  Do not advance
             # the Windows delta cache for that group before the ACK: if the
             # ACK times out, the next heartbeat must resend the local change
-            # and win the same Windows-authoritative conflict check above.
+            # after Linux has finished applying its canonical web revision.
             pending_change_group_ids = {
                 group_id
                 for change in (result.get("changes", []) if isinstance(result, dict) else [])
@@ -5006,11 +5138,10 @@ class PortalSyncClient:
 
         applied: list[dict[str, Any]] = []
         # ``applied`` is also the ACK payload.  Keep the projection actually
-        # confirmed by the portal so the local delta cache reflects a web
-        # merge or a Windows-authoritative conflict resolution, rather than
-        # an older payload captured just before the exchange started.
+        # confirmed by the portal so the local delta cache reflects the Linux
+        # canonical revision rather than an older payload captured before the
+        # exchange started.
         acknowledged_config_cache: dict[str, dict[str, Any]] = {}
-        local_conflicts = 0
         reply_asset_configs: dict[str, dict[str, Any]] = {}
         database_snapshot_configs: dict[str, dict[str, Any]] = {}
         failed_groups = 0
@@ -5047,76 +5178,6 @@ class PortalSyncClient:
                 is_current_web_revision = (
                     str(change.get("source", "")).strip().lower() == "web"
                 )
-                if (
-                    is_current_web_revision
-                    and group_id in locally_changed_config_group_ids
-                    and group_id not in self._manual_web_pull_group_ids
-                    and change.get("manual_pull") is not True
-                ):
-                    # A Windows command/config edit must not be overwritten by
-                    # an older web revision, including for groups that are
-                    # already registered in the portal-managed scope. The
-                    # local edit is the actionable change that triggered this
-                    # exchange; acknowledge the pending web revision with the
-                    # current Windows projection so the portal can converge.
-                    local_projection = projection_module.project_group_config(current)
-                    if isinstance(local_projection, dict):
-                        local_projection = dict(local_projection)
-                        local_projection["group_id"] = group_id
-                        remote_projection = dict(projected)
-                        remote_projection["group_id"] = group_id
-                        if local_projection != remote_projection:
-                            # Linux owns command names.  A Windows-side
-                            # runtime write can make the full projections
-                            # differ at the same moment a portal command is
-                            # saved; apply only the portal-owned command
-                            # fields instead of discarding that web revision.
-                            merge_commands = getattr(
-                                projection_module,
-                                "merge_portal_command_projection",
-                                None,
-                            )
-                            command_projection = (
-                                merge_commands(local_projection, remote_projection)
-                                if callable(merge_commands)
-                                else local_projection
-                            )
-                            if command_projection != local_projection:
-                                projected = command_projection
-                                _print_sync_group_action(
-                                    "网页指令覆盖本地旧配置",
-                                    group_id,
-                                    detail=(
-                                        "Linux 网页指令为准，已优先应用命令名称；"
-                                        "其他 Windows 运行配置保持不变"
-                                    ),
-                                )
-                            else:
-                                change_detail = _sync_config_detail(
-                                    remote_projection,
-                                    local_projection,
-                                    revision,
-                                    change,
-                                )
-                                _print_sync_group_action(
-                                    "网页旧配置已跳过",
-                                    group_id,
-                                    detail=(
-                                        "本次已检测到 Windows 本地配置变更；"
-                                        "按 Windows 为准确认网页旧修订；"
-                                        + change_detail
-                                    ),
-                                )
-                                applied.append(
-                                    {
-                                        "group_id": group_id,
-                                        "revision": revision,
-                                        "config": local_projection,
-                                    }
-                                )
-                                acknowledged_config_cache[group_id] = local_projection
-                                local_conflicts += 1
-                                continue
                 if is_current_web_revision:
                     try:
                         merged = projection_module.merge_group_projection(
@@ -5374,7 +5435,6 @@ class PortalSyncClient:
             "uploaded": len(changed_groups),
             "console_events": len(console_events),
             "applied": len(applied),
-            "local_conflicts": local_conflicts,
             "failed": failed_groups,
             "reported_failures": len(reported_failures),
             "resync_requested": len(missing_group_ids | refresh_group_ids),

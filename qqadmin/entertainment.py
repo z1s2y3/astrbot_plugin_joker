@@ -36,6 +36,9 @@ MAX_LIKES_PER_API_CALL = 10
 MAX_MUSIC_POOL_ITEMS = 50
 MAX_MUSIC_KEYWORD_LENGTH = 80
 MAX_MUSIC_SEARCH_RESULTS = 8
+# Used when a member invokes the song command without a song title or artist.
+# The selected music source still determines the returned candidates.
+DEFAULT_MUSIC_RECOMMENDATION_QUERY = "热门歌曲"
 # Used when a scheduled random-music task has no fixed song or artist.
 DEFAULT_RANDOM_MUSIC_KEYWORDS = (
     "周杰伦", "林俊杰", "陈奕迅", "薛之谦", "张杰", "邓紫棋", "热门歌曲"
@@ -765,14 +768,22 @@ def resolve_music_search_request(
     *,
     providers: object = None,
     default_provider: object = None,
+    allow_recommendation: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
-    """Parse one explicit source, otherwise use the group's default source."""
+    """Parse one explicit source, otherwise use the group's default source.
+
+    When ``allow_recommendation`` is enabled, an empty argument resolves to
+    the default source's popular-music search instead of raising a usage
+    error. Explicit source prefixes still require a song name or artist.
+    """
     enabled = normalize_music_providers(providers)
     preferred = str(default_provider or "").strip().lower()
     if preferred not in enabled:
         preferred = enabled[0]
     query = _clean_text(argument, limit=MAX_MUSIC_KEYWORD_LENGTH)
     if not query:
+        if allow_recommendation:
+            return DEFAULT_MUSIC_RECOMMENDATION_QUERY, (preferred,)
         raise ValueError("请输入歌曲名称，例如 /点歌 晴天")
     source_token, separator, remainder = query.partition(" ")
     provider = _MUSIC_PROVIDER_ALIASES.get(
@@ -1605,6 +1616,7 @@ __all__ = [
     "MAX_LIKES_PER_API_CALL",
     "MAX_MUSIC_POOL_ITEMS",
     "MAX_MUSIC_SEARCH_RESULTS",
+    "DEFAULT_MUSIC_RECOMMENDATION_QUERY",
     "MUSIC_SIGN_URL",
     "MUSIC_SIGN_TIMEOUT_SECONDS",
     "MUSIC_PLAYBACK_TIMEOUT_SECONDS",

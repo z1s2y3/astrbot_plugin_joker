@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.465",
+    [string]$Version = "1.11.474",
     [switch]$PreservePreviousReleases
 )
 
@@ -50,7 +50,7 @@ $manifest = [ordered]@{
     synchronization = [ordered]@{
         windows_executes = $true
         ftp_database_is_validation_authority = $true
-        websocket_paths = @("/api/sync/v1/ws", "/api/game/v1/ws")
+        websocket_paths = @("/api/sync/v1/ws", "/api/game/v1/ws", "/api/sync/v1/control-ws")
     }
 }
 $manifestPath = Join-Path $packageRoot "Joker_Baota_Remote_v$Version-release.json"

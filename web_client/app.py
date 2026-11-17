@@ -180,6 +180,11 @@ from .websocket_api import (
     GameWebSocketHub,
     serve_game_websocket,
 )
+from .control_websocket import (
+    CONTROL_WS_CLOSE_FORBIDDEN,
+    PortalControlHub,
+    serve_portal_control_websocket,
+)
 from .websocket_settings import (
     game_websocket_user_view,
     game_websocket_runtime_enabled,
@@ -855,7 +860,7 @@ def _process_sync_exchange(
                 "game_auth_source_complete": game_auth_source_complete,
                 "sync_scope_complete": bool(sync_scope_complete),
             }
-        changes = remote_store.apply_bot_exchange(
+        exchange_result = remote_store.apply_bot_exchange(
             db,
             client_id,
             groups,
@@ -867,7 +872,13 @@ def _process_sync_exchange(
             sync_scope_complete=sync_scope_complete,
             game_auth_source_complete=game_auth_source_complete,
             local_group_ids=local_group_ids,
+            return_config_notifications=True,
         )
+        if isinstance(exchange_result, tuple):
+            changes, config_notifications = exchange_result
+        else:
+            changes = exchange_result
+            config_notifications = []
         # Resolve the web-account scope before accepting failure reports too;
         # an older Windows process must not mark an unbound snapshot as a web
         # configuration failure after scoped sync has been enabled.
@@ -951,7 +962,7 @@ def _process_sync_exchange(
             if group_id not in bound_group_id_set:
                 continue
             snapshot = remote_store.get_sync_snapshot(db, group_id)
-            if snapshot is not None and str(snapshot.client_id or "") == client_id:
+            if snapshot is not None and group_id in bound_group_id_set:
                 runtime_accepted_group_ids.append(group_id)
         runtime_accepted_group_ids.sort()
         bound_group_id_set = set(bound_group_ids)
@@ -1053,6 +1064,9 @@ def _process_sync_exchange(
             "game_auth_source_complete": game_auth_source_complete,
             "sync_scope_complete": bool(sync_scope_complete),
             "execution_control": execution_control,
+            # Internal post-commit work consumed by the API route. It never
+            # reaches Windows or browser clients.
+            "_config_notifications": config_notifications,
         }
         db.commit()
         return response
@@ -1912,6 +1926,42 @@ def _owned_group_or_redirect(
     return access
 
 
+def _queue_web_config_push(
+    request: Request,
+    group_id: str,
+    revision: int,
+    client_ids: set[str],
+) -> None:
+    """Wake online Windows workers after the new revision is committed."""
+
+    if not client_ids:
+        return
+    hub = getattr(request.app.state, "portal_control_ws", None)
+    notify = getattr(hub, "notify_config_changed", None)
+    if not callable(notify):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(notify(client_ids, group_id, revision))
+
+    def _report_notification_failure(completed: asyncio.Task) -> None:
+        if completed.cancelled():
+            return
+        try:
+            completed.result()
+        except Exception:
+            logger.debug(
+                "网页配置实时通知失败 group=%s revision=%s",
+                group_id,
+                revision,
+                exc_info=True,
+            )
+
+    task.add_done_callback(_report_notification_failure)
+
+
 def _snapshot_and_log(
     request: Request,
     db: Session,
@@ -1922,6 +1972,7 @@ def _snapshot_and_log(
     changes: dict | None = None,
 ) -> None:
     logged_changes = dict(changes) if isinstance(changes, dict) else {}
+    config_push: tuple[int, set[str]] | None = None
     if not remote_data_mode():
         config = group_config_module().get_group_config(group_id)
         upsert_snapshot(db, group_id, config, user.id)
@@ -1951,8 +2002,15 @@ def _snapshot_and_log(
                 "saved_at": str(updated_at or ""),
                 "state": "pending",
             }
+            if revision > applied_revision:
+                config_push = (
+                    revision,
+                    remote_store.group_sync_client_ids(db, group_id),
+                )
     add_audit_log(db, user, group_id, action, summary, request, logged_changes)
     db.commit()
+    if config_push is not None:
+        _queue_web_config_push(request, group_id, *config_push)
 
 
 def _request_group_page_refresh_once(
@@ -2236,6 +2294,7 @@ def create_app() -> FastAPI:
         finally:
             # Do not leave pending game calls/futures attached to a worker
             # when Uvicorn is reloaded or the service is stopped gracefully.
+            await app.state.portal_control_ws.close()
             await app.state.game_ws.close()
             await app.state.scum_query.close()
 
@@ -2251,6 +2310,10 @@ def create_app() -> FastAPI:
     # in-memory hub only tracks currently connected workers and is recreated
     # on process restart.
     app.state.game_ws = GameWebSocketHub()
+    # The configuration control channel uses the same outbound-only network
+    # direction as HTTPS sync: Windows connects to Linux, and Linux only
+    # wakes an already connected worker after a web save.
+    app.state.portal_control_ws = PortalControlHub()
     # SCUM provider traffic is executed from Linux. Windows only uses the
     # authenticated sync endpoint below, which avoids its unreliable route to
     # the external server APIs and keeps one short-lived query cache here.
@@ -2684,6 +2747,19 @@ def create_app() -> FastAPI:
             websocket,
             app.state.game_ws,
             expected_token=game_token,
+        )
+
+    @app.websocket("/api/sync/v1/control-ws")
+    async def portal_control_websocket(websocket: WebSocket):
+        """Wake connected Windows workers after a Linux web configuration save."""
+
+        if settings.data_mode != "remote" or not str(settings.sync_token or "").strip():
+            await websocket.close(code=CONTROL_WS_CLOSE_FORBIDDEN)
+            return
+        await serve_portal_control_websocket(
+            websocket,
+            app.state.portal_control_ws,
+            expected_token=settings.sync_token,
         )
 
     @app.get("/api/sync/v1/ws/status")
@@ -3994,6 +4070,29 @@ def create_app() -> FastAPI:
         # letting different Windows clients acquire those rows in conflicting
         # orders. Browser requests never use this gate.
         exchange_lock_keys = {"__execution_exchange__"}
+
+        def queue_config_notifications(sync_result: object) -> None:
+            if not isinstance(sync_result, dict):
+                return
+            raw_notifications = sync_result.pop("_config_notifications", [])
+            if not isinstance(raw_notifications, list):
+                return
+            for item in raw_notifications:
+                if not isinstance(item, dict):
+                    continue
+                group_id = str(item.get("group_id", "")).strip()
+                try:
+                    revision = int(item.get("revision", 0))
+                except (TypeError, ValueError, OverflowError):
+                    revision = 0
+                client_ids = {
+                    str(value).strip()
+                    for value in item.get("client_ids", [])
+                    if str(value).strip()
+                }
+                if remote_store.GROUP_ID_RE.fullmatch(group_id) and revision > 0:
+                    _queue_web_config_push(request, group_id, revision, client_ids)
+
         def queue_runtime_summaries(sync_result: object) -> None:
             if not (config_source_complete and runtime_summaries):
                 return
@@ -4046,6 +4145,7 @@ def create_app() -> FastAPI:
                 timeout=settings.sync_exchange_timeout_seconds,
                 lock_keys=exchange_lock_keys,
             )
+            queue_config_notifications(result)
             queue_runtime_summaries(result)
             game_auth_rows = [
                 {
@@ -4122,6 +4222,7 @@ def create_app() -> FastAPI:
                     )
                     if isinstance(fallback, dict):
                         fallback["runtime_deferred"] = True
+                        queue_config_notifications(fallback)
                         queue_runtime_summaries(fallback)
                         return fallback
                 except Exception:

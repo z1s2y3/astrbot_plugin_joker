@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.465",
+    [string]$Version = "1.11.474",
     [string]$ArchiveSuffix = "all-in-one",
     [switch]$PreservePreviousReleases
 )
@@ -496,6 +496,7 @@ try {
             "01_plugin_source/astrbot_plugin_joker/scum/__init__.py",
             "01_plugin_source/astrbot_plugin_joker/scum/database.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/__main__.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/control_websocket.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/app.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/scum_provider.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/scum_query_service.py",

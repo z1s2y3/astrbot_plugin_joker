@@ -89,6 +89,26 @@ def _proxy_location(domain: str, protocol: str, port: int) -> str:
         proxy_redirect off;
     }}
 
+    # The configuration notification socket is independent from the optional
+    # game socket.  It wakes online Windows workers when a portal setting is
+    # saved, then they fetch the revision through the normal HTTPS exchange.
+    location = /api/sync/v1/control-ws {{
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host {domain};
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host {domain};
+        proxy_set_header X-Forwarded-Port {port};
+        proxy_set_header X-Forwarded-Proto {protocol};
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 120s;
+        proxy_buffering off;
+        proxy_redirect off;
+    }}
+
     location = /api/game/v1/ws {{
         proxy_pass http://127.0.0.1:8765;
         proxy_http_version 1.1;

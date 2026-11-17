@@ -84,7 +84,7 @@ async def _member_is_absent(client, group_id: str, user_id: str) -> bool:
         return False
 
 
-async def _recall_kick_notice(platform, group_id: str, message_id: int):
+async def _recall_kick_notice(client, group_id: str, message_id: int):
     """如果群启用了自动撤回，定时撤回踢出通知消息"""
     try:
         from .recall import is_self_recall_enabled, get_self_recall_time
@@ -97,7 +97,10 @@ async def _recall_kick_notice(platform, group_id: str, message_id: int):
         # turned off.
         if not is_self_recall_enabled(group_id):
             return
-        result = await platform.get_client().call_action(
+        action_client = client
+        if not callable(getattr(action_client, "call_action", None)):
+            return
+        result = await action_client.call_action(
             action="delete_msg",
             message_id=message_id
         )
@@ -426,8 +429,16 @@ async def kick_user_api(
                     # A bound bot may differ from the context's default
                     # platform.  Do not attempt to recall through the wrong
                     # account in that case.
-                    if notice_msg_id and platform is not None and bot is None:
-                        asyncio.create_task(_recall_kick_notice(platform, str(group_id), notice_msg_id))
+                    if notice_msg_id:
+                        recall_client = action_client or (
+                            platform.get_client() if platform is not None else None
+                        )
+                        if callable(getattr(recall_client, "call_action", None)):
+                            asyncio.create_task(
+                                _recall_kick_notice(
+                                    recall_client, str(group_id), notice_msg_id
+                                )
+                            )
                 except Exception:
                     pass
             

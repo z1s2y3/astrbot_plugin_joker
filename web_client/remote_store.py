@@ -681,6 +681,20 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
     def bounded_text(raw: Any, limit: int) -> str:
         return str(raw or "").replace("\r", " ").replace("\n", " ")[:limit]
 
+    raw_execution = value.get("execution")
+    if isinstance(raw_execution, dict):
+        bot_accounts: list[str] = []
+        raw_accounts = raw_execution.get("bot_accounts", [])
+        if isinstance(raw_accounts, (list, tuple, set)):
+            for raw_account in list(raw_accounts)[:20]:
+                account_id = str(raw_account or "").strip()
+                if (
+                    re.fullmatch(r"\d{5,20}", account_id)
+                    and account_id not in bot_accounts
+                ):
+                    bot_accounts.append(account_id)
+        result["execution"] = {"bot_accounts": bot_accounts}
+
     raw_blacklist = value.get("blacklist")
     if isinstance(raw_blacklist, dict):
         entries: list[dict[str, Any]] = []
@@ -1387,13 +1401,31 @@ def store_runtime_summary(
     ) is None:
         return False
     snapshot = get_snapshot(db, normalized_group_id, for_update=True)
-    if snapshot is None or (
-        snapshot.client_id and snapshot.client_id != normalized_client_id
+    if snapshot is None:
+        return False
+    if (
+        snapshot.client_id
+        and snapshot.client_id != normalized_client_id
+        and _group_client_sync(
+            db, normalized_group_id, normalized_client_id, for_update=True
+        )
+        is None
     ):
         return False
 
+    state = _group_client_sync(
+        db, normalized_group_id, normalized_client_id, for_update=True
+    )
+    if state is None:
+        state = GroupClientSync(
+            group_id=normalized_group_id,
+            client_id=normalized_client_id,
+            applied_revision=_safe_bigint(snapshot.applied_revision),
+        )
+        db.add(state)
+
     incoming_runtime = _safe_runtime_summary(raw_runtime)
-    previous_runtime = getattr(snapshot, "runtime_json", None)
+    previous_runtime = getattr(state, "runtime_json", None)
     if isinstance(previous_runtime, str):
         try:
             previous_runtime = json.loads(previous_runtime)
@@ -1473,8 +1505,20 @@ def store_runtime_summary(
         incoming_runtime["_message_event_backfill_v1"] = True
     if incoming_runtime == previous_runtime:
         return True
-    snapshot.runtime_json = incoming_runtime
-    snapshot.runtime_updated_at = utcnow()
+    updated_at = utcnow()
+    state.runtime_json = incoming_runtime
+    state.runtime_updated_at = updated_at
+    # Existing runtime panels remain compatible by using the primary Windows
+    # execution endpoint. A secondary Windows endpoint is recorded above but
+    # cannot replace the primary endpoint's panel data.
+    if str(snapshot.client_id or "") == normalized_client_id:
+        snapshot.runtime_json = incoming_runtime
+        snapshot.runtime_updated_at = updated_at
+    # The exchange session intentionally disables autoflush. Persist this
+    # endpoint before the next bound Windows client obtains a locking snapshot
+    # row; otherwise ``populate_existing`` can reload the old primary runtime
+    # and discard it in the same multi-client heartbeat transaction.
+    db.flush()
     return True
 
 
@@ -1496,41 +1540,16 @@ def store_runtime_members(
         return 0
     snapshot = get_snapshot(db, normalized_group_id, for_update=True)
     if snapshot is None:
-        # A member refresh can arrive before the first heartbeat has created
-        # the projection row.  Only create it for a group that is already
-        # authorized on the portal; an unbound QQ group must remain rejected.
-        if db.scalar(
-            select(GroupAccess.id).where(GroupAccess.group_id == normalized_group_id)
-        ) is None:
-            return 0
-        snapshot = GroupConfigSnapshot(
-            group_id=normalized_group_id,
-            revision=0,
-            applied_revision=0,
-            config_json={"group_id": normalized_group_id, "features": {}},
-            sync_status="synced",
-            client_id=normalized_client_id,
-            last_seen_at=utcnow(),
-        )
-        db.add(snapshot)
-        db.flush()
+        # Runtime uploads are never allowed to create a new execution binding.
+        # A fresh Windows installation must first request the group config
+        # explicitly, then its normal heartbeat can upload the directory.
+        return 0
     elif str(snapshot.client_id or "") != normalized_client_id:
-        # A group may be used by more than one Windows installation.  Keep
-        # the canonical config owner, but register the current execution
-        # client so its runtime member directory is accepted as well.
         state = _group_client_sync(
             db, normalized_group_id, normalized_client_id, for_update=True
         )
         if state is None:
-            db.add(
-                GroupClientSync(
-                    group_id=normalized_group_id,
-                    client_id=normalized_client_id,
-                    applied_revision=_safe_bigint(snapshot.revision),
-                    last_seen_at=utcnow(),
-                )
-            )
-            db.flush()
+            return 0
         snapshot.last_seen_at = utcnow()
     raw_runtime = getattr(snapshot, "runtime_json", None)
     if isinstance(raw_runtime, str):
@@ -1870,6 +1889,10 @@ def store_runtime_message_events(
     if snapshot is None:
         return 0
     bound_client = str(snapshot.get("client_id") or normalized_client).strip()[:64]
+    if bound_client != normalized_client and _group_client_sync(
+        db, normalized_group, normalized_client
+    ) is None:
+        return 0
     incoming: list[dict[str, Any]] = []
     seen: set[str] = set()
     mirror_sources: dict[str, set[str]] = {}
@@ -1947,35 +1970,13 @@ def store_runtime_messages(
         return 0
     snapshot = get_snapshot(db, normalized_group_id, for_update=True)
     if snapshot is None:
-        if db.scalar(
-            select(GroupAccess.id).where(GroupAccess.group_id == normalized_group_id)
-        ) is None:
-            return 0
-        snapshot = GroupConfigSnapshot(
-            group_id=normalized_group_id,
-            revision=0,
-            applied_revision=0,
-            config_json={"group_id": normalized_group_id, "features": {}},
-            sync_status="synced",
-            client_id=normalized_client_id,
-            last_seen_at=utcnow(),
-        )
-        db.add(snapshot)
-        db.flush()
+        return 0
     elif str(snapshot.client_id or "") != normalized_client_id:
         state = _group_client_sync(
             db, normalized_group_id, normalized_client_id, for_update=True
         )
         if state is None:
-            db.add(
-                GroupClientSync(
-                    group_id=normalized_group_id,
-                    client_id=normalized_client_id,
-                    applied_revision=_safe_bigint(snapshot.revision),
-                    last_seen_at=utcnow(),
-                )
-            )
-            db.flush()
+            return 0
         snapshot.last_seen_at = utcnow()
     raw_runtime = getattr(snapshot, "runtime_json", None)
     if isinstance(raw_runtime, str):
@@ -2770,12 +2771,13 @@ def sync_state(
         )
         badge = "本地应用失败"
     elif pending and online:
-        text = "网页配置已保存，等待 Windows 拉取并应用"
+        text = "网页配置已保存，已通知在线 Windows 立即同步"
         display_text = text
         detail = (
-            f"网页版本 {revision} 尚未确认应用；Windows 在线时会在下一轮同步处理。"
+            f"网页版本 {revision} 尚未确认应用；在线 Windows 会立即拉取，"
+            "离线 Windows 恢复连接后会自动应用。"
         )
-        badge = "等待应用"
+        badge = "正在下发"
     elif pending:
         text = "网页配置已保存，但 Windows 当前未连接"
         display_text = text
@@ -2990,6 +2992,34 @@ def _update_group_sync_summary(db: Session, snapshot: GroupConfigSnapshot) -> No
         snapshot.sync_error = failed[:255]
 
 
+def group_sync_client_ids(db: Session, group_id: object) -> set[str]:
+    """Return Windows clients eligible for an immediate web-save wake-up.
+
+    The IDs are only used as routing hints for an already authenticated,
+    outbound control WebSocket. The durable revision remains in the database,
+    so an offline Windows worker will receive it during its next HTTPS sync.
+    """
+
+    normalized_group_id = str(group_id or "").strip()
+    if not GROUP_ID_RE.fullmatch(normalized_group_id):
+        return set()
+    client_ids = {
+        str(client_id or "").strip()
+        for client_id in db.scalars(
+            select(GroupClientSync.client_id).where(
+                GroupClientSync.group_id == normalized_group_id
+            )
+        )
+        if str(client_id or "").strip()
+    }
+    snapshot = get_snapshot(db, normalized_group_id)
+    if snapshot is not None:
+        owner_client_id = str(snapshot.client_id or "").strip()
+        if owner_client_id:
+            client_ids.add(owner_client_id)
+    return client_ids
+
+
 def bound_group_ids(
     db: Session,
     client_id: object,
@@ -2999,11 +3029,12 @@ def bound_group_ids(
     """Return groups that have a web-account binding for this Windows client.
 
     A local AstrBot installation can contain many groups which have never been
-    claimed by a portal account.  Those groups must not receive the regular
+    claimed by a portal account. Those groups must not receive the regular
     configuration/runtime/message projection. ``GroupAccess`` is the durable
-    web-account binding. The primary snapshot owner and clients that report
-    the same locally joined group receive its canonical web projection. The
-    group account binding remains the tenant boundary.
+    web-account binding. A secondary Windows installation becomes eligible
+    only after it explicitly requests a group pull, which creates its
+    ``GroupClientSync`` binding. The group account binding remains the tenant
+    boundary.
 
     The function deliberately does not inspect ``expires_at``.  An expired or
     revoked card still needs one last Windows exchange so the local side can
@@ -3400,17 +3431,19 @@ def apply_bot_exchange(
     sync_scope_complete: bool = False,
     game_auth_source_complete: bool = True,
     local_group_ids: list[object] | None = None,
-) -> list[dict[str, Any]]:
+    return_config_notifications: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Ingest local state and return pending full projections for this client.
 
     Configuration and authorization have separate health bits because they
     are stored in different Windows files.  A config-only projection is safe
     to ingest when auth.json is unavailable, but it must retain/temporarily
     invalidate the portal's card state rather than writing a fabricated empty
-    authorization. For groups bound to a portal account, the newest configuration
-    edit wins: a newer Windows command replaces an older pending web projection,
-    while an older local heartbeat never overwrites a newer web save. Only a
-    complete pair of sources may reconcile deletion.
+    authorization. For groups bound to a portal account, Linux remains the
+    canonical saved configuration. A Windows write is accepted only when no
+    web revision is waiting to be applied, then it is persisted on Linux and
+    broadcast to every explicitly bound execution client. Only a complete
+    pair of sources may reconcile deletion.
     """
 
     def change_metadata(snapshot: GroupConfigSnapshot) -> dict[str, Any]:
@@ -3475,9 +3508,25 @@ def apply_bot_exchange(
     discovered_portal_group_ids = normalized_local_group_ids.intersection(
         portal_group_ids
     )
+    registered_portal_group_ids: set[str] = set()
     if discovered_portal_group_ids and normalized_client_id:
+        # A secondary Windows installation may use the same QQ group only
+        # after its operator has explicitly run the group-pull command. This
+        # keeps a newly installed plugin from silently inheriting another
+        # computer's group configuration merely because it shares the token.
+        registered_portal_group_ids = {
+            str(group_id).strip()
+            for group_id in db.scalars(
+                select(GroupClientSync.group_id).where(
+                    GroupClientSync.client_id == normalized_client_id,
+                    GroupClientSync.group_id.in_(discovered_portal_group_ids),
+                )
+            )
+            if GROUP_ID_RE.fullmatch(str(group_id).strip())
+        }
         # A client may report groups that belong to another Windows instance.
-        # Do not lock or touch those snapshots just to reject the upload.
+        # Keep owner/unassigned groups visible for bootstrap, and retain only
+        # manually registered secondary clients for existing group snapshots.
         ownership_rows = db.execute(
             select(
                 GroupConfigSnapshot.group_id,
@@ -3486,23 +3535,15 @@ def apply_bot_exchange(
                 GroupConfigSnapshot.group_id.in_(discovered_portal_group_ids)
             )
         )
-        discovered_portal_group_ids = {
+        owner_or_unassigned_group_ids = {
             str(group_id)
             for group_id, owner_id in ownership_rows.all()
             if not str(owner_id or "").strip()
             or str(owner_id).strip() == normalized_client_id
         }
+        discovered_portal_group_ids = owner_or_unassigned_group_ids
     client_portal_group_ids = set(discovered_portal_group_ids)
-    if normalized_client_id and known_portal_group_ids:
-        client_portal_group_ids.update(
-            str(group_id)
-            for group_id in db.scalars(
-                select(GroupConfigSnapshot.group_id).where(
-                    GroupConfigSnapshot.group_id.in_(known_portal_group_ids),
-                    GroupConfigSnapshot.client_id == normalized_client_id,
-                )
-            )
-        )
+    client_portal_group_ids.update(registered_portal_group_ids)
     if normalized_client_id and client_portal_group_ids:
         snapshots = {
             str(snapshot.group_id): snapshot
@@ -3573,7 +3614,7 @@ def apply_bot_exchange(
             _touch_liveness_if_stale(state, now)
             _touch_liveness_if_stale(snapshot, now)
         db.flush()
-        for group_id in discovered_portal_group_ids:
+        for group_id in client_portal_group_ids:
             snapshot = snapshots.get(group_id)
             if snapshot is not None:
                 _update_group_sync_summary(db, snapshot)
@@ -3590,6 +3631,7 @@ def apply_bot_exchange(
         ]
 
     changes: list[dict[str, Any]] = []
+    locally_saved_portal_revisions: dict[str, int] = {}
     if config_source_complete and not auth_source_complete and client_id:
         # A valid-but-empty initialized config directory can accompany a
         # temporarily unreadable auth source.  It contains no per-group item
@@ -3779,10 +3821,6 @@ def apply_bot_exchange(
             if has_config
             else None
         )
-        try:
-            local_updated_at = max(0, int(item.get("local_updated_at", 0) or 0))
-        except (TypeError, ValueError, OverflowError):
-            local_updated_at = 0
         if isinstance(incoming, dict):
             incoming["group_id"] = group_id
         if snapshot is None:
@@ -3806,12 +3844,6 @@ def apply_bot_exchange(
         else:
             snapshot.revision = _safe_bigint(snapshot.revision)
             snapshot.applied_revision = _safe_bigint(snapshot.applied_revision)
-            if (
-                is_portal_group
-                and snapshot.client_id
-                and snapshot.client_id != client_id[:64]
-            ):
-                continue
             if is_portal_group and not snapshot.client_id:
                 snapshot.applied_revision = 0
                 snapshot.sync_status = "pending"
@@ -3819,13 +3851,6 @@ def apply_bot_exchange(
             web_revision_pending = bool(
                 is_portal_group and snapshot.revision > snapshot.applied_revision
             )
-            snapshot_updated_at = getattr(snapshot, "updated_at", None)
-            if isinstance(snapshot_updated_at, datetime):
-                if snapshot_updated_at.tzinfo is None:
-                    snapshot_updated_at = snapshot_updated_at.replace(tzinfo=timezone.utc)
-                snapshot_updated_seconds = int(snapshot_updated_at.timestamp())
-            else:
-                snapshot_updated_seconds = 0
             current_config = (
                 snapshot.config_json if isinstance(snapshot.config_json, dict) else {}
             )
@@ -3834,14 +3859,10 @@ def apply_bot_exchange(
                 and not current_config.get("features")
                 and set(current_config).issubset({"group_id", "features"})
             )
-            local_is_newer = bool(
-                local_updated_at and local_updated_at > snapshot_updated_seconds
-            )
             accept_local_config = bool(
                 not is_portal_group
                 or not web_revision_pending
                 or empty_portal_snapshot
-                or local_is_newer
             )
             if accept_local_config:
                 local_config_changed = incoming != current_config
@@ -3857,21 +3878,29 @@ def apply_bot_exchange(
                     snapshot.updated_by = None
                     if state is not None:
                         state.applied_revision = snapshot.revision
+                        state.pull_requested = False
+                    _update_group_sync_summary(db, snapshot)
+                    locally_saved_portal_revisions[group_id] = snapshot.revision
                     logger.info(
-                        "接受 Windows 最新分群配置 group=%s client=%s revision=%s",
+                        "保存 Windows 分群配置到 Linux group=%s client=%s revision=%s",
                         group_id,
                         normalized_client_id,
                         snapshot.revision,
                     )
             elif is_portal_group:
                 logger.debug(
-                    "保留网页较新的分群配置 group=%s local_updated_at=%s web_updated_at=%s",
+                    "保留尚未应用的网页分群配置 group=%s client=%s revision=%s",
                     group_id,
-                    local_updated_at,
-                    snapshot_updated_seconds,
+                    normalized_client_id,
+                    snapshot.revision,
                 )
 
-        snapshot.client_id = client_id[:64]
+        # ``client_id`` keeps the original primary runtime reporter. A
+        # manually bound secondary client must never take it over simply by
+        # syncing its local cache, otherwise it would invalidate the original
+        # Windows worker and make the group appear to move computers.
+        if not is_portal_group or not snapshot.client_id:
+            snapshot.client_id = client_id[:64]
         _touch_liveness_if_stale(snapshot, now)
         if has_config:
             # The client included a current config projection for this group,
@@ -3889,18 +3918,46 @@ def apply_bot_exchange(
             # remains editable; a later web save creates the local file.
             snapshot.refresh_requested = False
         if has_auth and isinstance(auth, dict):
-            snapshot.auth_state = _normalized_auth_state(auth.get("state"))
-            snapshot.auth_expire = _safe_bigint(auth.get("expire"))
-            snapshot.auth_expire_text = str(auth.get("expire_text", "无授权记录"))[:64]
+            incoming_auth_state = _normalized_auth_state(auth.get("state"))
+            primary_auth_client = not snapshot.client_id or (
+                str(snapshot.client_id) == normalized_client_id
+            )
+            # Authorization belongs to the QQ group, not to one Windows
+            # installation. A newly bound secondary computer commonly has no
+            # local auth.json record until the portal pull is applied. Its
+            # placeholder ``missing`` state must never revoke the active group
+            # authorization stored by Linux. The original primary Windows, or
+            # a positive active renewal from any bound client, remains allowed
+            # to update the canonical authorization state.
+            accept_incoming_auth = bool(
+                not is_portal_group
+                or primary_auth_client
+                or incoming_auth_state == "active"
+            )
+            if is_portal_group and state is not None and state.pull_requested:
+                accept_incoming_auth = False
+            if not accept_incoming_auth:
+                logger.debug(
+                    "保留 Linux 群授权 group=%s client=%s incoming_state=%s",
+                    group_id,
+                    normalized_client_id,
+                    incoming_auth_state,
+                )
+            else:
+                snapshot.auth_state = incoming_auth_state
+                snapshot.auth_expire = _safe_bigint(auth.get("expire"))
+                snapshot.auth_expire_text = str(
+                    auth.get("expire_text", "无授权记录")
+                )[:64]
             incoming_fingerprint = str(auth.get("card_fingerprint", "")).strip().lower()
             incoming_card_mask = str(auth.get("card_mask", "")).strip()[:64]
             if not AUTH_CARD_FINGERPRINT_RE.fullmatch(incoming_fingerprint):
                 incoming_fingerprint = ""
-            if incoming_fingerprint:
+            if accept_incoming_auth and incoming_fingerprint:
                 # Current card activation: replace the prior card identity.
                 snapshot.auth_card_fingerprint = incoming_fingerprint
                 snapshot.auth_card_mask = incoming_card_mask
-            elif snapshot.auth_state != "missing":
+            elif accept_incoming_auth and snapshot.auth_state != "missing":
                 # A manual authorization is valid but has no claimable card.
                 # Do not leave a former card attached to that newer authorization.
                 snapshot.auth_card_fingerprint = ""
@@ -3908,8 +3965,9 @@ def apply_bot_exchange(
             # For a deleted/revoked card retain its non-reversible fingerprint
             # and mask.  This lets the user receive an accurate "revoked"
             # message instead of the misleading "not yet synchronized" result.
-            snapshot.auth_activated_at = _safe_bigint(auth.get("activated_at"))
-            snapshot.auth_user_id = str(auth.get("user_id", ""))[:32]
+            if accept_incoming_auth:
+                snapshot.auth_activated_at = _safe_bigint(auth.get("activated_at"))
+                snapshot.auth_user_id = str(auth.get("user_id", ""))[:32]
         if has_config and not auth_source_complete and not (
             is_portal_group and state is not None and state.pull_requested
         ):
@@ -3967,129 +4025,38 @@ def apply_bot_exchange(
     # cleared refresh request) with the previous database row.
     db.flush()
 
-    # Runtime summaries are sent on every heartbeat, independently of config
-    # changes.  Apply them after the full group loop so a first heartbeat can
-    # store runtime data on the snapshot it just created as well.  This keeps
-    # the Windows runtime authoritative while allowing a browser save to
-    # update only ``config_json``. Unknown groups are ignored.
+    # Runtime summaries are stored per explicit Windows execution endpoint.
+    # They remain outside editable group configuration and a newly bound
+    # Windows computer can never overwrite another computer's live status.
     if config_source_complete and isinstance(runtime_summaries, dict):
         for raw_group_id, raw_runtime in list(runtime_summaries.items())[:5000]:
             group_id = str(raw_group_id).strip()
             if not GROUP_ID_RE.fullmatch(group_id):
                 continue
-            # Runtime data is read-only but still belongs to the Windows
-            # client that reported the group.  Do not let a shared bearer token
-            # overwrite another client's runtime panel, and in authoritative
-            # mode never accept a group outside the complete local set.
             if group_id not in normalized_known_ids:
                 continue
-            snapshot = get_snapshot(db, group_id, for_update=True)
-            if snapshot is None:
-                continue
-            if snapshot.client_id and snapshot.client_id != client_id[:64]:
-                continue
-            incoming_runtime = _safe_runtime_summary(raw_runtime)
-            # A heartbeat without a member panel is not a member snapshot.
-            # Do not carry the previous directory forward: the portal must
-            # never present an old member as current when Windows has not
-            # supplied a live result for this exchange.
-            previous_runtime = getattr(snapshot, "runtime_json", None)
-            if isinstance(previous_runtime, str):
-                try:
-                    previous_runtime = json.loads(previous_runtime)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    previous_runtime = {}
-            previous_runtime = (
-                previous_runtime if isinstance(previous_runtime, dict) else {}
-            )
-            # A direct message-cache upload can arrive just before a regular
-            # heartbeat. Preserve that delta when the heartbeat was built
-            # from an older local snapshot instead of replacing it with stale
-            # message rows.
-            previous_cache = previous_runtime.get("message_cache")
-            incoming_cache = incoming_runtime.get("message_cache")
-            previous_message_rows = (
-                previous_cache.get("records", [])
-                if isinstance(previous_cache, dict)
-                else []
-            )
-            incoming_message_rows = (
-                incoming_cache.get("records", [])
-                if isinstance(incoming_cache, dict)
-                else []
-            )
-            previous_message_keys = {
-                _runtime_message_key(row)
-                for row in (
-                    previous_message_rows
-                    if isinstance(previous_message_rows, list)
-                    else []
-                )
-                if isinstance(row, dict)
-                and _runtime_message_key(row)
-            }
-            if isinstance(previous_message_rows, list) and previous_message_rows:
-                combined_rows = list(incoming_message_rows) if isinstance(incoming_message_rows, list) else []
-                combined_rows.extend(previous_message_rows)
-                merged_rows: list[dict[str, Any]] = []
-                seen_message_keys: set[str] = set()
-
-                for row in sorted(
-                    (item for item in combined_rows if isinstance(item, dict)),
-                    key=lambda item: _safe_bigint(item.get("timestamp"), 0),
-                    reverse=True,
-                ):
-                    key = _runtime_message_key(row)
-                    if not key or key in seen_message_keys:
-                        continue
-                    seen_message_keys.add(key)
-                    merged_rows.append(row)
-                incoming_runtime["message_cache"] = {
-                    **(incoming_cache if isinstance(incoming_cache, dict) else {}),
-                    "available": True,
-                    "count": len(merged_rows),
-                    "records": merged_rows,
-                }
-            persisted_cache = incoming_runtime.get("message_cache")
-            persisted_message_rows = (
-                persisted_cache.get("records", [])
-                if isinstance(persisted_cache, dict)
-                else []
-            )
-            # Older Windows clients can send complete history only through
-            # the ordinary heartbeat. Backfill it once, then only persist new
-            # rows so normal polls do not rewrite the entire message history.
-            backfill_pending = not bool(
-                previous_runtime.get("_message_event_backfill_v1", False)
-            )
-            rows_for_event_store = [
-                row
-                for row in (persisted_message_rows if isinstance(persisted_message_rows, list) else [])
-                if isinstance(row, dict)
-                and (
-                    backfill_pending
-                    or _runtime_message_key(row) not in previous_message_keys
-                )
-            ]
-            for offset in range(0, len(rows_for_event_store), 100):
-                _persist_group_message_events(
-                    db,
-                    client_id[:64],
-                    group_id,
-                    rows_for_event_store[offset : offset + 100],
-                )
-            if isinstance(persisted_message_rows, list):
-                # This internal marker remains in runtime_json only. The
-                # browser runtime view exposes known panels and ignores it.
-                incoming_runtime["_message_event_backfill_v1"] = True
-            snapshot.runtime_json = incoming_runtime
-            snapshot.runtime_updated_at = now
+            store_runtime_summary(db, client_id, group_id, raw_runtime)
     # ``get_snapshot(..., for_update=True)`` uses ``populate_existing`` and the
     # portal session has autoflush disabled.  Persist all changes before the
     # caller performs failure/missing/refresh queries, otherwise a dirty ORM
     # row can be overwritten by the database's previous value in the same
     # heartbeat transaction.
     db.flush()
+    config_notifications: list[dict[str, Any]] = []
+    if locally_saved_portal_revisions:
+        # The caller dispatches these only after the enclosing database
+        # transaction commits. The control WebSocket carries no configuration
+        # data; it merely wakes every explicitly bound Windows client so it
+        # fetches the canonical revision through the normal HTTPS endpoint.
+        db.flush()
+        for group_id, revision in sorted(locally_saved_portal_revisions.items()):
+            config_notifications.append(
+                {
+                    "group_id": group_id,
+                    "revision": revision,
+                    "client_ids": sorted(group_sync_client_ids(db, group_id)),
+                }
+            )
     if len(changes) > MAX_PENDING_CHANGES_PER_EXCHANGE:
         # Prefer the most recently saved web revision.  This makes a user's
         # just-saved group visible on the next poll even when another group
@@ -4103,7 +4070,10 @@ def apply_bot_exchange(
             ),
             reverse=True,
         )
-    return changes[:MAX_PENDING_CHANGES_PER_EXCHANGE]
+    selected_changes = changes[:MAX_PENDING_CHANGES_PER_EXCHANGE]
+    if return_config_notifications:
+        return selected_changes, config_notifications
+    return selected_changes
 
 
 def record_bot_sync_failures(

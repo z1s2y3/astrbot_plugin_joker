@@ -206,6 +206,18 @@
     <strong data-sync-live-badge>{{ sync.badge }}</strong>
     <span data-sync-live-detail>{{ sync.last_seen_text }}。{{ sync.detail }}</span>
   </div>
+  {% if execution_bindings|default([]) %}
+  <div class="execution-binding-list" aria-label="已绑定 Windows 执行端">
+    <div class="execution-binding-heading"><strong>已绑定 Windows 执行端</strong><small>新电脑只有在群内主动拉取网页配置后才会出现在这里。</small></div>
+    {% for binding in execution_bindings %}
+    <div class="execution-binding-item">
+      <span class="execution-binding-state {{ 'online' if binding.online else 'offline' }}">{{ '在线' if binding.online else '离线' }}</span>
+      <strong>Windows · {{ binding.client_suffix }}{% if binding.primary %} · 主执行端{% endif %}</strong>
+      <small>机器人 QQ：{{ binding.bot_accounts_text }} · 已应用配置版本 {{ binding.applied_revision }} · {{ binding.last_seen_text }}</small>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
   {% if request.app.state.settings.data_mode == 'remote' %}
   <div class="sync-flow-actions">
     <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#sync-flow-title" data-sync-status-refresh>刷新状态</a>
@@ -721,7 +733,7 @@
   {{ entertainment_panel(entertainment_feature.item, 'luck', 'entertainment-luck', '幸运数字', '按群、成员和日期生成固定的每日幸运数字，不保存个人资料。', ['luck_enabled', 'luck_command'], group_prefix, group_id, csrf_token, can_edit) }}
   {{ entertainment_panel(entertainment_feature.item, 'answer', 'entertainment-answer', '答案之书', '输入问题即可得到一条随机建议；不保存提问内容或成员资料。', ['answer_enabled', 'answer_command'], group_prefix, group_id, csrf_token, can_edit) }}
   {{ entertainment_panel(entertainment_feature.item, 'like', 'entertainment-like', 'QQ 点赞', '设置点赞开关、命令别名和每日次数上限。', ['like_enabled', 'like_command', 'like_daily_limit'], group_prefix, group_id, csrf_token, can_edit) }}
-  {{ entertainment_panel(entertainment_feature.item, 'music', 'entertainment-music', '点歌', '设置点歌开关、命令、音乐源和候选等待时间。', ['music_enabled', 'music_sources', 'music_default_source', 'music_command', 'music_selection_timeout'], group_prefix, group_id, csrf_token, can_edit) }}
+  {{ entertainment_panel(entertainment_feature.item, 'music', 'entertainment-music', '点歌', '设置点歌开关、命令、音乐源和候选等待时间；直接发送点歌命令会返回默认音乐源的热门推荐。', ['music_enabled', 'music_sources', 'music_default_source', 'music_command', 'music_selection_timeout'], group_prefix, group_id, csrf_token, can_edit) }}
   {{ entertainment_panel(entertainment_feature.item, 'video', 'entertainment-video', '视频搜索', '单独启用视频搜索并设置命令别名。', ['video_enabled', 'video_command'], group_prefix, group_id, csrf_token, can_edit) }}
 {% endif %}
 
@@ -744,7 +756,7 @@
       </div>
       <div class="feature-help-grid group-config-guide" aria-label="群设置说明">
         <div class="feature-help-item"><strong>用于什么</strong><p>维护本群的显示名称、标签、排序优先级、备注和时区，方便网页识别与定时任务显示；不会修改 QQ 群名称。</p></div>
-        <div class="feature-help-item"><strong>如何生效</strong><p>只提交本卡片底部的“保存群设置”才会生成本群新版本，并由 Windows 下一次心跳拉取；同群多机器人可填写“机器人QQ=优先级”，数值最高者执行定时任务。</p></div>
+        <div class="feature-help-item"><strong>如何生效</strong><p>只提交本卡片底部的“保存群设置”才会生成本群新版本，并由 Windows 下一次心跳拉取；同群多机器人可填写“机器人QQ=优先级”，所有 Windows 都按最高优先级账号执行群指令、定时任务和群管动作。</p></div>
         <div class="feature-help-item"><strong>群成员资料</strong><p>群名片使用 /设置群员名称，自己设置称号使用 /自动授予称号 称号，指定成员使用 /授予称号；自动授予称号默认关闭。先发送 /群资料状态 确认机器人群主与 NapCat PacketBackend 状态。</p></div>
       </div>
       {% endif %}

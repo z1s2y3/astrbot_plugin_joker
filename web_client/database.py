@@ -107,14 +107,20 @@ def _migrate_database(engine: Engine) -> None:
             column["name"]
             for column in inspect(engine).get_columns("portal_group_client_sync")
         }
-        if "pull_requested" not in client_sync_columns:
-            with engine.begin() as connection:
-                connection.execute(
-                    text(
-                        "ALTER TABLE portal_group_client_sync "
-                        "ADD COLUMN pull_requested BOOLEAN NOT NULL DEFAULT 0"
+        client_sync_additions = {
+            "pull_requested": "BOOLEAN NOT NULL DEFAULT 0",
+            "runtime_json": "JSON NULL",
+            "runtime_updated_at": "DATETIME NULL",
+        }
+        with engine.begin() as connection:
+            for name, definition in client_sync_additions.items():
+                if name not in client_sync_columns:
+                    connection.execute(
+                        text(
+                            "ALTER TABLE portal_group_client_sync "
+                            f"ADD COLUMN {name} {definition}"
+                        )
                     )
-                )
 
     # ``create_all`` cannot add the user-supplied mini-program/WebSocket card
     # fields to an existing portal.  Keep them separate from the JG heartbeat
