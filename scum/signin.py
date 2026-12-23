@@ -1,8 +1,11 @@
-"""Durable, per-period ScumOps claims. Only card fingerprints enter the ledger."""
+"""Reserve sign-in rewards and deliver game activation codes privately."""
+import asyncio
+from contextlib import closing, contextmanager
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
+import time
 
 from .rcon import RconError
 
@@ -13,60 +16,108 @@ def fingerprint(value):
     return sha256(value.encode()).hexdigest()
 
 
-def reserve(folder, group, order, steam, field, reward, inventory_text=None):
+@contextmanager
+def _ledger(folder):
     folder.mkdir(exist_ok=True)
-    if not str(group).isdecimal():
-        raise RconError("群号无效")
-    db = sqlite3.connect(folder / "claims.sqlite")
     try:
-        with db:
+        with closing(sqlite3.connect(folder / "claims.sqlite")) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS claims (
                 id TEXT PRIMARY KEY, steam TEXT, field TEXT, reward INTEGER, card TEXT UNIQUE)""")
-            db.execute("BEGIN IMMEDIATE")
-            prior = db.execute("SELECT steam,field,reward FROM claims WHERE id=?", (order,)).fetchone()
-            if prior:
-                if prior != (steam, field, reward):
-                    raise RconError(f"本期已有不同的发放记录，请核对 {order}")
-                return True, None
-            card = None
-            if field == "card":
-                from io import StringIO
-                source = StringIO(inventory_text) if inventory_text is not None else (folder / f"{group}.txt").open(encoding="utf-8-sig")
-                with source as inventory:
-                    for line in inventory:
-                        candidate = line.strip()
-                        if not candidate or len(candidate) > 255:
-                            continue
-                        if not db.execute("SELECT 1 FROM claims WHERE card=?", (fingerprint(candidate),)).fetchone():
-                            card = candidate
-                            break
-                if not card:
-                    raise RconError("礼品卡已用完，请联系管理员补充库存")
-            db.execute("INSERT INTO claims VALUES(?,?,?,?,?)",
-                       (order, steam, field, reward, fingerprint(card) if card else None))
-            return False, card
+            db.execute("""CREATE TABLE IF NOT EXISTS private_cards (
+                id TEXT PRIMARY KEY, pending_code TEXT, sending_until INTEGER NOT NULL)""")
+            yield db
+    except sqlite3.Error:
+        raise RconError("发放记录暂不可用，请稍后重试") from None
+
+
+def _claim_period(preview, schedule):
+    day = date.fromisoformat(preview["sign_date"])
+    if schedule == "weekly":
+        return day.strftime("%G-W%V")
+    if schedule == "monthly":
+        return day.strftime("%Y-%m")
+    return day.isoformat()
+
+
+def _card_order(group, user, preview, period):
+    return "card-" + fingerprint(f"{group}:{user}:{preview['profile_id']}:{period}")[:32]
+
+
+def _reserve_private_card(folder, order, previous_order, group, inventory):
+    # A pending code survives stock edits and failed private sends. A completed
+    # claim retains only its fingerprint. Pre-upgrade claims may be redeemed.
+    with _ledger(folder) as db:
+        row = db.execute("SELECT pending_code, sending_until FROM private_cards WHERE id=?", (order,)).fetchone()
+        now = int(time.time())
+        lease = now + 120
+        if row:
+            card, sending_until = row
+            if card is None:
+                return None, 0
+            if sending_until > now:
+                raise RconError("卡密正在私聊发放，请稍后再试。")
+            db.execute("UPDATE private_cards SET sending_until=? WHERE id=?", (lease, order))
+            return card, lease
+        if db.execute("SELECT 1 FROM claims WHERE id=?", (previous_order,)).fetchone():
+            raise RconError(f"本期已有旧版服务器奖励记录，请联系管理员核对流水 {previous_order}。")
+        if inventory is None:
+            try:
+                inventory = (folder / f"{group}.txt").read_text(encoding="utf-8-sig")
+            except FileNotFoundError:
+                inventory = ""
+        for line in inventory.splitlines():
+            card = line.strip()
+            if not card or len(card) > 255 or not card.isprintable():
+                continue
+            saved = db.execute(
+                "INSERT OR IGNORE INTO claims (id, steam, field, reward, card) VALUES (?, '', 'private_card', 1, ?)",
+                (order, fingerprint(card)),
+            )
+            if saved.rowcount:
+                db.execute("INSERT INTO private_cards VALUES (?, ?, ?)", (order, card, lease))
+                return card, lease
+        raise RconError("本群游戏激活卡密已发完，请联系管理员补充库存。")
+
+
+def _finish_private_card(folder, order, lease, sent):
+    with _ledger(folder) as db:
+        db.execute("""UPDATE private_cards SET sending_until=0,
+                   pending_code=CASE WHEN ? THEN NULL ELSE pending_code END
+                   WHERE id=? AND sending_until=?""", (sent, order, lease))
+
+
+async def deliver_card(channel, group, user, preview, schedule, send_private, *, inventory_text=None, folder=None):
+    if not str(group).isdecimal() or not str(user).isdecimal():
+        raise RconError("群号或收件人无效")
+    folder = folder or Path.home() / ".joker-cards"
+    period = _claim_period(preview, schedule)
+    order = _card_order(group, user, preview, period)
+    old_key = f"{channel.address}:{group}:{user}:{preview['profile_id']}:{period}"
+    card, lease = await asyncio.to_thread(
+        _reserve_private_card, folder, order, "joker-" + fingerprint(old_key)[:32], group, inventory_text,
+    )
+    if card is None:
+        return "本期卡密已私聊发放，请查看机器人私聊并到游戏内激活。"
+    sent = False
+    try:
+        sent = await send_private(f"群 {group} 的签到奖励\n游戏激活卡密\n{card}\n\n请登录对应游戏服，使用上方卡密激活。")
+    except Exception:
+        raise RconError("卡密已为你保留。请开启与机器人的私聊，在本期内重试签到。") from None
     finally:
-        db.close()
+        await asyncio.to_thread(_finish_private_card, folder, order, lease, bool(sent))
+    if not sent:
+        raise RconError("卡密已为你保留。请开启与机器人的私聊，在本期内重试签到。")
+    return "游戏激活卡密已私聊发送，请到游戏内激活。"
 
 
 async def deliver(channel, group, user, steam, preview, schedule, field, folder=None, inventory_text=None):
-    day = date.fromisoformat(preview["sign_date"])
-    period = day.isoformat()
-    if schedule == "weekly":
-        period = day.strftime("%G-W%V")
-    elif schedule == "monthly":
-        period = period[:7]
+    period = _claim_period(preview, schedule)
     key = f"{channel.address}:{group}:{user}:{preview['profile_id']}:{period}"
     order = "joker-" + fingerprint(key)[:32]
     reward = int(preview["reward"])
     body = {"steamId": steam, "requestId": order}
-    if field == "card":
-        if not channel.allows("redeem"):
-            raise RconError("请先在 RCON 通联中开启礼品卡兑换")
-        await channel.player(steam)
-        path = "/gift-card/redeem"
-        description = "礼品卡已兑现"
-    elif field in LABELS:
+    if field in LABELS:
         row = await channel.player(steam, writable=field)
         old = str(row.get(field))
         if not old.isdecimal() or reward < 0 or int(old) + reward > 9007199254740991:
@@ -78,12 +129,15 @@ async def deliver(channel, group, user, steam, preview, schedule, field, folder=
             return description
     else:
         raise RconError("未识别的签到奖励")
-    try:
-        prior, card = reserve(folder or Path.home() / ".joker-cards", group, order, steam, field, reward, inventory_text)
-    except sqlite3.Error:
-        raise RconError("发放记录暂不可用，请稍后重试") from None
-    if card:
-        body["cardValue"] = card
+    with _ledger(folder or Path.home() / ".joker-cards") as db:
+        card_order = _card_order(group, user, preview, period)
+        if db.execute("SELECT 1 FROM private_cards WHERE id=?", (card_order,)).fetchone():
+            raise RconError("本期已预留游戏激活卡密，请核对原发放记录。")
+        prior = db.execute("SELECT steam,field,reward FROM claims WHERE id=?", (order,)).fetchone()
+        if prior and prior != (steam, field, reward):
+            raise RconError(f"本期已有不同的发放记录，请核对 {order}")
+        if not prior:
+            db.execute("INSERT INTO claims (id, steam, field, reward) VALUES (?, ?, ?, ?)", (order, steam, field, reward))
     try:
         response = None if prior else await channel.request(path, body=body)
         status = await channel.receipt(order, steam, response)

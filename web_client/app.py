@@ -6336,9 +6336,26 @@ def create_app() -> FastAPI:
                         values[field.key] = ai_previous.get(field.key, field.default)
                         continue
                     raw = form.getlist(field.key) if field.kind == "multichoice" else form.get(field.key)
+                    if feature_key == "stats" and field.key == "server_reward" and raw == "card":
+                        # Older open forms still send the retired RCON gift-card option.
+                        if values.get("reward_backend") == "rcon":
+                            values["reward_backend"] = "card"
+                        raw = "amount"
                     validation_field = field.key
                     values[field.key] = parse_field_value(field, raw, field.key in form)
                     validation_field = ""
+            if feature_key == "gift_stock":
+                upload = form.get("card_file")
+                if getattr(upload, "filename", ""):
+                    validation_field = "card_file"
+                    data = await upload.read(64001)
+                    if len(data) > 64000:
+                        raise ValueError("卡密文件最多 64 KB，请分批导入。")
+                    try:
+                        uploaded_cards = data.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        raise ValueError("请将卡密文件保存为 UTF-8 纯文本后重新上传。") from None
+                    values["card_input"] += "\n" + uploaded_cards
             if feature_key == "ai_reply":
                 validation_field = "knowledge_notes"
                 custom_references(values.get("knowledge_notes", ""))
@@ -6384,7 +6401,7 @@ def create_app() -> FastAPI:
                               "game_time_unavailable": "游戏时间暂不可用"}
                     raise PortalError(errors.get(str(exc), "通联失败，请检查服务器地址、协议及网络")) from None
                 return JSONResponse({"status": "ok", "detail": f"通联成功 · 游戏时间 {value} · 当前测试未保存设置"})
-            apply_feature_values(group_id, feature_key, values, db, user.id)
+            saved = apply_feature_values(group_id, feature_key, values, db, user.id)
             _snapshot_and_log(
                 request,
                 db,
@@ -6394,7 +6411,11 @@ def create_app() -> FastAPI:
                 f"更新{spec.label}配置",
                 {feature_key: {"enabled": values.get("enabled")} if feature_key == "gift_stock" else redact_ai_settings(values) if feature_key in {"ai_reply", "bunker_calculator", "rcon"} else values},
             )
-            _flash(request, "SteamID 绑定设置已保存" if binding_only else f"{spec.label}配置已保存", "success")
+            notice = "SteamID 绑定设置已保存" if binding_only else f"{spec.label}配置已保存"
+            if feature_key == "gift_stock":
+                count = saved["features"]["gift_stock"]["stock_count"]
+                notice = f"本群礼品卡已保存，共 {count} 张（已去重）。"
+            _flash(request, notice, "success")
         except PortalError as exc:
             db.rollback()
             if wants_json:
@@ -6489,6 +6510,7 @@ def create_app() -> FastAPI:
             "add_global_blacklist",
             "remove_global_blacklist",
             "unbind_steam_id",
+            "unbind_steam_binding",
             "reset_signin_mirror",
             "set_member_content",
         }
@@ -6537,6 +6559,20 @@ def create_app() -> FastAPI:
                 "request_id": request_id,
                 "created_at": int(unix_time()),
             }
+            if action == "unbind_steam_binding":
+                steam = str(form.get("expected_steam_id", "")).strip()
+                if len(user_ids) != 1 or not re.fullmatch(r"[0-9]{17}", steam):
+                    raise PortalError("请选择本群的一条有效绑定记录。")
+                item["expected_steam_id"] = steam
+                if settings.data_mode != "remote":
+                    from .services import _plugin_module
+                    result = _plugin_module("qqadmin.steam_signin").unbind_steam_id(
+                        group_id, user_ids[0], expected_steam_id=steam
+                    )
+                    notice = "已删除本群绑定。" if result["success"] else result["message"]
+                    _snapshot_and_log(request, db, user, group_id, action, notice, {"user_id": user_ids[0]})
+                    _flash(request, notice, "success" if result["success"] else "error")
+                    return _redirect(_group_path(user, group_id, "#steam-bindings"))
             if user_ids:
                 item["user_id"] = user_ids[0]
                 if len(user_ids) > 1:
@@ -6611,7 +6647,9 @@ def create_app() -> FastAPI:
                     "request_id": request_id,
                 },
             )
-            if action == "reset_signin_mirror":
+            if action == "unbind_steam_binding":
+                _flash(request, "已提交本群解绑请求。执行端处理后会刷新绑定列表。", "success")
+            elif action == "reset_signin_mirror":
                 _flash(request, "签到重置已提交，执行结果请查看「群管运行记录」。", "success")
             else:
                 _flash(request, "操作已提交，Windows 在线后会执行并刷新成员列表。", "success")
@@ -6620,6 +6658,8 @@ def create_app() -> FastAPI:
             _flash(request, str(exc), "error")
         return_section = str(form.get("return_section", "")).strip().lower()
         redirect_anchor = "#blacklist-data" if return_section == "blacklist-data" else "#member-management"
+        if action == "unbind_steam_binding":
+            redirect_anchor = "#steam-bindings"
         if action == "reset_signin_mirror":
             redirect_anchor = "#signin-records"
         return _redirect(_group_path(user, group_id, redirect_anchor))

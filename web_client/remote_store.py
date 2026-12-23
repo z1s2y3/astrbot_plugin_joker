@@ -89,16 +89,21 @@ def _touch_liveness_if_stale(row: object, now: datetime, *, interval_seconds: in
     return True
 
 
-def _secure_projection(config: object, previous: object = None) -> dict[str, Any]:
+def _secure_projection(config: object, previous: object = None, *, from_worker: bool = False) -> dict[str, Any]:
     """Keep model credentials encrypted in portal snapshots."""
     projected = project_group_config(config if isinstance(config, dict) else {})
     features = projected.get("features")
     if not isinstance(features, dict):
         return projected
     previous_features = previous.get("features") if isinstance(previous, dict) else {}
+    previous_features = previous_features if isinstance(previous_features, dict) else {}
+    previous_stock = previous_features.get("gift_stock")
+    if from_worker and "gift_stock" not in features and isinstance(previous_stock, dict):
+        # Older Windows clients omit this feature from their full snapshots and ACKs.
+        features["gift_stock"] = deepcopy(previous_stock)
     if isinstance(features.get("gift_stock"), dict):
         from .ai_secrets import store_stock
-        features["gift_stock"] = store_stock(features["gift_stock"], (previous_features or {}).get("gift_stock") or {})
+        features["gift_stock"] = store_stock(features["gift_stock"], previous_stock or {})
     for key in ("ai_reply", "bunker_calculator", "rcon"):
         ai = features.get(key)
         if isinstance(ai, dict):
@@ -446,7 +451,7 @@ def normalize_signin_records(rows: Any) -> list[dict[str, Any]]:
                 "profile_id": profile_id,
                 "record_id": record_id,
                 "created_at": max(0, min(2**31 - 1, _safe_bigint(row.get("created_at")))),
-                "backend": row["backend"] if row.get("backend") in ("local", "rcon") else "legacy",
+                "backend": row["backend"] if row.get("backend") in ("local", "rcon", "card") else "legacy",
                 "reward": min(1_000_000, max(0, _safe_bigint(row.get("reward")))),
                 "profile_name": bounded_text(
                     row.get("profile_name") or profile_id or "默认签到", 80
@@ -3876,6 +3881,7 @@ def apply_bot_exchange(
             _secure_projection(
                 config,
                 snapshot.config_json if snapshot is not None else None,
+                from_worker=True,
             )
             if has_config
             else None
@@ -4254,7 +4260,7 @@ def acknowledge_bot_changes(
         if isinstance(config, dict) and db.scalar(
             select(GroupAccess.id).where(GroupAccess.group_id == group_id)
         ) is None:
-            snapshot.config_json = _secure_projection(config, snapshot.config_json)
+            snapshot.config_json = _secure_projection(config, snapshot.config_json, from_worker=True)
             snapshot.config_json["group_id"] = group_id
         snapshot.applied_revision = revision
         snapshot.sync_status = "synced"

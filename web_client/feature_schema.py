@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 try:
     from feature_catalog import (
+        SIGNIN_SUCCESS_TEMPLATE,
         FEATURE_BY_KEY as GROUP_FEATURE_BY_KEY,
     )
     from feature_catalog import (
@@ -21,6 +22,7 @@ try:
     )
 except ImportError:  # pragma: no cover - package imported through its parent
     from ..feature_catalog import (
+        SIGNIN_SUCCESS_TEMPLATE,
         FEATURE_BY_KEY as GROUP_FEATURE_BY_KEY,
     )
     from ..feature_catalog import (
@@ -298,6 +300,8 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
             text("manual_failure_message", "手动撤回失败回复", "撤回失败：{reason}", "手动批量撤回部分失败时显示；平台拒绝某条消息不会阻止其他消息继续处理。" + TEMPLATE_VARIABLE_HELP),
             b("enable_admin_recall", "允许管理员撤回成员消息", True, "控制群管理员使用撤回指令时是否可以处理成员消息。"),
             b("enable_sensitive_detection", "自动检测违规内容", True, "检测黄色、暴力、政治、诈骗赌博、违规网址及消息卡片/转发中的文字；仅在撤回系统开启时执行。"),
+            b("ai_content_review", "AI 审核群消息", False, "撤回系统开启后，将本地规则未命中的普通群消息文字提交给本群 AI 回复的默认模型。命中色情、赌博、毒品或诈骗时撤回。", group_only=True),
+            b("ai_mute_on_violation", "AI 命中后禁言", False, "成功撤回 AI 判定违规的消息后，按本群禁言设置的默认时长处理普通成员。", group_only=True),
             b("kick_on_severe_violation", "严重违规自动踢出", True, "命中黄色、暴力或违规卡片等高风险内容时，撤回后自动踢出发言人；关闭时只撤回并按提示处理。"),
             items("sensitive_words", "自定义敏感词", ["色情", "黄图", "黄片", "裸聊", "裸照", "成人视频"], "每行一个自定义敏感词；会和内置黄色、暴力、政治、诈骗赌博词库一起检测。"),
         ),
@@ -381,17 +385,16 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
             b("balance", "玩家余额", False, "绑定 SteamID 后发送 /我的余额 或 查询熊币，实时查询熊币、金币、碎片。", group_only=True),
             b("bunkers", "地堡开放与关闭时间", False, "/地堡刷新", group_only=True),
             b("clock", "游戏内时间", False, "/游戏时间", group_only=True),
-            b("redeem", "私聊兑现已有礼品卡", False, "/兑换礼品卡 群号 卡密", group_only=True),
             b("build", "授权建家", False, "本群管理员或获 RCON 授权的分群管理员发送 /授权建家 QQ号 分钟", group_only=True),
             b("adjust", "调整熊币", False, "本群管理员或获 RCON 授权的分群管理员发送 /调整熊币 QQ号 +100 或 -100", group_only=True),
         ),
     ),
     FeatureSpec(
         "gift_stock", "礼品卡管理",
-        "导入本服卡密，用于服务器签到自动发卡。",
+        "导入本服游戏激活卡密。成员签到后，机器人私聊发放一张，玩家复制卡密到对应游戏服激活。",
         (
             b("enabled", "允许签到自动发卡", group_only=True),
-            FieldSpec("card_input", "批量追加卡密", "card_input", "", "每行一张，自动去重。留空保留原卡池。", max_length=32000, group_only=True),
+            FieldSpec("card_input", "批量追加卡密", "card_input", "", "每行一张，区分大小写。重复卡密只导入一次。", max_length=64000, group_only=True),
             b("clear_stock", "清空本群网页卡池", group_only=True),
         ),
     ),
@@ -402,12 +405,12 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
         (
             b("enabled", "启用统计和签到"),
             choice("reward_backend", "签到方式", "inherit",
-                   (("inherit", "沿用 RCON 通联开关"), ("local", "本地签到 · 群积分"), ("rcon", "RCON 服务器签到")),
-                   "服务器签到需开启通联并绑定 SteamID。", group_only=True),
+                   (("inherit", "沿用 RCON 通联开关"), ("local", "本地签到 · 群积分"), ("card", "私聊发放游戏激活卡密"), ("rcon", "RCON 服务器签到")),
+                   "游戏激活卡密需在「礼品卡管理」导入并开启签到自动发卡。服务器货币奖励需开启 RCON 并绑定 SteamID。", group_only=True),
             choice("server_reward", "服务器签到奖励", "amount",
                    (("amount", "熊币 · amount"), ("coins", "机器人金币 · coins"),
-                    ("fragments", "碎片 · fragments"), ("card", "自动兑现一张礼品卡")),
-                   "请在礼品卡管理导入卡密并开启自动发卡，在 RCON 通联开启兑换。", group_only=True),
+                    ("fragments", "碎片 · fragments")),
+                   "货币奖励直接发到绑定的游戏账户。", group_only=True),
             choice(
                 "schedule_mode",
                 "签到周期",
@@ -452,7 +455,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
             i("signin_reward_30_days", "连续 30 天奖励", 500, 0, 1_000_000),
             items("custom_rewards", "自定义奖励说明", [], "每行一条奖励规则说明。用于向成员展示，实际积分仍由 Windows 按签到奖励字段结算。"),
             items("signin_profiles", "多个签到方案", [], "设置普通签到的命令、周期和积分。"),
-            text("signin_message", "签到成功文案", "{name} 的签到成功，第 {count} 次，奖励 {reward}。", "支持 {name}、{user_name}、{qq}、{steam_id}、{reward}、{balance}、{database_balance}、{count}、{month_count}、{week_count}、{streak}、{time}、{date}。"),
+            text("signin_message", "本地签到成功文案", SIGNIN_SUCCESS_TEMPLATE, "支持 {name}、{qq}、{reward}、{balance}、{count}、{month_count}、{week_count}、{streak}、{time}、{date}。服务器签到显示实际发放回执。"),
             text("signin_reset_success_message", "签到重置成功文案", "签到重置成功：{user_id} {date}（{detail}）。"),
             text("signin_reset_failure_message", "签到重置失败文案", "签到重置失败：{message}"),
             i("update_interval", "统计更新间隔（秒）", 300, 10, 86400),

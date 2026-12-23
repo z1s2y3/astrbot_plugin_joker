@@ -13,6 +13,19 @@ from functools import lru_cache
 import re
 
 
+SIGNIN_SUCCESS_TEMPLATE = (
+    "签到成功 · {name}\n"
+    "本次 +{reward} 积分　·　余额 {balance} 积分\n"
+    "连续 {streak} 天　·　本月 {month_count} 天"
+)
+
+
+def signin_success_template(value):
+    if not value or value == "{name} 的签到成功，第 {count} 次，奖励 {reward}。":
+        return SIGNIN_SUCCESS_TEMPLATE
+    return value
+
+
 # Keep command aliases in the JSON/string projection so old Windows clients
 # remain compatible.  The parser accepts the separators commonly entered in
 # the Chinese web form, while always returning one canonical list.
@@ -219,7 +232,7 @@ def separate_rcon_settings(features):
     except ValueError:
         return
     settings["enabled"] = bool(settings.get("api_key") or settings.get("api_key_ciphertext"))
-    for key in ("sync_card", "balance", "bunkers", "clock", "redeem", "build", "adjust"):
+    for key in ("sync_card", "balance", "bunkers", "clock", "build", "adjust"):
         settings[key] = True
     features["rcon"] = settings
 

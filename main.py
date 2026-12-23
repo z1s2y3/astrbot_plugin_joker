@@ -317,7 +317,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.524")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.527")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -1199,7 +1199,7 @@ class MyPlugin(Star):
                 str(candidate.get("user_id", "")).strip(),
                 str(candidate.get("duration", "")).strip(),
                 ":".join(str(candidate.get(k, "")) for k in ("sign_date", "profile_id", "record_id"))
-                if action == "reset_signin_mirror" else str(candidate.get("prefix", "")).strip(),
+                if action == "reset_signin_mirror" else str(candidate.get("expected_steam_id") or candidate.get("prefix", "")).strip(),
             )
             if action_key in seen_action_keys:
                 logger.debug(
@@ -1237,14 +1237,16 @@ class MyPlugin(Star):
         if not unique_actions:
             return []
         client = member_clients[0] if member_clients else None
+        failed: list[dict] = []
         if client is None:
-            non_global_actions = [
+            local_actions = {"add_global_blacklist", "remove_global_blacklist", "unbind_steam_binding"}
+            failed = [
                 raw
                 for raw in unique_actions
                 if str(raw.get("action", "")).strip().lower()
-                not in {"add_global_blacklist", "remove_global_blacklist"}
+                not in local_actions
             ]
-            for raw in non_global_actions:
+            for raw in failed:
                 if isinstance(raw, dict):
                     record_feature_error(
                         str(group_id),
@@ -1254,9 +1256,11 @@ class MyPlugin(Star):
                         operation=str(raw.get("action", "")),
                         user_id=str(raw.get("user_id", "")),
                     )
-            if non_global_actions:
+            if failed:
                 self._on_local_runtime_changed(str(group_id))
-                return unique_actions
+                unique_actions = [item for item in unique_actions if item.get("action") in local_actions]
+                if not unique_actions:
+                    return failed
         def api_failure_detail(response: object, fallback: str) -> str:
             detail = self._onebot_failure_detail(response)
             if detail and detail != "QQ 平台未返回具体原因":
@@ -1538,7 +1542,6 @@ class MyPlugin(Star):
                 if attempt < 2:
                     await asyncio.sleep(0.35 * (attempt + 1))
             return False
-        failed: list[dict] = []
         refresh_errors: list[str] = []
         expected_member_count = 0
 
@@ -2672,8 +2675,12 @@ class MyPlugin(Star):
                         self._on_all_runtime_changed()
                     else:
                         self._on_local_runtime_changed(str(group_id))
-                elif action == "unbind_steam_id":
-                    binding_result = unbind_steam_id(group_id, user_id)
+                elif action in {"unbind_steam_id", "unbind_steam_binding"}:
+                    if action == "unbind_steam_binding" and not normalize_steam_id(raw.get("expected_steam_id")):
+                        raise ValueError("缺少待解绑的 SteamID。")
+                    binding_result = unbind_steam_id(
+                        group_id, user_id, expected_steam_id=raw.get("expected_steam_id", "")
+                    )
                     if (
                         isinstance(binding_result, dict)
                         and str(binding_result.get("code", "") or "").strip().lower() == "not_found"
@@ -3561,7 +3568,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.524")
+        logger.debug("Joker 插件初始化完成，版本 1.11.527")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -12885,7 +12892,7 @@ class MyPlugin(Star):
                 return
         try:
             message = self._get_event_message_text(event)
-            if self._owner_targeted_moderation_command(message)[0]:
+            if match_rcon_command(message) == "redeem" or self._owner_targeted_moderation_command(message)[0]:
                 return
             message_chain = event.get_messages()
             if not message_chain and isinstance(raw_event, dict):
@@ -13274,6 +13281,22 @@ class MyPlugin(Star):
         usage = ai_reply_usage(detail if isinstance(detail, dict) else {})
         yield self._yield_plain(event, f"AI 回复\n{usage}\n/启用功能 AI回复　/禁用功能 AI回复\n网页：群管 → AI 回复")
 
+    async def _review_group_text(self, text: str, settings: dict) -> str | None:
+        """Return the violation category, an empty string for safe text, or None on failure."""
+        from .ai_connections import resolve_connection
+        from .qqadmin.ai_model_client import AIModelClient
+
+        try:
+            client = getattr(self, "_group_review_client", None)
+            if client is None:
+                client = self._group_review_client = AIModelClient()
+            connection = resolve_connection(settings)
+            key = "" if connection.get("named_connection") else os.getenv("OLLAMA_API_KEY", "")
+            return await client.review_text(text, connection, api_key=key)
+        except Exception as exc:
+            logger.debug("群消息 AI 审核未完成 error_type=%s", type(exc).__name__)
+            return None
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=-100)
     async def handle_ollama_reply(self, event: AstrMessageEvent) -> None:
         group_id = self._get_group_id_from_event(event)
@@ -13339,6 +13362,12 @@ class MyPlugin(Star):
         async def generate_and_send():
             try:
                 try:
+                    if request.action == "ask" and request.prompt and not request.clear_history:
+                        verdict = await self._review_group_text(request.prompt, detail)
+                        if verdict != "":
+                            raise AIReplySkipped(
+                                "问题未通过内容审核。" if verdict else "内容审核暂不可用，请稍后再试。"
+                            )
                     result = await service.answer(
                         (self._get_event_platform_id(event), account_id, group_id, user_id),
                         request, detail, api_key=os.getenv("OLLAMA_API_KEY", ""),
@@ -13355,6 +13384,12 @@ class MyPlugin(Star):
                     )
                     if request.trigger == "random":
                         return
+                else:
+                    verdict = await self._review_group_text(result, detail)
+                    if verdict != "":
+                        if request.trigger == "random":
+                            return
+                        result = "回复未通过内容审核。" if verdict else "内容审核暂不可用，本次回复未发送。"
                 current = get_group_data(group_id, "features", {}).get("ai_reply", {})
                 if self._portal_execution_client_allowed() and current == detail and self._is_group_powered_on(event) and self._check_group_authorized(event):
                     await self._send_plain(event, result)
@@ -17874,6 +17909,7 @@ class MyPlugin(Star):
                     action="send_private_msg",
                     user_id=int(normalized_user_id),
                     message=normalized_text,
+                    auto_escape=True,
                 )
                 if send_succeeded(result):
                     logger.debug("OneBot 直发私聊成功 user=%s", normalized_user_id)
@@ -18732,7 +18768,12 @@ class MyPlugin(Star):
         )
         if any(category == "SCUM查询" for category, _ in sections or []):
             feature_names += ("SCUM查询",)
-        return "\n".join([str(category_command), "────────────", *feature_names])
+        return "\n".join([
+            str(category_command), "发送功能名称查看用法，例如 /自动回复。",
+            f"签到与绑定指令：/{category_command} 统计",
+            f"查看签到示例：/{category_command} 统计 签到",
+            "────────────", *feature_names,
+        ])
 
     @staticmethod
     def _command_help_args(event: AstrMessageEvent, aliases: set[str]) -> list[str]:
@@ -18969,6 +19010,7 @@ class MyPlugin(Star):
                             f"{signin_command('signin', '签到')}",
                             f"{signin_command('bind', '绑定SteamID')} 查看绑定状态或用法",
                             "/我的绑定、/绑定列表 [页码]（管理员）、/查看SteamID绑定 QQ号（管理员）",
+                            "/删除绑定 @成员（本群管理员，也可填 QQ 号或 SteamID）",
                             "/签到记录 [QQ号] [页码]、/重置签到 QQ号 [日期] [方案ID] [仅记录]（管理）",
                             "/查询熊币、/调整熊币 QQ号 数量、/授权建家 QQ号 分钟、/发放查单 QQ号 流水号",
                             f"{signin_command('status', '签到状态')}、{signin_command('calendar', '签到日历')}、{signin_command('ranking', '签到排行')}",
@@ -19036,12 +19078,13 @@ class MyPlugin(Star):
                     ),
                     (world.allows("clock"), "/游戏时间"),
                     (world.allows("bunkers"), "/地堡刷新"),
-                    (economy.allows("redeem"), "/兑换礼品卡 群号 卡密（仅私聊）"),
                 )
                 if enabled
             ]
             if game_commands:
                 sections.append(("SCUM查询", [("RCON 通联", game_commands)]))
+            if (get_group_feature_detail(group_id, "gift_stock", self.config) or {}).get("enabled"):
+                sections.append(("签到奖励", [("游戏激活卡密", ["签到领取后查看机器人私聊，复制卡密到对应游戏服激活。"])]))
 
         help_settings = self._get_group_help_settings(group_id)
         help_command = str(help_settings.get("command", "群管功能"))
@@ -19870,7 +19913,7 @@ class MyPlugin(Star):
         from .qqadmin.audit import get_pending_verification
 
         if command == "redeem":
-            return f"礼品卡请私聊机器人发送 /兑换礼品卡 {group} 卡密。"
+            return "礼品卡是游戏激活卡密。请登录对应游戏服激活，保管好卡密。"
         if get_pending_verification(group, user):
             return "请先完成入群验证，再使用游戏指令。"
         original = str(
@@ -19935,39 +19978,6 @@ class MyPlugin(Star):
         if self._rcon(group, purpose).settings != channel.settings:
             return "查询期间服务器配置已更新，请重新查询。"
         return reply
-
-    async def _redeem_rcon_card(self, event, message):
-        parts = message.split(maxsplit=2)
-        if len(parts) != 3 or not re.fullmatch(r"[1-9][0-9]{4,19}", parts[1]):
-            return "用法：/兑换礼品卡 群号 卡密"
-        _, group, card = parts
-        channel = self._rcon(group, "economy")
-        if not channel.allows("redeem"):
-            return "该群未开启 RCON 礼品卡兑换"
-        if not self._can_send_group_message(group):
-            return "该群服务不可用"
-        user = self._get_sender_id_from_event(event)
-        if not user:
-            return "无法确认群成员身份"
-        client = self._get_event_action_client(event, group)
-        try:
-            member = await client.call_action(action="get_group_member_info", group_id=int(group), user_id=int(user), no_cache=True)
-            member = member.get("data", member)
-            if str(member.get("user_id")) != str(user):
-                return "无法确认群成员身份"
-        except Exception:
-            return "无法确认群成员身份"
-        binding = get_steam_binding(group, user_id=user) or {}
-        if not binding.get("steam_id"):
-            self._log_player_action(group, user, "RCON 兑换礼品卡", user, "尚未绑定 SteamID")
-            return "请先绑定 SteamID"
-        try:
-            reply = await channel.issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
-        except RconError as exc:
-            reply = exc.user_message()
-        self._log_player_action(group, user, "RCON 兑换礼品卡", user, str(reply).replace(card, "***"))
-        return reply
-
 
     @staticmethod
     def _steam_player_name_from_validation(validation: dict) -> str:
@@ -20074,7 +20084,7 @@ class MyPlugin(Star):
         """Return whether any enabled Steam sign-in path needs DB validation."""
         try:
             settings = get_group_feature_detail(group_id, "stats", self.config) or {}
-            if settings.get("reward_backend") == "rcon":
+            if settings.get("reward_backend") == "rcon" and settings.get("server_reward") != "card":
                 return True
             policy = self._get_signin_policy(group_id)
         except Exception:
@@ -20341,45 +20351,61 @@ class MyPlugin(Star):
         settings = get_group_feature_detail(group_id, "stats", self.config) or {}
         channel = self._rcon(group_id, "economy")
         mode = settings.get("reward_backend", "inherit")
-        remote = mode == "rcon" or (mode == "inherit" and channel.allows("rcon_signin"))
-        if remote:
-            from .scum.signin import deliver
-            steam = (get_steam_binding(group_id, user_id=user_id) or {}).get("steam_id", "")
-            if not channel.enabled or not steam:
-                return f"请先启用 RCON 并私聊 /绑定SteamID {group_id} 17位SteamID", ""
+        if mode == "inherit":
+            mode = "rcon" if channel.allows("rcon_signin") else "local"
+        field = settings.get("server_reward", "amount")
+        if mode == "rcon" and field == "card":
+            mode = "card"
+        external_reward = mode in {"card", "rcon"}
+        if external_reward:
+            from .scum.signin import deliver, deliver_card
+
             preview = preview_signin_reward(group_id, user_id, reward_config=reward_config, signin_policy=policy)
             if not preview["success"]:
                 return preview["message"], ""
+            schedule = policy.get("schedule_mode")
             try:
-                field = settings.get("server_reward", "amount")
-                inventory = None
-                if field == "card":
+                if mode == "card":
                     stock = get_group_feature_detail(group_id, "gift_stock", self.config) or {}
-                    if stock:
-                        if not stock.get("enabled"):
-                            raise RconError("本群未开启自动发卡")
-                        inventory = stock.get("cards", "")
-                receipt = await deliver(channel, group_id, user_id, steam, preview,
-                                        policy.get("schedule_mode"), field, inventory_text=inventory)
+                    if stock and not stock.get("enabled"):
+                        return "本群尚未开启签到自动发卡，请联系管理员。", ""
+
+                    async def send_code(text):
+                        return await self._send_private_text(event, user_id, text, report=False, allow_legacy=False)
+
+                    receipt = await deliver_card(
+                        channel, group_id, user_id, preview, schedule, send_code,
+                        inventory_text=stock.get("cards", "") if stock else None,
+                    )
+                else:
+                    steam = (get_steam_binding(group_id, user_id=user_id) or {}).get("steam_id", "")
+                    if not channel.enabled or not steam:
+                        return f"请先启用 RCON 并私聊 /绑定SteamID {group_id} 17位SteamID", ""
+                    receipt = await deliver(channel, group_id, user_id, steam, preview, schedule, field)
             except (RconError, OSError, ValueError) as exc:
                 error = exc.user_message() if isinstance(exc, RconError) else "请检查礼品卡库存或服务器奖励数据"
                 return error, ""
         result = signin(group_id, user_id, user_name, reward_config=reward_config,
-                        signin_policy=policy, backend="rcon" if remote else "local")
+                        signin_policy=policy, backend=mode)
         reply = result["message"]
         if result.get("success"):
             now = time.strftime("%Y-%m-%d %H:%M:%S")
             reply = self._render_signin_template(policy.get("signin_message"), {
                 "name": user_name or user_id, "user_name": user_name or user_id,
                 "qq": user_id, "user_id": user_id, "group_id": group_id, "time": now,
-                "date": now[:10], "reward": result.get("reward", 0),
+                "date": now[:10], "reward": result.get("reward", 0), "balance": result["points"],
                 "count": result.get("total_days", 0), "streak": result.get("consecutive_days", 0),
                 "month_count": result.get("month_signins", 0), "week_count": result.get("week_signins", 0),
             }) or reply
-            if remote:
-                reply = f"服务器签到成功，连续 {result['consecutive_days']} 天。{receipt}"
+            if external_reward:
+                label = "签到奖励" if mode == "card" else "服务器奖励"
+                reply = (
+                    f"签到成功 · {user_name or user_id}\n"
+                    f"连续 {result['consecutive_days']} 天　·　本月 {result['month_signins']} 天\n\n"
+                    f"{label}　{receipt}"
+                )
             plan = result.get("profile_id") or "默认"
-            detail = receipt if remote else f"{result['reward']} 积分，余额 {result['points']}"
+            detail = receipt if external_reward else f"{result['reward']} 积分，余额 {result['points']}"
             return reply, f"{now[:10]} | {plan} | {detail}"
         return result["message"], ""
 
@@ -20420,7 +20446,7 @@ class MyPlugin(Star):
         if message.lstrip("/／").casefold() == "查看steamid绑定 /绑定列表":
             message = message.split()[0]
         listing = _STEAM_LIST_COMMAND.fullmatch(message)
-        unbind = re.fullmatch(r"[/／]?(?:解绑steam(?:id)?|解除steamid|删除steamid)(?:\s+(.+))?", message, re.IGNORECASE)
+        unbind = re.fullmatch(r"[/／]?(?:解绑steam(?:id)?|解除steamid|删除steamid|删除绑定)(?:\s+(.+))?", message, re.IGNORECASE)
         if not listing and not unbind and not _STEAM_STATUS_COMMAND.fullmatch(message):
             return
         group, operator = self._active_group_command_sender(event)
@@ -20782,13 +20808,12 @@ class MyPlugin(Star):
         user_id = self._get_sender_id_from_event(event)
         status = get_signin_status(group_id, user_id)
         monthly = get_monthly_signin_summary(group_id, user_id)
-        signed = "今日已签到" if status["signed_today"] else "今日未签到"
-        balance_line = f"当前积分: {status['points']}"
+        signed = "今日已签到" if status["signed_today"] else "今日待签到"
         yield self._yield_plain(
             event,
-            f"{signed}\n连续签到: {status['consecutive_days']} 天\n"
-            f"累计签到: {status['total_days']} 天\n"
-            f"本月签到: {monthly['signin_days']} 天\n{balance_line}",
+            f"我的签到 · {signed}\n\n"
+            f"连续 {status['consecutive_days']} 天　·　本月 {monthly['signin_days']} 天\n"
+            f"累计 {status['total_days']} 天　·　余额 {status['points']} 积分",
         )
         event.stop_event()
 
@@ -20876,7 +20901,7 @@ class MyPlugin(Star):
             else:
                 lines = [f"QQ {target} 的签到记录 · 第 {page}/{pages} 页"]
                 for row in rows[(page - 1) * 10 : page * 10]:
-                    reward = {"local": f"{row['reward']} 积分", "rcon": "RCON"}.get(
+                    reward = {"local": f"{row['reward']} 积分", "rcon": "RCON", "card": "游戏激活卡密 × 1"}.get(
                         row["backend"], "历史记录"
                     )
                     lines.append(
@@ -25398,7 +25423,7 @@ class MyPlugin(Star):
         if self._is_group_event(event):
             return
         if match_rcon_command(message) == "redeem":
-            await self._send_plain(event, await self._redeem_rcon_card(event, message))
+            await self._send_plain(event, "请登录对应游戏服，使用礼品卡卡密激活。")
             event.stop_event()
             return
         binding = self._steam_binding_match(event, message, private=True)
@@ -26021,6 +26046,26 @@ class MyPlugin(Star):
             logger.warning("严重违规升级失败: group=%s user=%s error=%s", group_id, user_id, exc)
             return False
 
+    async def _mute_reviewed_member(self, event, group_id: str, user_id: str, reason: str) -> None:
+        from .qqadmin.mute import get_mute_settings, mute_user
+
+        try:
+            if await self._is_group_admin_or_owner_async(event):
+                return
+            duration = max(1, min(2592000, int(get_mute_settings(group_id)["duration"])))
+            response = await event.bot.set_group_ban(
+                group_id=int(group_id), user_id=int(user_id), duration=duration,
+            )
+            if response is not None and not self._api_result_succeeded(self._normalize_action_result(response)):
+                logger.warning("AI 违规禁言被平台拒绝 group=%s user=%s", group_id, user_id)
+                return
+            mute_user(group_id, user_id, duration, reason, "system", "ai_review")
+            self._update_cached_member_mute_state(group_id, user_id, int(time.time()) + duration)
+            add_operation_log(group_id, "system", "", "违规禁言", user_id, "", reason)
+        except Exception as exc:
+            logger.warning("AI 违规消息已撤回，禁言未完成 group=%s user=%s error_type=%s",
+                           group_id, user_id, type(exc).__name__)
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def handle_recall_auto(self, event: AstrMessageEvent) -> None:
         group_id = self._get_group_id_from_event(event)
@@ -26117,8 +26162,6 @@ class MyPlugin(Star):
         moderation_message = message
         moderation_raw_message = raw_message
         if has_image and not image_recall_enabled:
-            import re
-
             moderation_message = re.sub(
                 r"\[CQ:image[^\]]*\]", " ", moderation_message, flags=re.I
             ).strip()
@@ -26168,7 +26211,6 @@ class MyPlugin(Star):
                         logger.debug(f"[撤回系统] ✅ 命中 '{keyword}' | 群:{group_id} 用户:{user_id}")
                         break
         elif mode == "regex":
-            import re
             patterns = get_recall_regex_list(group_id)
             if patterns:
                 for pattern in patterns:
@@ -26187,6 +26229,7 @@ class MyPlugin(Star):
                 should_recall = True
                 recall_reason = "全部模式"
 
+        review_pending = False
         # 内容类型检测是可选的高开销/高敏感规则；只有分群明确开启时
         # 才执行，避免默认配置把普通关键词/正则模式误当成违法检测。
         if not should_recall:
@@ -26250,7 +26293,11 @@ class MyPlugin(Star):
                                 str(first_hit.get("url", ""))[:160],
                             )
 
-        if not should_recall:
+            review_pending = bool(
+                not should_recall and recall_detail.get("ai_content_review") and moderation_message.strip()
+            )
+
+        if not should_recall and not review_pending:
             logger.debug(f"[撤回系统] 未命中 | 群:{group_id} 用户:{user_id}")
             return
 
@@ -26282,6 +26329,13 @@ class MyPlugin(Star):
         if message_id is None:
             logger.debug(f"handle_recall_auto: message_id无效={message_id}")
             return
+
+        if review_pending:
+            ai = get_group_feature_detail(group_id, "ai_reply", self.config)
+            verdict = await self._review_group_text(moderation_message, ai or {})
+            if not verdict:
+                return
+            recall_reason = f"AI 审核：{verdict}"
 
         try:
             from .qqadmin.recall import _safe_int, log_recall
@@ -26361,7 +26415,10 @@ class MyPlugin(Star):
                 "system",
             )
             await self._sync_recalled_message_cache(group_id, message_id, recall_reason)
-            await self._escalate_severe_violation(event, group_id, user_id, recall_reason)
+            if not review_pending:
+                await self._escalate_severe_violation(event, group_id, user_id, recall_reason)
+            elif recall_detail.get("ai_mute_on_violation"):
+                await self._mute_reviewed_member(event, group_id, user_id, recall_reason)
             
             # 检查是否需要发送通知
             from .qqadmin.group_config import get_group_feature_detail
@@ -26371,9 +26428,8 @@ class MyPlugin(Star):
             
             if notification:
                 yield self._yield_plain(event, str(notification_message).strip())
-            
             event.stop_event()
-                
+
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -27072,6 +27128,7 @@ class MyPlugin(Star):
             f"  /{commands['signin']}：执行签到",
             f"  /{commands['bind']}、/我的绑定：查看 SteamID 绑定状态或用法",
             "  管理员：/绑定列表 [页码]、/查看SteamID绑定 [QQ号]",
+            "  /删除绑定 @成员：解除当前群的绑定，也可填 QQ 号或 SteamID",
             "  /签到记录 [页码]，管理员可用 /重置签到 QQ号 [日期] [方案ID] [仅记录]",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看签到数据",
             "独立方案 / 多签到方案：",
@@ -27164,6 +27221,7 @@ class MyPlugin(Star):
             f"  /{commands['signin']}：执行签到",
             f"  /{commands['bind']}、/我的绑定：查看 SteamID 绑定状态或用法",
             "  管理员：/绑定列表 [页码]、/查看SteamID绑定 [QQ号]",
+            "  /删除绑定 @成员：解除当前群的绑定，也可填 QQ 号或 SteamID",
             "  /签到记录 [页码]，管理员可用 /重置签到 QQ号 [日期] [方案ID] [仅记录]",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看数据",
         ]
@@ -33847,15 +33905,6 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                     logger.debug(f"[关键词过滤] 跳过: 分群单独关闭功能")
                 return False
 
-        # ========== 2. 检查管理员跳过 ==========
-        admin_bypass = kf_detail.get("admin_bypass_filter", self.qqadmin_admin_bypass_filter)
-        if admin_bypass:
-            is_admin = await self._is_admin_or_owner_async(event)
-            if is_admin:
-                if log_enabled:
-                    logger.debug(f"[关键词过滤] 跳过: 用户{user_id}是管理员/群主/主人")
-                return False
-
         # ========== 3. 获取关键词列表 ==========
         default_keywords = kf_detail.get("filter_keywords", self.qqadmin_filter_keywords)
         custom_keywords = get_group_data(group_id, "custom_filter_keywords", [])
@@ -33880,26 +33929,37 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
         if log_enabled:
             logger.debug(f"[关键词过滤] 关键词:{len(filter_keywords)}个 正则:{len(filter_regex_patterns)}个 | 列表: {filter_keywords}")
 
-        # ========== 5. 检查关键词匹配 ==========
+        matched_content = ""
         for keyword in filter_keywords:
             if not keyword:
                 continue
             if keyword in filter_message:
                 logger.debug(f"[关键词过滤] ✅ 命中 '{keyword}' | 群:{group_id} 用户:{user_id}")
-                await self._handle_filter_action(event, keyword)
-                return True
+                matched_content = keyword
+                break
 
-        # ========== 6. 检查正则表达式匹配 ==========
-        for pattern in filter_regex_patterns:
-            if not pattern:
-                continue
-            try:
-                if re.search(pattern, filter_message):
-                    logger.debug(f"[关键词过滤] ✅ 正则命中 '{pattern}' | 群:{group_id} 用户:{user_id}")
-                    await self._handle_filter_action(event, pattern)
-                    return True
-            except re.error as e:
-                logger.error(f"[关键词过滤] 无效正则 {pattern}: {e}")
+        if not matched_content:
+            for pattern in filter_regex_patterns:
+                if not pattern:
+                    continue
+                try:
+                    if re.search(pattern, filter_message):
+                        logger.debug(f"[关键词过滤] ✅ 正则命中 '{pattern}' | 群:{group_id} 用户:{user_id}")
+                        matched_content = pattern
+                        break
+                except re.error as e:
+                    logger.error(f"[关键词过滤] 无效正则 {pattern}: {e}")
+
+        if matched_content:
+            # Resolving an uncached member role may require a network request.
+            # Only pay that cost when a message would otherwise be filtered.
+            admin_bypass = kf_detail.get("admin_bypass_filter", self.qqadmin_admin_bypass_filter)
+            if admin_bypass and await self._is_admin_or_owner_async(event):
+                if log_enabled:
+                    logger.debug(f"[关键词过滤] 跳过: 用户{user_id}是管理员/群主/主人")
+                return False
+            await self._handle_filter_action(event, matched_content)
+            return True
 
         if log_enabled:
             logger.debug(f"[关键词过滤] 未命中 | 群:{group_id} 用户:{user_id}")
@@ -34836,6 +34896,9 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
         for task in ollama_tasks:
             task.cancel()
         await asyncio.gather(*ollama_tasks, return_exceptions=True)
+        review_client = getattr(self, "_group_review_client", None)
+        if review_client is not None:
+            await review_client.aclose()
         ollama_client = getattr(self, "_group_ai_reply_service", None)
         if ollama_client is not None:
             await ollama_client.aclose()

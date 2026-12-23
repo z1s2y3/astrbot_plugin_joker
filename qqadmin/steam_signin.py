@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .group_config import get_group_data, update_group_data
-from ..feature_catalog import split_command_aliases
+from ..feature_catalog import SIGNIN_SUCCESS_TEMPLATE, signin_success_template, split_command_aliases
 
 
 # Steam's numeric identifier is an ASCII decimal string.  Do not use
@@ -28,7 +28,7 @@ MAX_BINDINGS = 5000
 STEAM_REWARD_MODES = frozenset({"database", "disabled"})
 DEFAULT_STEAM_REWARD_COMMAND = "#ChangeCurrencyBalance Normal {reward} {steam_id}"
 DEFAULT_SIGNIN_MESSAGES = {
-    "signin_message": "{name} 的签到成功，第 {count} 次，奖励 {reward}。",
+    "signin_message": SIGNIN_SUCCESS_TEMPLATE,
     "bind_success_message": "绑定成功：{name} -> {steam_id}",
     "bind_failure_message": "SteamID 绑定失败：{message}",
     "duplicate_steam_message": "该 SteamID 已被其他 QQ 绑定，请联系管理员解绑。",
@@ -253,8 +253,10 @@ def bind_steam_id(
     return result or {"success": False, "code": "write_failed", "message": "绑定记录保存失败。"}
 
 
-def unbind_steam_id(group_id: str, target: object) -> dict[str, Any]:
-    """Remove a binding by QQ or SteamID.  Caller must enforce owner rights."""
+def unbind_steam_id(
+    group_id: str, target: object, *, expected_steam_id: str = ""
+) -> dict[str, Any]:
+    """Remove a group binding, matching both IDs for a portal row action."""
     wanted = str(target or "").strip()
     if not wanted:
         return {"success": False, "code": "missing_target", "message": "请提供 QQ 号或 17 位 SteamID。"}
@@ -265,7 +267,10 @@ def unbind_steam_id(group_id: str, target: object) -> dict[str, Any]:
         bindings = store["bindings"]
         found = None
         for steam_id, record in bindings.items():
-            if steam_id == wanted or str(record.get("user_id", "")) == wanted:
+            user_id = str(record.get("user_id", ""))
+            if expected_steam_id and (steam_id != expected_steam_id or user_id != wanted):
+                continue
+            if wanted in (steam_id, user_id):
                 found = (steam_id, record)
                 break
         if not found:
@@ -536,7 +541,7 @@ def signin_policy(detail: object) -> dict[str, Any]:
         "unverified_mute_duration": unverified_mute_duration,
         "unverified_mute_message": unverified_mute_message,
         "custom_rewards": raw.get("custom_rewards", []) if isinstance(raw.get("custom_rewards"), list) else [],
-        "signin_message": _profile_text(raw.get("signin_message"), DEFAULT_SIGNIN_MESSAGES["signin_message"], 1000),
+        "signin_message": _profile_text(signin_success_template(raw.get("signin_message")), SIGNIN_SUCCESS_TEMPLATE, 1000),
         "bind_success_message": _profile_text(raw.get("bind_success_message"), DEFAULT_SIGNIN_MESSAGES["bind_success_message"], 500),
         "bind_failure_message": _profile_text(raw.get("bind_failure_message"), DEFAULT_SIGNIN_MESSAGES["bind_failure_message"], 500),
         "duplicate_steam_message": _profile_text(raw.get("duplicate_steam_message"), DEFAULT_SIGNIN_MESSAGES["duplicate_steam_message"], 500),

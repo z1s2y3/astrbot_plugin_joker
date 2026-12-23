@@ -97,6 +97,20 @@ def store_ai_settings(
     return result
 
 
+def _stored_cards(stock):
+    content = _decrypt(stock["stock_cipher"]) if stock.get("stock_cipher") else stock.get("cards", "")
+    return content if isinstance(content, list) else str(content or "").splitlines()
+
+
+def stock_summary(stock):
+    """Expose masked tails only, including inventories stored before stock_count."""
+    cards = list(dict.fromkeys(card.strip() for card in _stored_cards(stock) if isinstance(card, str) and card.strip()))
+    return {
+        "stock_count": len(cards),
+        "stock_preview": ["••••" + (card[-4:] if len(card) >= 8 else "") for card in reversed(cards[-20:])],
+    }
+
+
 def store_stock(values, old, *, encrypt=True):
     result = deepcopy(values)
     clear = result.pop("clear_stock", False)
@@ -104,11 +118,10 @@ def store_stock(values, old, *, encrypt=True):
     if clear and batch.strip():
         raise ValueError("清空和追加卡密请分开操作")
     source = result if "cards" in result or "stock_cipher" in result else old
-    content = source.get("cards", "")
-    if not clear and source.get("stock_cipher"):
-        content = _decrypt(source["stock_cipher"])
-    cards = [] if clear else content.splitlines()
+    cards = [] if clear else list(_stored_cards(source))
     cards.extend(batch.splitlines())
+    if any(not isinstance(line, str) for line in cards):
+        raise ValueError("已保存的卡密格式无效")
     cards = list(dict.fromkeys(line.strip() for line in cards if line.strip()))
     if any(len(card) > 255 or not card.isprintable() for card in cards):
         raise ValueError("每张卡密最多 255 个可打印字符")

@@ -28,6 +28,7 @@
     {% for marker in ['ai_speed_controls', 'ai_chat_controls', 'ai_variety_controls', 'ai_game_controls'] %}<input type="hidden" name="{{ marker }}" value="1">{% endfor %}
     <fieldset {% if not can_edit %}disabled{% endif %}>
       {{ ai_field('enabled') }}
+      <p class="muted">群 AI 提问与回复由本群默认模型审核。请在「模型接口」配置默认模型。</p>
       <nav class="ai-tabs" aria-label="AI 设置分类" role="tablist">
         {% for key, label in [('roles', 'AI 角色'), ('connections', '模型接口'), ('rules', '回复规则'), ('knowledge', 'SCUM 资料')] %}
         <button type="button" role="tab" id="ai-tab-{{ key }}" aria-controls="ai-section-{{ key }}" aria-selected="{{ 'true' if loop.first else 'false' }}" data-ai-tab="{{ key }}">{{ label }}</button>

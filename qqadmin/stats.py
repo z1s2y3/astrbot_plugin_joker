@@ -588,6 +588,8 @@ def reset_signin_with_log(
     if result.get("success"):
         if result["backend"] == "rcon":
             detail = "保留服务器发放流水，本期补签只核对原流水"
+        elif result["backend"] == "card":
+            detail = "保留已发卡密，本期补签不会再分配一张"
         elif result["backend"] == "legacy":
             detail = "历史记录缺少奖励明细，保留原奖励"
         elif not remove_reward:
@@ -652,7 +654,7 @@ def signin(
     )
     default_record = _record_for_profile(aggregate_user_data)
     user_data = _record_for_profile(aggregate_user_data, profile_id)
-    requested_backend = "rcon" if backend == "rcon" else "local"
+    requested_backend = backend if backend in ("rcon", "card") else "local"
     # Sender display-name fields differ between adapters.  Prefer the current
     # event value, then retain an administratively stored name from either
     # persistence store instead of replacing it with an empty string.
@@ -700,7 +702,7 @@ def signin(
     details[today] = {
         "record_id": uuid4().hex,
         "backend": requested_backend,
-        "reward": reward,
+        "reward": 1 if requested_backend == "card" else reward,
         "created_at": now,
     }
     retained_dates = set(updated_signin["signin_history"])
@@ -718,7 +720,7 @@ def signin(
     updated_stats.update(
         {
             "points": _as_int(user_stats.get("points", 0))
-            + (0 if requested_backend == "rcon" else reward),
+            + (reward if requested_backend == "local" else 0),
             "signin_count": _as_non_negative_int(user_stats.get("signin_count", 0)) + 1,
             "total_signins": _as_non_negative_int(user_stats.get("total_signins", 0))
             + 1,

@@ -232,6 +232,9 @@ def merge_portal_command_projection(
         for field in fields:
             if field in source:
                 target[field] = deepcopy(source[field])
+    stock = incoming_features.get("gift_stock")
+    if isinstance(stock, dict):
+        local_features["gift_stock"] = deepcopy(stock)
     group_id = str(incoming.get("group_id", "") or "").strip()
     if group_id:
         result["group_id"] = group_id
@@ -499,7 +502,7 @@ def _project_root_value(key: str, value: Any) -> Any:
             if not isinstance(raw, dict):
                 continue
             action = str(raw.get("action", "")).strip().lower()
-            if action not in {"refresh_members", "mute_member", "unmute_member", "kick_member", "blacklist_member", "unblacklist_member", "delete_blacklist_record", "unblacklist_global", "add_global_blacklist", "remove_global_blacklist", "set_member_content", "unbind_steam_id", "reset_signin_mirror", "apply_member_name_prefix"}:
+            if action not in {"refresh_members", "mute_member", "unmute_member", "kick_member", "blacklist_member", "unblacklist_member", "delete_blacklist_record", "unblacklist_global", "add_global_blacklist", "remove_global_blacklist", "set_member_content", "unbind_steam_id", "unbind_steam_binding", "reset_signin_mirror", "apply_member_name_prefix"}:
                 continue
             request_id = str(raw.get("request_id", "")).strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", request_id):
@@ -558,6 +561,11 @@ def _project_root_value(key: str, value: Any) -> Any:
                         or str(raw_remove_reward).strip().lower()
                         in {"1", "true", "yes", "on"}
                     )
+                if action == "unbind_steam_binding":
+                    steam = str(raw.get("expected_steam_id", ""))
+                    if raw_user_ids is not None or not re.fullmatch(r"[0-9]{17}", steam):
+                        continue
+                    item["expected_steam_id"] = steam
                 if normalized_user_ids:
                     item["user_ids"] = normalized_user_ids
                     user_id = normalized_user_ids[0]

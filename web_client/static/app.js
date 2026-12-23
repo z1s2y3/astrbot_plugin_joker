@@ -381,18 +381,42 @@ document.addEventListener("submit", (event) => {
       syncApproval();
     }
 
+    const commandFilters = groupWorkspace.querySelector("[data-command-filters]");
+    if (commandFilters) {
+      const search = commandFilters.querySelector("[data-command-search]");
+      const enabledOnly = commandFilters.querySelector("[data-command-enabled]");
+      const cards = groupWorkspace.querySelectorAll("#group-commands .command-group-card");
+      const updateCommands = () => {
+        const query = search.value.trim().toLowerCase();
+        let count = 0;
+        cards.forEach((card) => {
+          const title = card.querySelector("h3").textContent.toLowerCase();
+          let visible = 0;
+          card.querySelectorAll(".command-list-item").forEach((row) => {
+            row.hidden = (enabledOnly.checked && row.classList.contains("is-disabled"))
+              || !(title.includes(query) || row.textContent.toLowerCase().includes(query));
+            if (!row.hidden) visible++;
+          });
+          card.hidden = visible === 0;
+          count += visible;
+        });
+        commandFilters.querySelector("[data-command-count]").textContent = count + " 条指令";
+        groupWorkspace.querySelector("[data-command-empty]").hidden = count !== 0;
+      };
+      commandFilters.hidden = false;
+      commandFilters.addEventListener("input", updateCommands);
+      updateCommands();
+    }
+
     const backend = groupWorkspace.querySelector("#signin-settings select[name='reward_backend']");
     const serverReward = groupWorkspace.querySelector("[data-server-reward]");
     const rewardType = serverReward?.querySelector("select");
-    const cardHelp = serverReward?.querySelector("[data-card-help]");
     if (backend && rewardType) {
       const syncRewardVisibility = () => {
         serverReward.hidden = backend.value !== "rcon";
-        backend.closest("label").querySelector("[data-rcon-help]").hidden = serverReward.hidden;
-        if (cardHelp) cardHelp.hidden = rewardType.value !== "card";
+        backend.closest("label").querySelector("[data-rcon-help]").hidden = backend.value === "local";
       };
       backend.addEventListener("change", syncRewardVisibility);
-      rewardType.addEventListener("change", syncRewardVisibility);
       syncRewardVisibility();
     }
 

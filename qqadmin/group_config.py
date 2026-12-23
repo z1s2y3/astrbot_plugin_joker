@@ -256,9 +256,9 @@ def _atomic_write_json(path: Path | str, data: dict) -> None:
 
 
 try:
-    from ..feature_catalog import retire_server_config
+    from ..feature_catalog import SIGNIN_SUCCESS_TEMPLATE, retire_server_config
 except ImportError:
-    from feature_catalog import retire_server_config
+    from feature_catalog import SIGNIN_SUCCESS_TEMPLATE, retire_server_config
 
 
 def _read_group_config_unlocked(group_id: str) -> dict:
@@ -441,7 +441,7 @@ def get_default_feature_config():
             "signin_reward_30_days": 500,
             "schedule_mode": "daily",
             "signin_command": "签到",
-            "signin_message": "{name} 的签到成功，第 {count} 次，奖励 {reward}。",
+            "signin_message": SIGNIN_SUCCESS_TEMPLATE,
             "signin_reset_success_message": "签到重置成功：{user_id} {date}（{detail}）。",
             "signin_reset_failure_message": "签到重置失败：{message}",
             "custom_rewards": [],
@@ -1402,6 +1402,11 @@ def clone_group_config(source_group_id: str, target_group_id: str):
             target_config[key] = copy.deepcopy(source_config[key])
     target_config["group_id"] = target_group_id
     target_config["updated_at"] = int(time.time())
+    target_features = target_config["features"]
+    target_features.pop("gift_stock", None)
+    saved_features = existing_target_config.get("features", {})
+    if isinstance(saved_features, dict) and "gift_stock" in saved_features:
+        target_features["gift_stock"] = deepcopy(saved_features["gift_stock"])
     _preserve_power_status(existing_target_config, target_config)
     # Authorization and list membership are target-group state, not settings
     # that may be copied from another group.  The auth manager remains the

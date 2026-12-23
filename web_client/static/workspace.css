@@ -411,7 +411,28 @@ html[data-theme-period="day"] body[data-workspace] {
 [data-workspace] #signin-records .inline-form { flex-wrap: wrap; }
 [data-workspace] #signin-records td:is(:first-child, :nth-child(2), :nth-child(4)),
 [data-workspace] #steam-bindings td:is(:first-child, :nth-child(3)) { white-space: nowrap; }
-[data-workspace] #stats-data .summary-grid { margin-bottom: 18px; }
+[data-workspace] .signin-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr));
+  gap: 12px;
+  margin: 0 0 24px;
+}
+[data-workspace] .signin-totals > div, [data-workspace] .gift-inventory {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+}
+[data-workspace] .signin-totals dt, [data-workspace] .gift-inventory p { font-size: 13px; color: var(--muted); }
+[data-workspace] .signin-totals dd { margin: 6px 0 0; font-size: 27px; font-weight: 650; font-variant-numeric: tabular-nums; }
+[data-workspace] .signin-totals > div:first-child { border-inline-start: 4px solid var(--cyan); }
+[data-workspace] #signin-settings .settings-fold[open] { background: var(--panel); }
+[data-workspace] #signin-settings .settings-fold[open] > summary { border-bottom: 1px solid var(--line); }
+[data-workspace] #signin-settings .settings-options { padding-top: 16px; }
+[data-workspace] .gift-inventory { grid-column: 1 / -1; }
+[data-workspace] .gift-inventory h4 { margin: 0; }
+[data-workspace] .gift-inventory ul { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 0; margin-bottom: 0; list-style: none; }
+[data-workspace] #group-commands [hidden] { display: none; }
 [data-workspace] #stats-data .feature-summary-item { cursor: default; }
 [data-workspace] pre.code-tip {
   max-width: 100%;

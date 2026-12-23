@@ -37,12 +37,14 @@ from .feature_schema import (
 try:
     from feature_catalog import (
         FEATURE_BY_KEY as CATALOG_FEATURE_BY_KEY,
+        signin_success_template,
         permission_label,
         split_command_aliases,
     )
 except ImportError:  # pragma: no cover - package imported through its parent
     from ..feature_catalog import (
         FEATURE_BY_KEY as CATALOG_FEATURE_BY_KEY,
+        signin_success_template,
         permission_label,
         split_command_aliases,
     )
@@ -431,12 +433,19 @@ def clone_group_config(
             # feature settings and web-managed rules are copied from the source.
             # Read the destination only after its row lock is held: otherwise a
             # concurrent power save can be lost together with its whole config.
+            candidate.pop("portal_actions", None)
+            if "portal_actions" in target_config:
+                candidate["portal_actions"] = deepcopy(target_config["portal_actions"])
             source_features = candidate.get("features")
             target_features = (
                 target_config.get("features")
                 if isinstance(target_config, dict)
                 else {}
             )
+            if isinstance(source_features, dict):
+                source_features.pop("gift_stock", None)
+                if isinstance(target_features, dict) and "gift_stock" in target_features:
+                    source_features["gift_stock"] = deepcopy(target_features["gift_stock"])
             if (
                 isinstance(source_features, dict)
                 and isinstance(target_features, dict)
@@ -1762,10 +1771,16 @@ def get_feature_values(
                 continue
             values[field_key] = deepcopy(root_value)
 
+    if feature_key == "stats":
+        values["signin_message"] = signin_success_template(values.get("signin_message"))
     if feature_key == "stats" and values.get("reward_backend") == "inherit":
         channel = features.get("rcon")
         remote = isinstance(channel, dict) and channel.get("enabled") and channel.get("rcon_signin")
         values["reward_backend"] = "rcon" if remote else "local"
+    if feature_key == "stats" and values.get("server_reward") == "card":
+        if values.get("reward_backend") == "rcon":
+            values["reward_backend"] = "card"
+        values["server_reward"] = "amount"
 
     # Lottery settings were introduced with a root-level ``lottery`` object so
     # old Windows plugins can consume the award list without knowing the web
@@ -1807,7 +1822,11 @@ def get_feature_values(
     if feature_key == "rcon":
         displayed.update(rcon_for_view(stored))
     if feature_key == "gift_stock":
-        displayed["stock_count"] = stored.get("stock_count", 0)
+        from .ai_secrets import stock_summary
+        try:
+            displayed.update(stock_summary(stored))
+        except ValueError:
+            displayed.update(stock_count=None, stock_preview=[])
         displayed["card_input"] = ""
     return displayed
 
@@ -2037,10 +2056,11 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
             if command:
                 signin_rows.append((command, "直接发送", enabled("stats") and bool(profile.get("enabled", True)), "member"))
     add_group("统计与签到", signin_rows + [
+        ("/兑换礼品卡", "查看激活说明。玩家在机器人私聊收到签到卡密后，到对应游戏服激活。", enabled("gift_stock")),
         ("/我的绑定", "查询本人绑定，也可发送 /查询SteamID绑定", True, "member"),
         ("/查看SteamID绑定", "查询本群绑定，可加 QQ 号查单人", True, "admin"),
         ("/绑定列表", "可加页码，例如 /绑定列表 2", True, "admin"),
-        ("/解绑SteamID", "QQ号或 SteamID", True, "admin"),
+        ("/删除绑定 /解绑SteamID", "在目标群发送命令，空一格加 QQ 号、@成员或 17 位 SteamID。只删除本群绑定。", True, "admin"),
         ("/签到状态", "也可发送 /我的签到", enabled("stats"), "member"),
         ("/签到日历", "也可发送 /本月签到", enabled("stats"), "member"),
         ("/签到记录", "查自己可加页码，管理可指定 QQ号 [页码]", enabled("stats"), "member"),
@@ -2058,7 +2078,6 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
         ("/游戏时间", "直接发送", enabled("rcon") and rcon.get("clock") is True),
         ("/地堡刷新", "直接发送", enabled("rcon") and rcon.get("bunkers") is True),
         ("/查询熊币", "绑定 SteamID 后查询熊币、金币、碎片，也可用 /我的余额", enabled("rcon") and rcon.get("balance") is True),
-        ("/兑换礼品卡", "私聊发送 群号 卡密", enabled("rcon") and rcon.get("redeem") is True),
         ("/调整熊币", "QQ号 +100 或 -100，也可用 /熊币奖惩", enabled("rcon") and rcon.get("adjust") is True, "admin"),
         ("/授权建家", "QQ号 分钟，也可用 /建家授权", enabled("rcon") and rcon.get("build") is True, "admin"),
         ("/发放查单", "QQ号 流水号，也可用 /RCON查单", enabled("rcon"), "admin"),

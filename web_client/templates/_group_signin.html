@@ -90,12 +90,19 @@
     </form>
     <div class="table-wrap" data-server-paginated>
       <table>
-        <thead><tr><th>QQ 号</th><th>名称</th><th>SteamID</th><th>绑定来源</th><th>绑定时间（北京时间）</th></tr></thead>
+        <thead><tr><th>QQ 号</th><th>名称</th><th>SteamID</th><th>绑定来源</th><th>绑定时间（北京时间）</th>{% if can_edit %}<th>操作</th>{% endif %}</tr></thead>
         <tbody>
           {% for row in binding_rows %}
-          <tr><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td><td>{{ row.steam_id }}</td><td>{{ '入群验证' if row.source == 'admission' else '指令绑定' }}</td><td>{{ row.bound_at_text }}</td></tr>
+          <tr><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td><td>{{ row.steam_id }}</td><td>{{ '入群验证' if row.source == 'admission' else '指令绑定' }}</td><td>{{ row.bound_at_text }}</td>
+            {% if can_edit %}<td><form method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" data-no-draft>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="action" value="unbind_steam_binding">
+              <input type="hidden" name="user_id" value="{{ row.user_id }}">
+              <input type="hidden" name="expected_steam_id" value="{{ row.steam_id }}">
+              <button type="submit" class="button danger small" data-confirm="确定删除群 {{ group_id }} 中 QQ {{ row.user_id }} 的这条 SteamID 绑定吗？">删除绑定</button>
+            </form></td>{% endif %}</tr>
           {% else %}
-          <tr><td colspan="5" class="muted">{{ '没有匹配的绑定记录' if binding_filter else '本群暂无 SteamID 绑定记录' }}</td></tr>
+          <tr><td colspan="{{ 6 if can_edit else 5 }}" class="muted">{{ '没有匹配的绑定记录' if binding_filter else '本群暂无 SteamID 绑定记录' }}</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -119,7 +126,7 @@
       <button class="button secondary small" type="submit">查询</button>
       <span class="list-result-count">近 5000 条中匹配 {{ signin_pagination.total }} 条</span>
     </form>
-    <p class="muted">重置时默认撤回该笔本地积分。RCON 保留原发放流水，同期补签只核对原流水。历史奖励缺少明细时保留原奖励。</p>
+    <p class="muted">重置时默认撤回该笔本地积分。服务器奖励保留原流水，已发卡密也会保留。历史奖励缺少明细时保留原奖励。</p>
     <div class="table-wrap" data-server-paginated><table>
       <thead><tr><th>签到日期</th><th>QQ 号</th><th>昵称</th><th>当前 SteamID</th><th>方案</th><th>奖励</th><th>操作</th></tr></thead>
       <tbody>
@@ -127,7 +134,7 @@
         <tr>
           <td>{{ row.sign_date }}{% if row.time_text %}<br><small>{{ row.time_text[-5:] }} 北京时间</small>{% endif %}</td><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td>
           <td>{{ row.steam_id or '未绑定' }}</td><td>{{ row.profile_name }}{% if row.profile_id %}（{{ row.profile_id }}）{% endif %}</td>
-          <td>{{ row.reward ~ ' 积分' if row.backend == 'local' else ('RCON' if row.backend == 'rcon' else '历史记录') }}</td>
+          <td>{{ row.reward ~ ' 积分' if row.backend == 'local' else ('游戏激活卡密 × 1' if row.backend == 'card' else ('RCON' if row.backend == 'rcon' else '历史记录')) }}</td>
           <td>{% if can_edit %}
             <form method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" class="inline-form" data-no-draft>
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -152,12 +159,11 @@
   {% if not stats_summary.available %}
     <div class="empty-state">{{ stats_summary.message }}</div>
   {% else %}
-    <div class="summary-grid">
-      <div><strong>{{ stats_summary.group.total_users }}</strong><span>统计用户</span></div>
-      <div><strong>{{ stats_summary.group.today_signins }}</strong><span>今日签到</span></div>
-      <div><strong>{{ stats_summary.group.total_points }}</strong><span>积分总数</span></div>
-      <div><strong>{{ stats_summary.group.avg_points }}</strong><span>平均积分</span></div>
-    </div>
+    <dl class="signin-totals">
+      {% for label, number in [('今日签到人数', stats_summary.group.today_signins), ('统计人数', stats_summary.group.total_users), ('累计积分', stats_summary.group.total_points), ('人均积分', stats_summary.group.avg_points)] %}
+        <div><dt>{{ label }}</dt><dd>{{ number }}</dd></div>
+      {% endfor %}
+    </dl>
     <div class="table-wrap"><table><thead><tr><th>排名</th><th>QQ号</th><th>名称</th><th>积分</th><th>签到次数</th></tr></thead><tbody>
       {% for entry in stats_summary.ranking %}<tr><td>{{ entry.rank }}</td><td>{{ entry.user_id }}</td><td>{{ entry.user_name or '-' }}</td><td>{{ entry.points }}</td><td>{{ entry.signin_count }}</td></tr>
       {% else %}<tr><td colspan="5" class="muted">暂无统计排名</td></tr>{% endfor %}

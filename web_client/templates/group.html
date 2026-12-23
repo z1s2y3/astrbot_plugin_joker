@@ -27,7 +27,7 @@
   ],
   'recall': [
     ('关键词与正则匹配', ('keywords', 'regex_patterns')),
-    ('敏感词与严重违规', ('enable_sensitive_detection', 'kick_on_severe_violation', 'sensitive_words')),
+    ('敏感词与严重违规', ('enable_sensitive_detection', 'ai_content_review', 'ai_mute_on_violation', 'kick_on_severe_violation', 'sensitive_words')),
     ('撤回通知与失败回复', ('notification', 'notification_message', 'manual_failure_message'))
   ],
   'keyword_filter': [
@@ -38,9 +38,11 @@
   ],
   'rcon': [
     ('玩家查询与名片', ('sync_card', 'balance', 'bunkers', 'clock')),
-    ('礼品卡兑换与管理指令', ('redeem', 'build', 'adjust'))
+    ('服务器管理指令', ('build', 'adjust'))
   ],
   'stats': [
+    ('签到规则', ('signin_command', 'schedule_mode')),
+    ('奖励发放', ('reward_backend', 'server_reward', 'signin_base_reward')),
     ('连续签到奖励', ('signin_reward_3_days', 'signin_reward_7_days', 'signin_reward_14_days', 'signin_reward_30_days')),
     ('奖励说明与回复文案', ('custom_rewards', 'signin_message', 'signin_reset_success_message', 'signin_reset_failure_message')),
     ('群统计', ('update_interval', 'auto_update_on_join', 'abnormal_invite_threshold'))
@@ -318,6 +320,11 @@
     {{ group_link('command-editor', '编辑指令名称') }}
   </div>
   {% if group_command_groups %}
+  <div class="list-filter-form" data-command-filters hidden>
+    <label>查找指令<input type="search" data-command-search placeholder="输入命令、功能或用途" autocomplete="off"></label>
+    <label class="checkbox-box"><input type="checkbox" data-command-enabled>只看已开启</label>
+    <span class="list-result-count" data-command-count role="status"></span>
+  </div>
   <div class="command-group-grid">
     {% for command_group in group_command_groups %}
     <div class="command-group-card">
@@ -330,6 +337,7 @@
     </div>
     {% endfor %}
   </div>
+  <p class="empty-state" data-command-empty hidden>没有匹配的指令。可更换关键词或取消「只看已开启」。</p>
   {% else %}<div class="empty-state">当前群还没有可显示的分群指令。</div>{% endif %}
 </section>
 
@@ -629,7 +637,15 @@
 {% macro setting_field(item, field) -%}
   {% set value = item['values'].get(field.key, field.default) %}
   {% if field.kind == 'card_input' %}
-  <label>{{ field.label }}<textarea rows="5" name="card_input" autocomplete="off" spellcheck="false" maxlength="32000"></textarea><small>{{ field.help }} 当前卡池共 {{ item['values'].get('stock_count', 0) }} 张，包含已分配卡。</small></label>
+  <section class="gift-inventory" aria-label="本群礼品卡库存">
+    {% set total = item['values'].get('stock_count') %}
+    <h4>已导入礼品卡 · {{ (total ~ ' 张') if total is not none else '库存读取失败' }}</h4>
+    {% if total %}<p>总数包含已分配的卡，游戏内激活状态以游戏服为准。最近导入的 {{ item['values'].stock_preview|length }} 张（脱敏）</p>
+    <ul>{% for masked in item['values'].stock_preview %}<li><code>{{ masked }}</code></li>{% endfor %}</ul>
+    {% elif total == 0 %}<p>本群卡池为空。粘贴卡密或选择文本文件，保存后即可查看。</p>{% endif %}
+  </section>
+  <label>{{ field.label }}<textarea rows="4" name="card_input" autocomplete="off" spellcheck="false" maxlength="64000"></textarea><small>{{ field.help }}</small></label>
+  <label>上传卡密文件<input type="file" name="card_file" accept=".txt,text/plain"><small>UTF-8 文本，每行一张，最多 64 KB。保存后与粘贴的卡密一起追加。</small></label>
   {% elif field.kind == 'bool' %}
   <label class="switch-row"><span><strong>{{ field.label }}</strong>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</span><input type="checkbox" name="{{ field.key }}" value="on" {% if value %}checked{% endif %}></label>
   {% elif field.kind == 'choice' %}
@@ -637,7 +653,7 @@
     <select name="{{ field.key }}">
       {% for option_value, option_label in field.choices if field.key != 'reward_backend' or option_value != 'inherit' %}<option value="{{ option_value }}" {% if value == option_value %}selected{% endif %}>{{ option_label }}</option>{% endfor %}
     </select>
-    {% if field.help %}<small{% if field.key == 'server_reward' %} data-card-help{% elif field.key == 'approval_mode' %} data-steamid-help{% elif field.key == 'reward_backend' %} data-rcon-help{% endif %}>{{ field.help }}</small>{% endif %}
+    {% if field.help %}<small{% if field.key == 'approval_mode' %} data-steamid-help{% elif field.key == 'reward_backend' %} data-rcon-help{% endif %}>{{ field.help }}</small>{% endif %}
   </label>
   {% elif field.kind == 'multichoice' %}
   {% set selected_values = value if value is iterable and value is not string else [value] %}
@@ -679,7 +695,7 @@
         <div class="feature-help-item"><strong>群成员资料</strong><p>群名片使用 /设置群员名称，自己设置称号使用 /自动授予称号 称号，指定成员使用 /授予称号；自动授予称号默认关闭。先发送 /群资料状态 确认机器人群主与 NapCat PacketBackend 状态。</p></div>
       </div>
       {% endif %}
-      <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/{{ item.spec.key }}" class="settings-form" data-feature-form data-group-draft-form{% if item.spec.key == 'stats' %} id="signin-settings"{% endif %}>
+      <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/{{ item.spec.key }}" class="settings-form" data-feature-form data-group-draft-form{% if item.spec.key == 'gift_stock' %} enctype="multipart/form-data"{% endif %}{% if item.spec.key == 'stats' %} id="signin-settings"{% endif %}>
       {% if item.spec.key == 'bunker_calculator' %}<input type="hidden" name="bunker_image_controls" value="1">{% endif %}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <fieldset {% if not can_edit %}disabled{% endif %}>
@@ -694,7 +710,7 @@
         {% if item.spec.key == 'bunker_calculator' %}</details>{% endif %}
         {% if item.spec.key == 'rcon' %}{% include '_group_rcon.html' %}{% endif %}
         {% for heading, keys in groups %}
-        <details class="settings-fold">
+        <details class="settings-fold"{% if item.spec.key == 'stats' and loop.index <= 2 %} open{% endif %}>
           <summary>{{ heading }}</summary>
           <div class="settings-options">
             {% if item.spec.key == 'rcon' %}

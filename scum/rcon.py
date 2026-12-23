@@ -65,6 +65,10 @@ class RconError(Exception):
             "database_unavailable": "玩家数据库暂不可用，请联系管理员。",
             "server_not_bound": "游戏服尚未完成授权绑定，请联系管理员。",
             "server_not_ready": "游戏服尚未就绪，请稍后重试。",
+            "robot_not_ready": (
+                "游戏服主机器人未就绪（robot_not_ready）。"
+                "请服主确认配套主机器人已在本服以插件模式启动，并检查授权和心跳。"
+            ),
             "game_time_unavailable": "游戏时间暂不可用，请稍后重新查询。",
             "bunkers_unavailable": "地堡数据暂不可用，请稍后重新查询。",
             "stale_data": "服务器返回的数据已过期，请稍后重新查询。",
@@ -74,6 +78,10 @@ class RconError(Exception):
         if re.fullmatch("[a-z_]{1,60}", code):
             return f"RCON 请求失败（{code}），请联系管理员。"
         return code
+
+
+class _WriteRejected(RconError):
+    """The server rejected the initial write before creating a receipt."""
 
 
 def _check_freshness(data, headers, path):
@@ -158,6 +166,15 @@ class Channel:
             return data
         if response.status_code != 200 or data.get("ok") is not True:
             error = str(data.get("error", ""))
+            if (
+                body is not None
+                and response.status_code == 503
+                and data.get("ok") is False
+                and error == "robot_not_ready"
+                and "requestId" not in data
+                and "state" not in data
+            ):
+                raise _WriteRejected(error)
             raise RconError(error if re.fullmatch("[a-z_]{1,60}", error) else "服务异常")
         return data
 
@@ -231,8 +248,7 @@ class Channel:
             path = "/build-permission/grant"
             body["minutes"] = value
         elif action == "兑换":
-            path = "/gift-card/redeem"
-            body["cardValue"] = value
+            return "请登录对应游戏服，使用礼品卡卡密激活。"
         else:
             row = await self.player(steam)
             previous = str(row.get("amount"))
@@ -246,6 +262,8 @@ class Channel:
         try:
             result = await self.request(path, body=body)
             status = await self.receipt(order, steam, result)
+        except _WriteRejected as exc:
+            return f"{action}未受理 · {exc.user_message()} · 请求号 {order}"
         except RconError as exc:
             if str(exc) == "连接失败或响应异常":
                 try:
