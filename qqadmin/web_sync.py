@@ -1378,7 +1378,7 @@ def build_runtime_summary(
         logger.debug("Unable to build Windows global-blacklist runtime summary", exc_info=True)
 
     try:
-        from .stats import get_group_stats, get_ranking
+        from .stats import get_group_stats, get_ranking, get_recent_signin_records
 
         raw_group = get_group_stats(str(group_id))
         raw_group = raw_group if isinstance(raw_group, dict) else {}
@@ -1417,6 +1417,24 @@ def build_runtime_summary(
             "group": group,
             "ranking": ranking,
         }
+
+        group_config = load_group_config(str(group_id))
+        feature_config = group_config.get("features", {})
+        stats_config = (
+            feature_config.get("stats", {}) if isinstance(feature_config, dict) else {}
+        )
+        raw_profiles = stats_config.get("signin_profiles", []) if isinstance(stats_config, dict) else []
+        profile_names = {
+            str(profile.get("id", "")): str(profile.get("name", profile.get("id", "")))
+            for profile in raw_profiles[:50]
+            if isinstance(profile, dict) and profile.get("id")
+        } if isinstance(raw_profiles, list) else {}
+        records = get_recent_signin_records(
+            str(group_id), profile_names=profile_names, limit=5000
+        )
+        summary["stats"]["signin_records"] = records
+        summary["stats"]["signin_records_reported"] = True
+
     except Exception:
         logger.debug("Unable to build Windows statistics runtime summary", exc_info=True)
 
@@ -1425,6 +1443,13 @@ def build_runtime_summary(
 
         bindings = steam_binding_summary(str(group_id))
         summary.setdefault("stats", {})["steam_bindings"] = bindings
+        steam_by_user = {
+            row["user_id"]: row["steam_id"]
+            for row in bindings
+            if isinstance(row, dict) and row.get("user_id") and row.get("steam_id")
+        }
+        for record in summary.get("stats", {}).get("signin_records", []):
+            record["steam_id"] = steam_by_user.get(record["user_id"], "")
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError):
         logger.exception("Unable to read SteamID bindings for the portal")
 
@@ -1576,6 +1601,9 @@ def build_runtime_summary(
 
         recent: list[dict[str, Any]] = []
         categories: dict[str, list[dict[str, Any]]] = {
+            "签到": [],
+            "RCON": [],
+            "SteamID": [],
             "入群审核": [],
             "成员处理": [],
             "黑名单": [],
@@ -1586,6 +1614,12 @@ def build_runtime_summary(
 
         def operation_category(action: str) -> str:
             normalized = str(action or "")
+            if "签到" in normalized:
+                return "签到"
+            if "RCON" in normalized:
+                return "RCON"
+            if "SteamID" in normalized:
+                return "SteamID"
             if any(token in normalized for token in ("审核", "验证", "审批", "入群", "timeout_reject")):
                 return "入群审核"
             if any(token in normalized for token in ("黑名单", "拉黑", "解除黑")):
@@ -1611,7 +1645,7 @@ def build_runtime_summary(
             sortable_logs.sort(
                 key=lambda item: (
                     _bounded_integer(item[1].get("timestamp", 0), 0, 0, 2**31 - 1),
-                    item[0],
+                    -item[0],
                 ),
                 reverse=True,
             )

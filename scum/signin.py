@@ -91,4 +91,6 @@ async def deliver(channel, group, user, steam, preview, schedule, field, folder=
         raise RconError(f"奖励待核对（{exc}），流水 {order}。再次签到将查询原流水。") from None
     if status != "已完成":
         raise RconError(f"{status} · 流水 {order}")
+    if prior:
+        return f"已核对本期原奖励 · 流水 {order}"
     return f"{description} · 流水 {order}"

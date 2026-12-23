@@ -90,7 +90,7 @@ _MESSAGE_TEMPLATE_FIELDS = frozenset({
 # moderation action.  Keep the portal allow-list here instead of accepting
 # arbitrary request values into a configuration that will be applied on the
 # bot host.
-SUB_ADMIN_PERMISSION_KEYS = ("reply", "mute", "kick", "recall", "blacklist")
+SUB_ADMIN_PERMISSION_KEYS = ("reply", "mute", "kick", "recall", "blacklist", "stats", "rcon")
 
 
 class PortalError(ValueError):
@@ -1910,6 +1910,9 @@ def _remote_runtime_summaries(snapshot: Any) -> tuple[dict[str, Any], dict[str, 
             "group": group,
             "ranking": normalized_ranking,
             "bindings_reported": bindings_reported,
+            "signin_records_reported": stats.get("signin_records_reported") is True,
+            "signin_records": stats.get("signin_records", [])
+            if stats.get("signin_records_reported") is True else [],
             "steam_bindings": stats.get("steam_bindings", [])
             if bindings_reported
             else [],
@@ -1969,14 +1972,15 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
             audience = row[3] if len(row) > 3 else default_permission
             if not str(command or "").strip():
                 continue
-            items.append(
-                {
-                    "command": command,
-                    "usage": usage,
-                    "audience": "机器人主人" if audience == "bot_owner" else permission_label(audience, default_permission),
-                    "enabled": bool(is_enabled),
-                }
-            )
+            for token in re.split(r"\s+(?=/)", command):
+                items.append(
+                    {
+                        "command": token,
+                        "usage": usage,
+                        "audience": permission_label(audience, default_permission),
+                        "enabled": bool(is_enabled),
+                    }
+                )
         if items:
             groups.append({"title": title, "items": items})
 
@@ -1984,7 +1988,7 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
     signin_rows = [
         (
             command_display(stats.get("signin_command"), "签到"),
-            "直接发送",
+            "直接发送，默认也可用 /打卡 或 /每日签到" if "签到" in split_command_aliases(stats.get("signin_command"), "签到") else "直接发送",
             enabled("stats"),
             "member",
         ),
@@ -2017,14 +2021,16 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
         ("/我的绑定", "查询本人绑定，也可发送 /查询SteamID绑定", True, "member"),
         ("/查看SteamID绑定", "查询本群绑定，可加 QQ 号查单人", True, "admin"),
         ("/绑定列表", "可加页码，例如 /绑定列表 2", True, "admin"),
-        ("/解绑SteamID /解绑steam /解除SteamID /删除SteamID", "QQ号或SteamID", enabled("stats"), "admin"),
-        ("/签到状态", "直接发送", enabled("stats"), "member"),
-        ("/签到日历", "直接发送", enabled("stats"), "member"),
-        ("/重置签到", "@成员 日期", enabled("stats"), "admin"),
-        ("/排行榜 /积分排行", "直接发送", enabled("stats"), "member"),
-        ("/签到排行", "直接发送", enabled("stats"), "member"),
-        ("/我的信息 /个人信息", "直接发送", enabled("stats"), "member"),
-        ("/群统计", "直接发送", enabled("stats"), "member"),
+        ("/解绑SteamID", "QQ号或 SteamID", True, "admin"),
+        ("/签到状态", "也可发送 /我的签到", enabled("stats"), "member"),
+        ("/签到日历", "也可发送 /本月签到", enabled("stats"), "member"),
+        ("/签到记录", "查自己可加页码，管理可指定 QQ号 [页码]", enabled("stats"), "member"),
+        ("/重置签到", "QQ号或@成员 [日期] [方案ID] [仅记录]，默认今天", enabled("stats"), "admin"),
+        ("/积分排行", "也可发送 /排行榜", enabled("stats"), "member"),
+        ("/签到排行", "也可发送 /连签排行", enabled("stats"), "member"),
+        ("/我的信息", "也可发送 /个人信息", enabled("stats"), "member"),
+        ("/群统计", "也可发送 /群数据", enabled("stats"), "member"),
+
         ("/邀请统计 /我的邀请 /查看邀请排行 /查看邀请记录", "可选 QQ号", enabled("stats"), "member"),
     ], configured_permission("stats", "member"))
 
@@ -2032,11 +2038,12 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
     add_group("SCUM · RCON", [
         ("/游戏时间", "直接发送", enabled("rcon") and rcon.get("clock") is True),
         ("/地堡刷新", "直接发送", enabled("rcon") and rcon.get("bunkers") is True),
-        ("/我的余额", "绑定 SteamID 后查询熊币、金币、碎片，也可直接发送 查询熊币", enabled("rcon") and rcon.get("balance") is True),
+        ("/查询熊币", "绑定 SteamID 后查询熊币、金币、碎片，也可用 /我的余额", enabled("rcon") and rcon.get("balance") is True),
         ("/兑换礼品卡", "私聊发送 群号 卡密", enabled("rcon") and rcon.get("redeem") is True),
-        ("/熊币奖惩", "QQ号 +100 或 -100", enabled("rcon") and rcon.get("adjust") is True, "bot_owner"),
-        ("/建家授权", "QQ号 分钟", enabled("rcon") and rcon.get("build") is True, "bot_owner"),
-        ("/RCON查单", "QQ号 流水号", enabled("rcon"), "bot_owner"),
+        ("/调整熊币", "QQ号 +100 或 -100，也可用 /熊币奖惩", enabled("rcon") and rcon.get("adjust") is True, "admin"),
+        ("/授权建家", "QQ号 分钟，也可用 /建家授权", enabled("rcon") and rcon.get("build") is True, "admin"),
+        ("/发放查单", "QQ号 流水号，也可用 /RCON查单", enabled("rcon"), "admin"),
+
     ])
 
     add_group("群成员资料", [
@@ -2091,8 +2098,10 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
         ("/禁言", "@成员 [时长] [理由]", enabled("mute")),
         ("/解除禁言 /解禁", "@成员", enabled("mute")),
         ("/全体禁言 /全体解禁", "直接发送", enabled("mute")),
-        ("/设置禁言 /查看禁言", "参数", enabled("mute")),
-        ("/设置艾特禁言 /查看艾特禁言 /清空艾特禁言", "@成员 [秒数]", enabled("mute")),
+        ("/设置禁言时长", "秒数", enabled("mute")),
+        ("/查看禁言列表", "直接发送", enabled("mute")),
+        ("/设置艾特禁言", "@成员 时长", enabled("mute")),
+        ("/查看艾特禁言 /清空艾特禁言", "直接发送", enabled("mute")),
         ("/踢出", "@成员 [理由]", enabled("kick"), configured_permission("kick", "admin")),
     ], configured_permission("mute", "admin"))
     add_group("撤回与消息", [
@@ -2109,7 +2118,8 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
     ], configured_permission("reply", "admin"))
     add_group("过滤与定时", [
         ("/关键词过滤 /查看过滤词列表", "直接发送", enabled("keyword_filter"), configured_permission("keyword_filter", "admin")),
-        ("/定时消息 /添加定时消息 /查看定时消息", "名称 内容", enabled("timed_message"), configured_permission("timed_message", "admin")),
+        ("/定时消息 /查看定时消息", "直接发送", enabled("timed_message"), configured_permission("timed_message", "admin")),
+        ("/添加定时消息", "名称 分 时 日 月 周 内容", enabled("timed_message"), configured_permission("timed_message", "admin")),
         ("/添加定时音乐 /添加定时禁言 /添加定时解禁", "名称 分 时 日 月 周 [内容]", enabled("timed_message"), configured_permission("timed_message", "admin")),
     ], configured_permission("timed_message", "admin"))
     group_config = detail("group_config")
@@ -2847,6 +2857,8 @@ def get_group_view(
             )
         blacklist_summary, stats_summary = _remote_runtime_summaries(snapshot)
         if not any(item["primary"] and item["online"] for item in execution_bindings):
+            stats_summary["signin_records_reported"] = False
+            stats_summary["signin_records"] = []
             stats_summary["bindings_reported"] = False
             stats_summary["steam_bindings"] = []
         runtime_panels = _normalize_runtime_panels(
@@ -4102,9 +4114,37 @@ def _local_stats_summary(group_id: str) -> dict[str, Any]:
                 )
         summary = {"available": True, "message": "", "group": group, "ranking": ranking}
         try:
+            group_module = _plugin_module("qqadmin.group_config")
+            group_config = group_module.get_group_config(group_id) or {}
+            features = group_config.get("features", {})
+            signin_config = features.get("stats", {}) if isinstance(features, dict) else {}
+            raw_profiles = signin_config.get("signin_profiles", []) if isinstance(signin_config, dict) else []
+            profile_names = {
+                str(profile.get("id", "")): str(profile.get("name", profile.get("id", "")))
+                for profile in raw_profiles[:50]
+                if isinstance(profile, dict) and profile.get("id")
+            } if isinstance(raw_profiles, list) else {}
+            get_records = getattr(module, "get_recent_signin_records", None)
+            summary["signin_records"] = (
+                get_records(group_id, profile_names=profile_names, limit=5000)
+                if callable(get_records)
+                else []
+            )
+            summary["signin_records_reported"] = callable(get_records)
+
+        except (ImportError, OSError, ValueError, TypeError, AttributeError):
+            logger.exception("Unable to read local sign-in records group_id=%s", group_id)
+        try:
             module = _plugin_module("qqadmin.steam_signin")
             summary["steam_bindings"] = module.steam_binding_summary(group_id)
             summary["bindings_reported"] = True
+            steam_by_user = {
+                row["user_id"]: row["steam_id"]
+                for row in summary["steam_bindings"]
+                if isinstance(row, dict) and row.get("user_id") and row.get("steam_id")
+            }
+            for record in summary.get("signin_records", []):
+                record["steam_id"] = steam_by_user.get(record["user_id"], "")
         except (
             ImportError,
             OSError,

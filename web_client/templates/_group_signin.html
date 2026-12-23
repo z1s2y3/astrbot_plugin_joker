@@ -85,6 +85,49 @@
   {% endif %}
 </section>
 
+<section id="signin-records" data-signin-view="signin-records">
+  <div class="section-heading">
+    <h3>签到记录</h3>
+    <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#signin-records">刷新记录</a>
+  </div>
+  {% if not (current_user.is_admin or can_edit) %}
+    <div class="empty-state">{{ edit_block_reason or '需要本群管理权限。' }}</div>
+  {% elif not stats_summary.signin_records_reported %}
+    <div class="empty-state">等待主执行端同步签到记录，请确认 Windows 插件已更新并在线。</div>
+  {% else %}
+    <form method="get" action="{{ group_prefix }}/{{ group_id }}#signin-records" class="list-filter-form" role="search" data-no-draft>
+      <label>查找签到<input type="search" name="signin_filter" value="{{ signin_filter }}" maxlength="80" placeholder="QQ、SteamID、昵称、日期或方案"></label>
+      <button class="button secondary small" type="submit">查询</button>
+      <span>近 5000 条中匹配 {{ signin_pagination.total }} 条</span>
+    </form>
+    <p>重置时默认撤回该笔本地积分。RCON 保留原发放流水，同期补签只核对原流水。历史奖励缺少明细时保留原奖励。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>签到日期</th><th>QQ 号</th><th>昵称</th><th>当前 SteamID</th><th>方案</th><th>奖励</th><th>操作</th></tr></thead>
+      <tbody>
+      {% for row in signin_rows %}
+        <tr>
+          <td>{{ row.sign_date }}{% if row.time_text %}<br><small>{{ row.time_text[-5:] }} 北京时间</small>{% endif %}</td><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td>
+          <td>{{ row.steam_id or '未绑定' }}</td><td>{{ row.profile_name }}{% if row.profile_id %}（{{ row.profile_id }}）{% endif %}</td>
+          <td>{{ row.reward ~ ' 积分' if row.backend == 'local' else ('RCON' if row.backend == 'rcon' else '历史记录') }}</td>
+          <td>{% if can_edit %}
+            <form method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" class="inline-form" data-no-draft>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="action" value="reset_signin_mirror">
+              {% for key in ['user_id', 'sign_date', 'profile_id', 'record_id'] %}
+                <input type="hidden" name="{{ key }}" value="{{ row[key] }}">
+              {% endfor %}
+              {% if row.backend == 'local' %}<label><input type="checkbox" name="keep_reward" value="1">保留积分</label>{% endif %}
+              <button class="button danger small" type="submit" data-confirm="确定重置 QQ {{ row.user_id }} 在 {{ row.sign_date }} 的「{{ row.profile_name }}」签到吗？">重置签到</button>
+            </form>
+          {% else %}只读{% endif %}</td>
+        </tr>
+      {% else %}<tr><td colspan="7" class="muted">{{ '没有匹配记录' if signin_filter else '本群暂无签到记录' }}</td></tr>{% endfor %}
+      </tbody>
+    </table></div>
+    {% with pagination = signin_pagination %}{% include "_pagination.html" %}{% endwith %}
+  {% endif %}
+</section>
+
 <section id="stats-data" data-signin-view="stats-data">
   <div class="section-heading"><div><p>本群签到和积分汇总，排名显示前 100 名成员。</p></div></div>
   {% if not stats_summary.available %}

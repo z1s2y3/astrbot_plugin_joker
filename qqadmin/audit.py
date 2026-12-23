@@ -966,7 +966,7 @@ def add_operation_log(group_id: str, operator_id: str, operator_name: str,
                       action: str, target_id: str = "", target_name: str = "",
                       reason: str = "", before=None, after=None):
     def _add(logs):
-        if logs is None:
+        if not isinstance(logs, list):
             logs = []
         entry = {
             "operator_id": operator_id,
@@ -992,7 +992,8 @@ def get_operation_logs(group_id: str, limit: int = 50) -> list:
     logs = get_group_data(group_id, "operation_logs", [])
     if not isinstance(logs, list):
         return []
-    normalized = [entry for entry in logs if isinstance(entry, dict)]
+    # Resolve equal-second timestamps by newest insertion before applying the limit.
+    normalized = [entry for entry in reversed(logs) if isinstance(entry, dict)]
     normalized.sort(
         key=lambda entry: (
             int(entry.get("timestamp", 0) or 0)

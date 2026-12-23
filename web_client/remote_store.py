@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from collections.abc import Callable
 from typing import Any
 from types import SimpleNamespace
@@ -414,6 +414,49 @@ def normalize_steam_bindings(rows: Any) -> list[dict[str, Any]]:
     return result
 
 
+def normalize_signin_records(rows: Any) -> list[dict[str, Any]]:
+    """Bound and validate the group-scoped sign-in history projection."""
+    if not isinstance(rows, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for row in rows[:5000]:
+        if not isinstance(row, dict):
+            continue
+        user_id = str(row.get("user_id", "")).strip()
+        sign_date = str(row.get("sign_date", "")).strip()
+        profile_id = str(row.get("profile_id", "")).strip()
+        record_id = str(row.get("record_id", "")).strip()
+        if not re.fullmatch(r"[a-f0-9]{32}|legacy-[0-9]{8}", record_id):
+            continue
+        try:
+            if date.fromisoformat(sign_date).isoformat() != sign_date:
+                continue
+        except ValueError:
+            continue
+        if not re.fullmatch(r"[1-9][0-9]{4,19}", user_id):
+            continue
+        if profile_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", profile_id):
+            continue
+        steam_id = str(row.get("steam_id", "")).strip()
+        result.append(
+            {
+                "user_id": user_id,
+                "user_name": bounded_text(row.get("user_name"), 80),
+                "sign_date": sign_date,
+                "profile_id": profile_id,
+                "record_id": record_id,
+                "created_at": max(0, min(2**31 - 1, _safe_bigint(row.get("created_at")))),
+                "backend": row["backend"] if row.get("backend") in ("local", "rcon") else "legacy",
+                "reward": min(1_000_000, max(0, _safe_bigint(row.get("reward")))),
+                "profile_name": bounded_text(
+                    row.get("profile_name") or profile_id or "默认签到", 80
+                ),
+                "steam_id": steam_id if re.fullmatch(r"[0-9]{17}", steam_id) else "",
+            }
+        )
+    return result
+
+
 def _safe_runtime_summary(value: Any) -> dict[str, Any]:
     """Validate the bounded, read-only runtime data sent by Windows.
 
@@ -615,6 +658,9 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
             "ranking": ranking,
             "steam_bindings": normalize_steam_bindings(raw_bindings),
             "bindings_reported": isinstance(raw_bindings, list),
+            "signin_records": normalize_signin_records(raw_stats.get("signin_records")),
+            "signin_records_reported": raw_stats.get("signin_records_reported") is True
+            and isinstance(raw_stats.get("signin_records"), list),
         }
     # The following panels are read-only operational projections.  Keep the
     # same strict limits here as on the Windows side because a compromised or

@@ -103,6 +103,7 @@ _PORTAL_RUNTIME_SYNC_KEYS = frozenset({
     # dirty so the refreshed list is uploaded on the very next exchange.
     "cached_members",
     "steam_signin",
+    "signin",
     # Compact feature failures are read-only diagnostics shown by the Linux
     # portal.  They are bounded by qqadmin.feature_diagnostics.
     "feature_errors",

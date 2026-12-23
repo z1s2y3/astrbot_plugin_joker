@@ -5564,6 +5564,26 @@ def create_app() -> FastAPI:
             can_edit = False
             edit_block_reason = "分群状态暂时无法确认，请刷新页面后重试。"
         stats = view.get("stats_summary") or {}
+        signin_filter = request.query_params.get("signin_filter", "").strip()[:80]
+        records = stats.pop("signin_records", [])
+        if not (user.is_admin or can_edit) or not isinstance(records, list):
+            records = []
+        if signin_filter:
+            query = signin_filter.casefold()
+            records = [
+                row for row in records
+                if any(query in str(row.get(key, "")).casefold() for key in (
+                    "user_id", "steam_id", "user_name", "sign_date", "profile_id", "profile_name"
+                ))
+            ]
+        signin_pagination = _pagination_context(
+            request, len(records), page_param="signin_page", page_size=25, anchor="#signin-records"
+        )
+        first_record = (signin_pagination["page"] - 1) * signin_pagination["page_size"]
+        signin_rows = [
+            {**row, "time_text": _format_runtime_timestamp(row["created_at"]) if row.get("created_at") else ""}
+            for row in records[first_record : first_record + signin_pagination["page_size"]]
+        ]
         binding_filter = request.query_params.get("binding_filter", "").strip()[:80]
         bindings = stats.pop("steam_bindings", [])
         if not (user.is_admin or can_edit) or not isinstance(bindings, list):
@@ -5607,6 +5627,9 @@ def create_app() -> FastAPI:
                 binding_filter=binding_filter,
                 binding_pagination=binding_pagination,
                 binding_rows=binding_rows,
+                signin_filter=signin_filter,
+                signin_pagination=signin_pagination,
+                signin_rows=signin_rows,
                 console_filter=console_filter,
                 console_user_id=console_user_id,
                 console_user_name=console_user_name,
@@ -6465,6 +6488,7 @@ def create_app() -> FastAPI:
             "add_global_blacklist",
             "remove_global_blacklist",
             "unbind_steam_id",
+            "reset_signin_mirror",
             "set_member_content",
         }
         try:
@@ -6526,6 +6550,29 @@ def create_app() -> FastAPI:
                 item["duration"] = duration if global_ban_type == "temporary" else 0
             if content:
                 item["content"] = content
+            if action == "reset_signin_mirror":
+                if len(user_ids) != 1 or len(raw_user_ids) != 1:
+                    raise PortalError("每次只能重置一名玩家的一条签到记录。")
+                stats = get_group_view(group_id, db, include_members=False)["stats_summary"]
+                keys = ("sign_date", "profile_id", "record_id")
+                selected = {key: str(form.get(key, "")).strip() for key in keys}
+                if not stats.get("signin_records_reported") or not selected["record_id"] or not any(
+                    row.get("user_id") == user_ids[0]
+                    and all(row.get(key) == selected[key] for key in keys)
+                    for row in stats.get("signin_records", [])
+                ):
+                    raise PortalError("签到记录已变更或主执行端离线，请刷新后重试。")
+                item.update(selected, operator_id=f"web:{user.id}", remove_reward=form.get("keep_reward") != "1")
+                if settings.data_mode != "remote":
+                    from .services import _plugin_module
+
+                    result = _plugin_module("qqadmin.stats").reset_signin_with_log(
+                        group_id, item["operator_id"], user_ids[0], **selected,
+                        remove_reward=item["remove_reward"],
+                    )
+                    _snapshot_and_log(request, db, user, group_id, "reset_signin", result["message"], item)
+                    _flash(request, result["message"], "success" if result["success"] else "error")
+                    return _redirect(_group_path(user, group_id, "#signin-records"))
             if settings.data_mode != "remote":
                 raise PortalError("成员网页操作需要 Linux 远程同步模式")
 
@@ -6533,6 +6580,13 @@ def create_app() -> FastAPI:
                 actions = config.get("portal_actions", [])
                 actions = list(actions) if isinstance(actions, list) else []
                 actions = [entry for entry in actions if isinstance(entry, dict) and str(entry.get("request_id", "")) != request_id]
+                if action == "reset_signin_mirror" and any(
+                    entry.get("action") == action
+                    and all(entry.get(key) == item[key] for key in ("user_id", "sign_date", "profile_id", "record_id"))
+                    and abs(item["created_at"] - int(entry.get("created_at", 0))) <= 900
+                    for entry in actions
+                ):
+                    raise PortalError("该记录的重置已提交，请等待执行端同步。")
                 actions.append(item)
                 # One batch action carries all selected IDs, so keep enough
                 # room for several requests without splitting one selection
@@ -6547,20 +6601,26 @@ def create_app() -> FastAPI:
                 user,
                 group_id,
                 "member_action",
-                f"提交群成员操作 {action}",
+                "提交签到重置" if action == "reset_signin_mirror" else f"提交群成员操作 {action}",
                 {
+                    **(item if action == "reset_signin_mirror" else {}),
                     "action": action,
                     "user_id": user_ids[0] if len(user_ids) == 1 else (f"{len(user_ids)}人" if user_ids else "all"),
                     "user_ids": user_ids,
                     "request_id": request_id,
                 },
             )
-            _flash(request, "操作已提交，Windows 在线后会执行并刷新成员列表。", "success")
+            if action == "reset_signin_mirror":
+                _flash(request, "签到重置已提交，执行结果请查看「群管运行记录」。", "success")
+            else:
+                _flash(request, "操作已提交，Windows 在线后会执行并刷新成员列表。", "success")
         except (PortalError, ValueError) as exc:
             db.rollback()
             _flash(request, str(exc), "error")
         return_section = str(form.get("return_section", "")).strip().lower()
         redirect_anchor = "#blacklist-data" if return_section == "blacklist-data" else "#member-management"
+        if action == "reset_signin_mirror":
+            redirect_anchor = "#signin-records"
         return _redirect(_group_path(user, group_id, redirect_anchor))
 
     @app.post("/user/groups/{group_id}/signin-profiles")

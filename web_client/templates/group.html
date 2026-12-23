@@ -561,8 +561,8 @@
     <div class="runtime-panel-block"><h3>功能错误日志</h3><p>Windows 执行失败时记录功能、错误码和简短原因；密码、路径和完整堆栈不会上传。</p>
       <div class="table-wrap"><table><thead><tr><th>时间</th><th>功能</th><th>操作</th><th>错误码</th><th>原因</th><th>次数</th></tr></thead><tbody>{% for row in error_runtime.get('recent', [])[:30] %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('feature') or '-' }}</td><td>{{ row.get('operation') or '-' }}</td><td><code>{{ row.get('code') or '-' }}</code></td><td class="breakable">{{ row.get('message') or '-' }}</td><td>{{ row.get('count', 1) }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无功能错误记录</td></tr>{% endfor %}</tbody></table></div>
     </div>
-    <div class="runtime-panel-block"><h3>群管操作记录</h3><p>与群聊天、终端收发分开保存。按功能分类查看 Windows 已执行的审核、成员处理、黑名单、撤回与定时任务。</p>
-      <div class="collection-toolbar compact-toolbar"><label>功能分类<select data-operation-category><option value="">全部功能</option><option value="入群审核">入群审核</option><option value="成员处理">成员处理</option><option value="黑名单">黑名单</option><option value="撤回">撤回</option><option value="定时任务">定时任务</option><option value="其他">其他</option></select></label><small data-operation-status>Windows 新操作会自动显示。</small></div>
+    <div class="runtime-panel-block"><h3>群管操作记录</h3><p>与群聊天、终端收发分开保存。可查看签到、重置、SteamID、RCON 及群管操作结果。</p>
+      <div class="collection-toolbar compact-toolbar"><label>功能分类<select data-operation-category><option value="">全部功能</option><option value="签到">签到</option><option value="RCON">RCON</option><option value="SteamID">SteamID</option><option value="入群审核">入群审核</option><option value="成员处理">成员处理</option><option value="黑名单">黑名单</option><option value="撤回">撤回</option><option value="定时任务">定时任务</option><option value="其他">其他</option></select></label><small data-operation-status>Windows 新操作会自动显示。</small></div>
       <div class="table-wrap"><table><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作</th><th>目标成员</th><th>原因</th></tr></thead><tbody data-runtime-operation-list>{% for row in operations_runtime.get('recent', [])[:50] %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('category') or '其他' }}</td><td>{{ row.get('operator_name') or row.get('operator_id') or '-' }}</td><td>{{ row.get('action') or '-' }}</td><td>{{ row.get('target_name') or row.get('target_id') or '-' }}</td><td class="breakable">{{ row.get('reason') or '-' }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无群管操作记录</td></tr>{% endfor %}</tbody></table></div>
     </div>
   </div>
@@ -677,6 +677,7 @@
         <a href="#feature-stats" data-group-section-switch="feature-stats">签到设置</a>
         <a href="#signin-profiles" data-group-section-switch="signin-profiles">签到方案</a>
         <a href="#steam-bindings" data-group-section-switch="steam-bindings">绑定列表</a>
+        <a href="#signin-records" data-group-section-switch="signin-records">签到记录</a>
         <a href="#stats-data" data-group-section-switch="stats-data">签到数据</a>
       </nav>
       {% endif %}
@@ -698,7 +699,7 @@
           <summary>{{ heading }}</summary>
           <div class="settings-options">
             {% if item.spec.key == 'rcon' %}
-            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限在「签到管理 → SteamID 绑定」设置。' if 'sync_card' in keys else '机器人主人可用 /RCON查单 QQ号 流水号 查询发放结果。' }}</small>
+            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限在「签到管理 → SteamID 绑定」设置。' if 'sync_card' in keys else '本群管理员或获授权的分群管理员可用 /发放查单 QQ号 流水号 查询发放结果。' }}</small>
             {% elif item.spec.key == 'stats' and 'bind_command' in keys %}
             <small>私聊绑定指令为 /绑定SteamID {{ group_id }} 17位SteamID。群内绑定使用当前群号，回复仅显示号码尾号。</small>
             {% endif %}
@@ -885,7 +886,7 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <fieldset {% if not can_edit %}disabled{% endif %}>
       <label>管理员 QQ 号<input name="user_id" data-sub-admin-user inputmode="numeric" pattern="[0-9]{5,20}" maxlength="20" placeholder="例如：2650362143" autocomplete="off" required><small>只能添加到当前分群，不会影响其他群。</small></label>
-      <div class="permission-picker" role="group" aria-label="分群管理员权限"><strong>可管理的功能</strong><div>{% for permission, label in [('reply', '回复管理'), ('mute', '禁言'), ('kick', '踢出'), ('recall', '撤回'), ('blacklist', '黑名单')] %}<label class="checkbox-box"><input type="checkbox" name="permissions" value="{{ permission }}" data-sub-admin-permission {% if permission == 'reply' %}checked{% endif %}> {{ label }}</label>{% endfor %}</div><small>新添加的分群管理员默认只有回复管理权限；踢出、禁言、拉黑需要主人明确授权。</small></div>
+      <div class="permission-picker" role="group" aria-label="分群管理员权限"><strong>可管理的功能</strong><div>{% for permission, label in [('reply', '回复管理'), ('mute', '禁言'), ('kick', '踢出'), ('recall', '撤回'), ('blacklist', '黑名单'), ('stats', '签到与绑定管理'), ('rcon', 'RCON 发放与查单')] %}<label class="checkbox-box"><input type="checkbox" name="permissions" value="{{ permission }}" data-sub-admin-permission {% if permission == 'reply' %}checked{% endif %}> {{ label }}</label>{% endfor %}</div><small>默认仅授予回复管理。其他权限按群单独勾选。</small></div>
       <div class="form-submit-row"><small>默认选中常用权限。</small><button class="button secondary" type="submit" data-sub-admin-submit>添加管理员</button></div>
     </fieldset>
   </form>
@@ -894,8 +895,9 @@
     <article class="list-item editable-list-item sub-admin-inline-item" data-collection-item>
       <form method="post" action="{{ group_prefix }}/{{ group_id }}/sub-admins" class="inline-edit-form" data-group-draft-form>
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="user_id" value="{{ admin.user_id }}">
-        <fieldset {% if not can_edit %}disabled{% endif %}><div class="inline-edit-heading"><div><strong>QQ {{ admin.user_id }}</strong><small>权限只对当前分群生效。</small></div></div><div class="permission-picker compact-permission-picker" role="group" aria-label="QQ {{ admin.user_id }} 的权限"><div>{% for permission, label in [('reply', '回复管理'), ('mute', '禁言'), ('kick', '踢出'), ('recall', '撤回'), ('blacklist', '黑名单')] %}<label class="checkbox-box"><input type="checkbox" name="permissions" value="{{ permission }}" {% if permission in (admin.permissions or []) %}checked{% endif %}> {{ label }}</label>{% endfor %}</div></div><div class="form-submit-row"><small>只保存这一位管理员的权限。</small><button class="button secondary small" type="submit">保存权限</button></div></fieldset>
+        <fieldset {% if not can_edit %}disabled{% endif %}><div class="inline-edit-heading"><div><strong>QQ {{ admin.user_id }}</strong><small>权限只对当前分群生效。</small></div></div><div class="permission-picker compact-permission-picker" role="group" aria-label="QQ {{ admin.user_id }} 的权限"><div>{% for permission, label in [('reply', '回复管理'), ('mute', '禁言'), ('kick', '踢出'), ('recall', '撤回'), ('blacklist', '黑名单'), ('stats', '签到与绑定管理'), ('rcon', 'RCON 发放与查单')] %}<label class="checkbox-box"><input type="checkbox" name="permissions" value="{{ permission }}" {% if permission in (admin.permissions or []) %}checked{% endif %}> {{ label }}</label>{% endfor %}</div></div><div class="form-submit-row"><small>只保存这一位管理员的权限。</small><button class="button secondary small" type="submit">保存权限</button></div></fieldset>
       </form>
+
       <form method="post" action="{{ group_prefix }}/{{ group_id }}/sub-admins/{{ admin.user_id }}/delete" class="inline-delete-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button danger small" {% if not can_edit %}disabled{% endif %}>删除管理员</button></form>
     </article>
   {% else %}<div class="empty-state compact">暂无分群管理员</div>{% endfor %}

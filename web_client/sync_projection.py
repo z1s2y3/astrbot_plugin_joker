@@ -1,13 +1,13 @@
 """Safe projection and merge rules shared by the local bot and remote portal.
 
-Only customer-editable configuration is synchronized. Runtime records such as
-messages, sign-ins, invitation statistics, blacklist history and authorization
-secrets never leave the AstrBot machine.
+The editable projection excludes local runtime stores. Read-only summaries
+travel separately, and one-shot actions must identify their intended target.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from typing import Any
 import re
 import time
@@ -499,7 +499,7 @@ def _project_root_value(key: str, value: Any) -> Any:
             if not isinstance(raw, dict):
                 continue
             action = str(raw.get("action", "")).strip().lower()
-            if action not in {"refresh_members", "mute_member", "unmute_member", "kick_member", "blacklist_member", "unblacklist_member", "delete_blacklist_record", "unblacklist_global", "add_global_blacklist", "remove_global_blacklist", "set_member_content", "unbind_steam_id", "apply_member_name_prefix"}:
+            if action not in {"refresh_members", "mute_member", "unmute_member", "kick_member", "blacklist_member", "unblacklist_member", "delete_blacklist_record", "unblacklist_global", "add_global_blacklist", "remove_global_blacklist", "set_member_content", "unbind_steam_id", "reset_signin_mirror", "apply_member_name_prefix"}:
                 continue
             request_id = str(raw.get("request_id", "")).strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", request_id):
@@ -530,6 +530,34 @@ def _project_root_value(key: str, value: Any) -> Any:
                 normalized_user_ids = []
             user_id = str(raw.get("user_id", "")).strip()
             if action not in {"refresh_members", "apply_member_name_prefix"}:
+                if action == "reset_signin_mirror":
+                    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+                        continue
+                    sign_date = str(raw.get("sign_date", "")).strip()
+                    record_id = str(raw.get("record_id", "")).strip()
+                    operator = str(raw.get("operator_id", "")).strip()
+                    if raw_user_ids is not None or not re.fullmatch(r"web:[0-9]{1,20}", operator):
+                        continue
+                    if not re.fullmatch(r"[a-f0-9]{32}|legacy-[0-9]{8}", record_id):
+                        continue
+                    try:
+                        if datetime.strptime(sign_date, "%Y-%m-%d").date().isoformat() != sign_date:
+                            continue
+                    except ValueError:
+                        continue
+                    profile_id = str(raw.get("profile_id", "")).strip()
+                    if profile_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", profile_id):
+                        continue
+                    item["sign_date"] = sign_date
+                    item["profile_id"] = profile_id
+                    item["record_id"] = record_id
+                    item["operator_id"] = operator
+                    raw_remove_reward = raw.get("remove_reward", False)
+                    item["remove_reward"] = (
+                        raw_remove_reward is True
+                        or str(raw_remove_reward).strip().lower()
+                        in {"1", "true", "yes", "on"}
+                    )
                 if normalized_user_ids:
                     item["user_ids"] = normalized_user_ids
                     user_id = normalized_user_ids[0]

@@ -15,8 +15,12 @@ COMMANDS = {
     "地堡刷新": "bunkers",
     "我的余额": "balance",
     "熊币奖惩": "adjust",
+    "调整熊币": "adjust",
     "建家授权": "build",
+    "授权建家": "build",
     "rcon查单": "receipt",
+    "查询发放": "receipt",
+    "发放查单": "receipt",
     "兑换礼品卡": "redeem",
 }
 BALANCE_ALIASES = {

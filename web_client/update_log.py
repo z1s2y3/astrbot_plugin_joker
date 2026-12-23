@@ -9,6 +9,17 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.523",
+        "date": "2026-12-23",
+        "title": "签到记录、逐笔重置与分群 RCON 管理",
+        "items": (
+            "新增 /签到记录，管理员可以按 QQ 号或 @成员 查询和重置。网页「签到管理 → 签到记录」支持按玩家、日期和方案筛选。",
+            "/重置签到 QQ号 [日期] [方案ID] [仅记录] 默认重置今天并撤回对应本地积分。保留 RCON 原流水，同期补签只核对发放结果。",
+            "本群管理员可以使用 /调整熊币、/授权建家、/发放查单。分群管理员可按群单独获得 RCON 或签到管理权限，旧指令继续可用。",
+            "群管运行记录新增签到、SteamID 和 RCON 分类。修正默认指令列表、签到方案别名和周月签到次数，网页重置会核对记录编号。",
+        ),
+    },
+    {
         "version": "1.11.522",
         "date": "2026-12-23",
         "title": "恢复 SteamID 绑定查询和网页列表",

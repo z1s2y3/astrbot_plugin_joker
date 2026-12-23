@@ -141,7 +141,12 @@ _STEAM_STATUS_COMMAND = re.compile(
     r"[/／]?\s*(?:我的绑定|我的steamid|查询\s*steam\s*id\s*绑定|查询绑定|绑定查询)",
     re.IGNORECASE,
 )
+_SIGNIN_HISTORY_ALIASES = {"我的签到记录", "查签到", "查询签到记录"}
+_SIGNIN_RESET_ALIASES = {
+    "签到重置", "重置签到记录", "删除签到", "删除签到记录", "重置今日签到", "今日签到重置", "清除今日签到"
+}
 from .scum.rcon import Channel, RconError, match_rcon_command
+from .qqadmin.stats import reset_signin_with_log
 from .scum import (
     lookup_user_list_steam_id,
     resolve_group_database_path,
@@ -256,7 +261,7 @@ from .qqadmin import (
     get_due_messages, claim_timed_message, mark_sent, mark_timed_message_retry,
     
     # 统计系统
-    signin, preview_signin_reward, reset_signin, get_signin_status, get_monthly_signin_summary, get_signin_ranking,
+    signin, preview_signin_reward, get_recent_signin_records, get_signin_status, get_monthly_signin_summary, get_signin_ranking,
     get_ranking, get_user_info, get_group_stats, set_user_name, get_user_name,
     bind_steam_id, unbind_steam_id, get_steam_binding, list_steam_bindings, normalize_steam_id, signin_policy,
     select_signin_profile,
@@ -312,7 +317,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.522")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.523")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -1098,6 +1103,8 @@ class MyPlugin(Star):
             if not isinstance(source_candidate, dict):
                 continue
             raw_user_ids = source_candidate.get("user_ids")
+            if source_candidate.get("action") == "reset_signin_mirror" and raw_user_ids is not None:
+                continue
             if isinstance(raw_user_ids, (list, tuple, set)):
                 normalized_user_ids: list[str] = []
                 for raw_user_id in raw_user_ids:
@@ -1191,7 +1198,8 @@ class MyPlugin(Star):
                 action,
                 str(candidate.get("user_id", "")).strip(),
                 str(candidate.get("duration", "")).strip(),
-                str(candidate.get("prefix", "")).strip(),
+                ":".join(str(candidate.get(k, "")) for k in ("sign_date", "profile_id", "record_id"))
+                if action == "reset_signin_mirror" else str(candidate.get("prefix", "")).strip(),
             )
             if action_key in seen_action_keys:
                 logger.debug(
@@ -1206,6 +1214,28 @@ class MyPlugin(Star):
             unique_actions.append(candidate)
             if request_id:
                 action_claims[request_id] = now_monotonic
+        for raw in unique_actions:
+            if raw.get("action") != "reset_signin_mirror":
+                continue
+            if not self._portal_execution_client_allowed():
+                continue
+            if not re.fullmatch(r"[a-f0-9]{32}", str(raw.get("request_id", ""))):
+                continue
+            if not re.fullmatch(r"[a-f0-9]{32}|legacy-[0-9]{8}", str(raw.get("record_id", ""))):
+                continue
+            if not re.fullmatch(r"web:[0-9]{1,20}", str(raw.get("operator_id", ""))):
+                continue
+            if not re.fullmatch(r"[1-9][0-9]{4,19}", str(raw.get("user_id", ""))):
+                continue
+            reset_signin_with_log(
+                str(group_id), raw["operator_id"], str(raw["user_id"]), raw.get("sign_date"),
+                profile_id=raw.get("profile_id", ""), record_id=raw["record_id"],
+                remove_reward=raw.get("remove_reward") is True,
+            )
+            self._on_local_runtime_changed(str(group_id))
+        unique_actions = [item for item in unique_actions if item.get("action") != "reset_signin_mirror"]
+        if not unique_actions:
+            return []
         client = member_clients[0] if member_clients else None
         if client is None:
             non_global_actions = [
@@ -3531,7 +3561,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.522")
+        logger.debug("Joker 插件初始化完成，版本 1.11.523")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -10885,6 +10915,12 @@ class MyPlugin(Star):
         if self._get_event_member_role(event, sender_id_str) in {"admin", "owner"}:
             return True
         
+        # A current member role supersedes old cached admin privileges.
+        sender = getattr(getattr(event, "message_obj", None), "sender", None)
+        role = sender.get("role") if isinstance(sender, dict) else getattr(sender, "role", "")
+        if required_sub_admin_permission in {"stats", "rcon"} and str(role).lower() == "member":
+            return self._has_scoped_admin_grant(group_id, sender_id_str, required_sub_admin_permission)
+
         # 3. 检查缓存（缓存有效时避免重复调用 API）
         has_fresh_cached_role = False
         if group_id and group_id != "None":
@@ -10993,16 +11029,15 @@ class MyPlugin(Star):
                 if group_id and sender_id_str and cache_key not in self._group_member_role_cache:
                     self._group_member_role_cache[cache_key] = ("member", now)
         
-        # 5. The portal stores per-group sub-admin records as dictionaries
-        # (with legacy plain QQ IDs supported by qqadmin.sub_admin).  They are
-        # valid only while the group's sub-admin feature is enabled, and only
-        # for the explicitly requested feature.  Do not widen generic admin
-        # checks: that would let a mute-only operator change unrelated config.
+        return self._has_scoped_admin_grant(group_id, sender_id_str, required_sub_admin_permission)
+
+    def _has_scoped_admin_grant(self, group_id, sender_id_str, required_sub_admin_permission):
+        """Only an explicit grant on this group can extend a member's rights."""
+
         if (
-            (
-                required_sub_admin_permission in {"reply", "mute", "kick", "recall", "blacklist"}
-                or required_sub_admin_permission == "entertainment"
-            )
+            required_sub_admin_permission in {
+                "reply", "mute", "kick", "recall", "blacklist", "entertainment", "stats", "rcon"
+            }
             and group_id
             and group_id != "None"
         ):
@@ -17133,9 +17168,7 @@ class MyPlugin(Star):
         if command.casefold() in bind_aliases:
             return "bind", "", argument
 
-        # Independent profiles have priority over the legacy top-level
-        # command.  A profile using the built-in /签到 remains handled by the
-        # static handler, which resolves that profile in do_signin().
+        # Independent profiles take precedence when a top-level alias is shared.
         policy = self._get_signin_policy(group_id)
         profiles = policy.get("signin_profiles", [])
         for profile in profiles if isinstance(profiles, list) else []:
@@ -17149,19 +17182,13 @@ class MyPlugin(Star):
                 for alias in profile_aliases
             ):
                 continue
-            if (
-                any(
-                    alias in commands.get("signin_aliases", ())
-                    for alias in profile_aliases
-                )
-                and "签到" not in profile_aliases
-            ):
-                continue
-            if command in profile_aliases and command != "签到":
+            if command in profile_aliases:
                 return "profile", str(profile.get("id", "") or ""), argument
 
         signin_aliases = commands.get("signin_aliases", (commands["signin"],))
         if command in signin_aliases and command != "签到":
+            return "signin", "", argument
+        if command in {"每日签到", "打卡"} and "签到" in signin_aliases:
             return "signin", "", argument
         # Once a top-level command is customized, the old static token must
         # not execute the same operation a second time or show stale help.
@@ -18942,7 +18969,8 @@ class MyPlugin(Star):
                             f"{signin_command('signin', '签到')}",
                             f"{signin_command('bind', '绑定SteamID')} 查看绑定状态或用法",
                             "/我的绑定、/绑定列表 [页码]（管理员）、/查看SteamID绑定 QQ号（管理员）",
-                            "/删除签到 @用户 YYYY-MM-DD [仅记录]",
+                            "/签到记录 [QQ号] [页码]、/重置签到 QQ号 [日期] [方案ID] [仅记录]（管理）",
+                            "/查询熊币、/调整熊币 QQ号 数量、/授权建家 QQ号 分钟、/发放查单 QQ号 流水号",
                             f"{signin_command('status', '签到状态')}、{signin_command('calendar', '签到日历')}、{signin_command('ranking', '签到排行')}",
                         ],
                     ),
@@ -19783,6 +19811,13 @@ class MyPlugin(Star):
             return "", ""
         return group, user
 
+    @staticmethod
+    def _log_player_action(group, operator, action, target, reason):
+        try:
+            add_operation_log(group, operator, "", action, target, "", str(reason)[:200])
+        except Exception:
+            logger.exception("群操作记录保存失败 group=%s action=%s", group, action)
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11950)
     async def rcon_commands(self, event: AstrMessageEvent):
         message = self._get_event_message_text(event)
@@ -19815,6 +19850,17 @@ class MyPlugin(Star):
                 type(exc).__name__,
             )
             reply = "RCON 处理失败，请联系管理员核对服务器状态。"
+        parts = message.split()
+        target = user
+        detail = ""
+        if command in {"adjust", "build", "receipt"} and len(parts) == 3:
+            if re.fullmatch(r"[0-9]{5,20}", parts[1]):
+                target = parts[1]
+            if re.fullmatch(r"[+-]?[0-9]{1,15}|joker-[a-f0-9]{32}", parts[2]):
+                detail = parts[2] + " | "
+        labels = {"adjust": "调整熊币", "build": "授权建家", "receipt": "发放查单",
+                  "clock": "游戏时间", "bunkers": "地堡刷新", "balance": "查询余额", "redeem": "兑换指引"}
+        self._log_player_action(group, user, "RCON " + labels[command], target, detail + str(reply))
         try:
             yield self._yield_plain(event, reply)
         finally:
@@ -19834,8 +19880,10 @@ class MyPlugin(Star):
             message.startswith(("/", "／")) or original.startswith(("/", "／"))
         ) and not self._is_slash_prefix_allowed(event):
             return "本群已关闭斜杠前缀，请去掉 / 后重新发送。"
-        if command in {"receipt", "adjust", "build"} and not self._is_owner(event):
-            return "仅机器人主人可操作。"
+        if command in {"receipt", "adjust", "build"} and not await self._is_admin_or_owner_async(
+            event, required_sub_admin_permission="rcon"
+        ):
+            return "需要本群管理员或具有 RCON 权限的分群管理员。"
         purpose = "world" if command in {"clock", "bunkers"} else "economy"
         channel = self._rcon(group, purpose)
         if not channel.settings.get("enabled"):
@@ -19864,13 +19912,13 @@ class MyPlugin(Star):
                     or not parts[1].isdigit()
                     or not re.fullmatch(r"joker-[a-f0-9]{32}", parts[2])
                 ):
-                    return "用法：/RCON查单 QQ号 流水号"
+                    return "用法：/发放查单 QQ号 流水号"
             elif (
                 len(parts) != 3
                 or not parts[1].isdigit()
                 or not re.fullmatch(r"[+-]?[0-9]{1,15}", parts[2])
             ):
-                return "用法：/熊币奖惩 QQ号 +100 或 -100，/建家授权 QQ号 分钟"
+                return "用法：/调整熊币 QQ号 +100 或 -100，/授权建家 QQ号 分钟"
             steam = (get_steam_binding(group, user_id=parts[1]) or {}).get("steam_id")
             if not steam:
                 return "目标 QQ 尚未在本群绑定 SteamID。"
@@ -19890,7 +19938,7 @@ class MyPlugin(Star):
 
     async def _redeem_rcon_card(self, event, message):
         parts = message.split(maxsplit=2)
-        if len(parts) != 3 or not parts[1].isdigit():
+        if len(parts) != 3 or not re.fullmatch(r"[1-9][0-9]{4,19}", parts[1]):
             return "用法：/兑换礼品卡 群号 卡密"
         _, group, card = parts
         channel = self._rcon(group, "economy")
@@ -19911,11 +19959,14 @@ class MyPlugin(Star):
             return "无法确认群成员身份"
         binding = get_steam_binding(group, user_id=user) or {}
         if not binding.get("steam_id"):
+            self._log_player_action(group, user, "RCON 兑换礼品卡", user, "尚未绑定 SteamID")
             return "请先绑定 SteamID"
         try:
-            return await channel.issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
+            reply = await channel.issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
         except RconError as exc:
-            return exc.user_message()
+            reply = exc.user_message()
+        self._log_player_action(group, user, "RCON 兑换礼品卡", user, str(reply).replace(card, "***"))
+        return reply
 
 
     @staticmethod
@@ -20227,13 +20278,22 @@ class MyPlugin(Star):
         if not group_id:
             yield self._yield_plain(event, "签到只能在群聊中使用")
             return
+        user_id = self._get_sender_id_from_event(event)
+        reply, details = await self._process_signin(event, group_id, profile)
+        self._log_player_action(
+            group_id, user_id, "签到成功" if details else "签到未完成", user_id, details or reply
+        )
+
+        yield self._yield_plain(event, reply)
+        event.stop_event()
+
+    async def _process_signin(self, event, group_id, profile) -> tuple[str, str]:
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
-            return
+            return "本群已关闭签到功能。", ""
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
         ):
-            yield self._yield_plain(event, "当前签到权限不足。")
-            return
+            return "当前签到权限不足。", ""
         user_id = self._get_sender_id_from_event(event)
         sender = getattr(event.message_obj, "sender", None)
         # Different OneBot/AstrBot versions expose card, nickname, or
@@ -20260,21 +20320,14 @@ class MyPlugin(Star):
                     continue
                 if not configured_profile.get("enabled", True):
                     continue
-                command = str(
-                    configured_profile.get("command", "") or ""
-                ).strip().lstrip("/")
-                if command == "签到":
+                if "签到" in self._command_aliases(configured_profile.get("command"), ""):
                     selected_profile = str(configured_profile.get("id", "") or "")
                     break
         policy = self._get_signin_policy(group_id, selected_profile)
         if selected_profile and not policy.get("profile_id"):
-            yield self._yield_plain(event, "未找到该普通签到方案。")
-            event.stop_event()
-            return
+            return "未找到该普通签到方案。", ""
         if selected_profile and not policy.get("enabled", True):
-            yield self._yield_plain(event, "该签到方案已关闭。")
-            event.stop_event()
-            return
+            return "该签到方案已关闭。", ""
         reward_config = self._get_signin_reward_config(group_id)
         for reward_key in (
             "base_reward",
@@ -20293,12 +20346,10 @@ class MyPlugin(Star):
             from .scum.signin import deliver
             steam = (get_steam_binding(group_id, user_id=user_id) or {}).get("steam_id", "")
             if not channel.enabled or not steam:
-                yield self._yield_plain(event, f"请先启用 RCON 并私聊 /绑定SteamID {group_id} 17位SteamID")
-                return
+                return f"请先启用 RCON 并私聊 /绑定SteamID {group_id} 17位SteamID", ""
             preview = preview_signin_reward(group_id, user_id, reward_config=reward_config, signin_policy=policy)
             if not preview["success"]:
-                yield self._yield_plain(event, preview["message"])
-                return
+                return preview["message"], ""
             try:
                 field = settings.get("server_reward", "amount")
                 inventory = None
@@ -20311,8 +20362,8 @@ class MyPlugin(Star):
                 receipt = await deliver(channel, group_id, user_id, steam, preview,
                                         policy.get("schedule_mode"), field, inventory_text=inventory)
             except (RconError, OSError, ValueError) as exc:
-                yield self._yield_plain(event, str(exc) if isinstance(exc, RconError) else "请检查礼品卡库存或服务器奖励数据")
-                return
+                error = exc.user_message() if isinstance(exc, RconError) else "请检查礼品卡库存或服务器奖励数据"
+                return error, ""
         result = signin(group_id, user_id, user_name, reward_config=reward_config,
                         signin_policy=policy, backend="rcon" if remote else "local")
         reply = result["message"]
@@ -20327,9 +20378,11 @@ class MyPlugin(Star):
             }) or reply
             if remote:
                 reply = f"服务器签到成功，连续 {result['consecutive_days']} 天。{receipt}"
-            add_operation_log(group_id, user_id, user_name, "签到", user_id, user_name, reply)
-        yield self._yield_plain(event, reply)
-        event.stop_event()
+            plan = result.get("profile_id") or "默认"
+            detail = receipt if remote else f"{result['reward']} 积分，余额 {result['points']}"
+            return reply, f"{now[:10]} | {plan} | {detail}"
+        return result["message"], ""
+
 
     async def _schedule_group_steam_binding_recall(
         self, event: AstrMessageEvent, group_id: str, policy: dict
@@ -20361,17 +20414,19 @@ class MyPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11950)
     async def handle_steam_binding_queries(self, event: AstrMessageEvent):
-        """Handle read-only queries before keyword replies and moderation."""
+        """Route binding lookups and authorized removals before keyword replies."""
         message = self._get_event_message_text(event)
         # Older portal versions displayed the two aliases as one copyable line.
         if message.lstrip("/／").casefold() == "查看steamid绑定 /绑定列表":
             message = message.split()[0]
         listing = _STEAM_LIST_COMMAND.fullmatch(message)
-        if not listing and not _STEAM_STATUS_COMMAND.fullmatch(message):
+        unbind = re.fullmatch(r"[/／]?(?:解绑steam(?:id)?|解除steamid|删除steamid)(?:\s+(.+))?", message, re.IGNORECASE)
+        if not listing and not unbind and not _STEAM_STATUS_COMMAND.fullmatch(message):
             return
-        group, _ = self._active_group_command_sender(event)
+        group, operator = self._active_group_command_sender(event)
         if not group:
             return
+
         claim = (
             message if self._get_event_message_id(event) in (None, "", 0, "0") else ""
         )
@@ -20384,14 +20439,28 @@ class MyPlugin(Star):
                 message.startswith(("/", "／")) or original.startswith(("/", "／"))
             ) and not self._is_slash_prefix_allowed(event):
                 reply = "本群已关闭斜杠前缀，请去掉 / 后重新发送。"
+            elif unbind:
+                target, args = self._signin_target(event)
+                if not self.enable_binding or not await self._can_manage_signins(event):
+                    reply = "解绑需要开启绑定功能并拥有本群签到管理权限。"
+                elif not target or args:
+                    reply = "用法：/解绑SteamID QQ号或SteamID"
+                else:
+                    result = unbind_steam_id(group, target)
+                    reply = "已解除本群 SteamID 绑定。" if result["success"] else result["message"]
+                    target = result.get("binding", {}).get("user_id", target)
+                self._log_player_action(group, operator, "解绑SteamID", target, reply)
             elif listing:
-                reply = await self._steam_binding_list_reply(
-                    event, group, (listing.group(1) or "").strip()
-                )
+                argument = (listing.group(1) or "").strip()
+                reply = await self._steam_binding_list_reply(event, group, argument)
+                self._log_player_action(group, operator, "查看SteamID绑定",
+                                        argument if argument.isdigit() and len(argument) >= 5 else "",
+                                        reply.splitlines()[0])
             else:
                 async for result in self._bind_steam_id_for_event(event):
                     yield result
                 return
+
             yield self._yield_plain(event, reply)
         finally:
             event.stop_event()
@@ -20403,13 +20472,7 @@ class MyPlugin(Star):
 
         if not self.enable_binding:
             return "SteamID 绑定功能已关闭，请联系机器人主人。"
-        if self.stats_modify_permission == "member":
-            allowed = await self._is_admin_or_owner_async(event, "stats")
-        else:
-            allowed = await self._check_feature_permission_async(
-                event, "stats", "modify", required_sub_admin_permission="stats"
-            )
-        if not allowed:
+        if not await self._can_manage_signins(event):
             return "查看绑定列表需要签到管理权限。发送 /我的绑定 可查询自己的绑定。"
         page_size = 15
         if re.fullmatch(r"[1-9][0-9]{4,11}", argument):
@@ -20562,12 +20625,17 @@ class MyPlugin(Star):
                 )
                 return
             if not submitted_value:
+                self._log_player_action(
+                    group_id, user_id, "查询SteamID绑定", user_id,
+                    "已绑定" if get_steam_binding(group_id, user_id=user_id) else "未绑定",
+                )
                 yield self._yield_plain(
                     event,
                     await self._group_steam_binding_help(group_id, user_id, policy),
                 )
                 return
             if not bool(policy.get("allow_group_steam_binding", False)):
+                self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, "本群仅支持私聊绑定")
                 yield self._yield_plain(
                     event,
                     f"本群仅支持私聊绑定。请私聊机器人发送：/绑定SteamID {group_id} <17位SteamID64>",
@@ -20576,12 +20644,14 @@ class MyPlugin(Star):
             if not await self._check_feature_permission_async(
                 event, "stats", "use", required_sub_admin_permission="stats"
             ):
+                self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, "权限不足")
                 yield self._yield_plain(event, "当前签到权限不足，无法绑定 SteamID。")
                 return
             parts = submitted_value.split()
             if len(parts) == 2 and parts[0] == group_id:
                 submitted_value = parts[1]
         if not normalize_steam_id(submitted_value):
+            self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, "SteamID 格式无效")
             yield self._yield_plain(event, "SteamID64 必须是 17 位数字，请核对后重试。")
             return
         sender = getattr(event.message_obj, "sender", None)
@@ -20606,6 +20676,7 @@ class MyPlugin(Star):
         if channel.enabled:
             validation = await self._validate_group_steam_id(group_id, submitted_value)
             if not validation["success"]:
+                self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, validation["code"])
                 template = {
                     "not_found": policy.get("steam_not_found_message"),
                     "db_unavailable": policy.get("steam_database_error_message"),
@@ -20632,6 +20703,7 @@ class MyPlugin(Star):
         elif channel.settings.get("enabled") or self._steam_binding_requires_database(
             group_id
         ):
+            self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, "RCON 通联配置不完整")
             yield self._yield_plain(
                 event, "本群 RCON 通联配置不完整，请联系管理员检查地址、端口和密钥。"
             )
@@ -20652,15 +20724,7 @@ class MyPlugin(Star):
             "date": time.strftime("%Y-%m-%d"),
         }
         if result.get("success"):
-            add_operation_log(
-                group_id,
-                user_id,
-                user_name,
-                "绑定SteamID",
-                submitted_value,
-                user_name,
-                f"QQ {user_id} 绑定 SteamID",
-            )
+            self._log_player_action(group_id, user_id, "绑定SteamID", user_id, f"绑定成功，尾号 {submitted_value[-4:]}")
             message = self._render_signin_template(
                 policy.get("bind_success_message"), values
             )
@@ -20680,6 +20744,9 @@ class MyPlugin(Star):
                 self._render_signin_template(policy.get(template), values)
                 or values["message"]
             )
+
+        if not result.get("success"):
+            self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, code or "提交失败")
 
         # Repeating the same binding can repair a failed group card update.
         if (
@@ -20705,6 +20772,7 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "签到状态只能在群聊中使用")
             return
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
+            yield self._yield_plain(event, "本群已关闭签到与统计功能。")
             return
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
@@ -20724,13 +20792,14 @@ class MyPlugin(Star):
         )
         event.stop_event()
 
-    @filter.command("签到日历", alias={"本月签到", "签到记录"})
+    @filter.command("签到日历", alias={"本月签到"})
     async def show_monthly_signin_calendar(self, event: AstrMessageEvent) -> None:
         group_id = self._get_group_id_from_event(event)
         if not group_id:
             yield self._yield_plain(event, "签到日历只能在群聊中使用")
             return
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
+            yield self._yield_plain(event, "本群已关闭签到与统计功能。")
             return
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
@@ -20752,82 +20821,238 @@ class MyPlugin(Star):
         )
         event.stop_event()
 
-    @filter.command("重置签到", alias={"重置签到记录", "删除签到", "删除签到记录"})
-    async def reset_signin_command(self, event: AstrMessageEvent) -> None:
-        """管理员安全重置某个日期的签到记录/数据库奖励。"""
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event, "重置签到只能在群聊中使用")
-            return
-        if not await self._check_feature_permission_async(
+    async def _can_manage_signins(self, event):
+        if self.stats_modify_permission == "member":
+            return await self._is_admin_or_owner_async(event, "stats")
+        return await self._check_feature_permission_async(
             event, "stats", "modify", required_sub_admin_permission="stats"
-        ):
-            yield self._yield_plain(event, "当前签到管理权限不足，无法重置签到记录。")
-            return
-        text = (event.message_str or "").strip()
-        parts = text.split()
-        target_user = self._get_at_user_id(event)
-        if not target_user:
-            target_user = self._parse_user_id(
-                text,
-                ["/重置签到", "重置签到", "/重置签到记录", "重置签到记录", "/删除签到", "删除签到", "/删除签到记录", "删除签到记录"],
-            )
-        if not target_user:
-            target_user = self._get_sender_id_from_event(event)
-        sign_date = next(
-            (part for part in parts if re.fullmatch(r"\d{4}-\d{2}-\d{2}", part)),
-            "",
         )
-        if not sign_date:
-            yield self._yield_plain(event, "用法: /删除签到 @用户 YYYY-MM-DD [仅记录]（/重置签到 也可用）")
+
+    def _signin_target(self, event):
+        args = self._get_event_message_text(event).split()[1:]
+        mentions = [
+            uid
+            for uid in self._get_at_user_ids(event)
+            if uid != self._get_event_self_id(event)
+        ]
+        if len(mentions) > 1:
+            return "", ["多个目标"]
+        if mentions:
+            target = mentions[0]
+            if args and (args[0].startswith(("@", "[CQ:at,")) or args[0] == target):
+                args.pop(0)
+            return target, args
+        if args and re.fullmatch(r"@?[1-9][0-9]{4,19}", args[0]):
+            return args.pop(0).lstrip("@"), args
+        return "", args
+
+    @filter.command("签到记录", alias=_SIGNIN_HISTORY_ALIASES)
+    async def signin_history_command(self, event: AstrMessageEvent):
+        group, operator = self._active_group_command_sender(event)
+        if not group:
             return
-        remove_reward = not any(part in {"仅记录", "只删记录", "不退奖励"} for part in parts)
-        policy = self._get_signin_policy(group_id)
-        result = reset_signin(group_id, str(target_user), sign_date, signin_policy=policy,
-                              remove_reward=remove_reward, backend="local")
-        if result.get("success"):
-            detail = "已重置群签到记录"
-            database_result = (
-                result.get("database_result")
-                if isinstance(result.get("database_result"), dict)
-                else {}
-            )
-            add_operation_log(
-                group_id,
-                self._get_sender_id_from_event(event),
-                "",
-                "重置签到",
-                str(target_user),
-                "",
-                (
-                    f"签到 {sign_date} | "
-                    f"奖励 {database_result.get('reward', 0) if database_result else 0} | "
-                    f"{detail}"
-                ),
-                before=(
-                    database_result.get("before")
-                    if database_result and database_result.get("before") is not None
-                    else result.get("before_points")
-                ),
-                after=(
-                    database_result.get("after")
-                    if database_result and database_result.get("after") is not None
-                    else result.get("after_points")
-                ),
-            )
-            yield self._yield_plain(event, self._group_reply_template(
-                group_id, "stats", "signin_reset_success_message",
-                {"user_id": target_user, "qq": target_user, "date": sign_date,
-                 "detail": detail, "group_id": group_id},
-                "签到重置成功：{user_id} {date}（{detail}）。"))
+        target, args = self._signin_target(event)
+        target = target or operator
+        if not self._check_feature_cached(
+            event, self.qqadmin_enable_stats, "stats_enabled"
+        ):
+            reply = "本群已关闭签到功能。"
+        elif target != operator and not await self._can_manage_signins(event):
+            reply = "查看其他玩家的记录需要本群签到管理权限。"
+        elif target == operator and not await self._check_feature_permission_async(
+            event, "stats", "use", required_sub_admin_permission="stats"
+        ):
+            reply = "当前签到权限不足。"
+        elif args and (len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", args[0])):
+            reply = "用法：/签到记录 [QQ号或@成员] [页码]"
         else:
-            reset_error = str(result.get("message") or "签到重置失败，请检查数据库审计记录。")
-            yield self._yield_plain(event, self._group_reply_template(
-                group_id, "stats", "signin_reset_failure_message",
-                {"user_id": target_user, "qq": target_user, "date": sign_date,
-                 "message": reset_error, "group_id": group_id},
-                "签到重置失败：{message}"))
+            page = int(args[0]) if args else 1
+            rows = get_recent_signin_records(group, user_id=target)
+            pages = (len(rows) + 9) // 10
+            if not rows:
+                reply = f"QQ {target} 暂无签到记录。"
+            elif page > pages:
+                reply = f"页码超出范围，共 {pages} 页。"
+            else:
+                lines = [f"QQ {target} 的签到记录 · 第 {page}/{pages} 页"]
+                for row in rows[(page - 1) * 10 : page * 10]:
+                    reward = {"local": f"{row['reward']} 积分", "rcon": "RCON"}.get(
+                        row["backend"], "历史记录"
+                    )
+                    lines.append(
+                        f"{row['sign_date']} · {row['profile_id'] or '默认'} · {reward}"
+                    )
+                reply = "\n".join(lines)
+        self._log_player_action(
+            group, operator, "查询签到记录", target, reply.splitlines()[0]
+        )
+        yield self._yield_plain(event, reply)
         event.stop_event()
+
+    @filter.command("重置签到", alias=_SIGNIN_RESET_ALIASES)
+    async def reset_signin_command(self, event: AstrMessageEvent):
+        group, operator = self._active_group_command_sender(event)
+        if not group:
+            return
+        target, args = self._signin_target(event)
+        keep_reward = bool(args and args[-1] in {"仅记录", "只删记录", "不退奖励"})
+        if keep_reward:
+            args.pop()
+        sign_date = args[0] if args else time.strftime("%Y-%m-%d")
+        profile_id = args[1] if len(args) == 2 else None
+        if profile_id == "默认":
+            profile_id = ""
+        if not await self._can_manage_signins(event):
+            reply = "重置签到需要本群管理员或获签到管理授权的分群管理员。"
+        elif (
+            not target
+            or len(args) > 2
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", sign_date)
+        ):
+            reply = "用法：/重置签到 QQ号或@成员 [YYYY-MM-DD] [方案ID] [仅记录]，省略日期重置今天。"
+        else:
+            result = reset_signin_with_log(
+                group,
+                operator,
+                target,
+                sign_date,
+                profile_id=profile_id,
+                remove_reward=not keep_reward,
+            )
+            success = result["success"]
+            reply = self._group_reply_template(
+                group,
+                "stats",
+                "signin_reset_success_message"
+                if success
+                else "signin_reset_failure_message",
+                {
+                    "user_id": target,
+                    "qq": target,
+                    "group_id": group,
+                    "date": sign_date,
+                    "detail": result["message"],
+                    "message": result["message"],
+                },
+                "签到重置成功：{user_id} {date}（{detail}）。"
+                if success
+                else "签到重置失败：{message}",
+            )
+            yield self._yield_plain(event, reply)
+            event.stop_event()
+            return
+        self._log_player_action(group, operator, "重置签到失败", target, reply)
+        yield self._yield_plain(event, reply)
+        event.stop_event()
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11800)
+    async def handle_stats_commands(self, event: AstrMessageEvent):
+        message = self._get_event_message_text(event)
+        parts = message.lstrip("/／").split(maxsplit=1)
+        if not parts:
+            return
+        name = parts[0]
+        handlers = {
+            "签到状态": self.show_signin_status,
+            "我的签到": self.show_signin_status,
+            "签到日历": self.show_monthly_signin_calendar,
+            "本月签到": self.show_monthly_signin_calendar,
+            "排行榜": self.show_ranking,
+            "积分排行": self.show_ranking,
+            "签到排行": self.show_signin_ranking,
+            "签到排行榜": self.show_signin_ranking,
+            "连签排行": self.show_signin_ranking,
+            "我的信息": self.show_user_info,
+            "个人信息": self.show_user_info,
+            "群统计": self.show_group_stats,
+            "群数据": self.show_group_stats,
+        }
+        handler = handlers.get(name)
+        if handler and len(parts) > 1:
+            return
+        if name == "重置签到" or name in _SIGNIN_RESET_ALIASES:
+            handler = self.reset_signin_command
+        if name == "签到记录" or name in _SIGNIN_HISTORY_ALIASES:
+            handler = self.signin_history_command
+        route = None
+        if not handler:
+            if len(parts) > 1 and name != "签到":
+                return
+            if len(name) > 48:
+                return
+            if name not in {"签到", "每日签到", "打卡"}:
+                # Avoid building the full reward policy for every chat message.
+                from .qqadmin.group_config import get_group_data
+
+                group_id = self._get_group_id_from_event(event)
+                if not group_id:
+                    return
+                features = get_group_data(group_id, "features", {})
+                stats = features.get("stats", {}) if isinstance(features, dict) else {}
+                if (
+                    isinstance(stats, dict)
+                    and not stats.get("signin_profiles")
+                    and name
+                    not in str(
+                        stats.get("signin_command", "")
+                        or self.config.get("qqadmin", {})
+                        .get("stats", {})
+                        .get("signin_command", "")
+                    )
+                ):
+                    return
+            route = self._match_signin_dynamic_command(event, message.lstrip("/／"))
+            if route and route[0] in {"bind", "disabled_bind"}:
+                return
+            if not route and name != "签到":
+                return
+        group, user = self._active_group_command_sender(event)
+        if not group:
+            return
+        claim = (
+            message if self._get_event_message_id(event) in (None, "", 0, "0") else ""
+        )
+        if not self._claim_group_event_action(event, "stats-command", claim):
+            event.stop_event()
+            return
+        try:
+            original = str(getattr(event.message_obj, "message_str", "") or "").strip()
+            if (
+                message.startswith(("/", "／")) or original.startswith(("/", "／"))
+            ) and not self._is_slash_prefix_allowed(event):
+                self._log_player_action(
+                    group, user, "签到与统计指令被拒绝", user, "本群已关闭斜杠前缀"
+                )
+                yield self._yield_plain(
+                    event, "本群已关闭斜杠前缀，请去掉 / 后重新发送。"
+                )
+                return
+            if route:
+                results = self._dispatch_signin_route(event, route)
+            elif handler:
+                results = handler(event)
+            else:
+                results = self.do_signin(event, parts[1] if len(parts) > 1 else "")
+            async for result in results:
+                if name in handlers:
+                    chain = getattr(result, "chain", [])
+                    summary = str(getattr(chain[0], "text", "")) if chain else ""
+                    self._log_player_action(
+                        group,
+                        user,
+                        "签到统计 · " + name,
+                        user,
+                        summary.partition("\n")[0] or "查询完成",
+                    )
+                yield result
+        except Exception:
+            logger.exception("签到与统计指令执行失败 group=%s", group)
+            self._log_player_action(group, user, "签到与统计指令失败", user, "执行异常")
+            yield self._yield_plain(
+                event, "签到或统计处理失败，请管理员检查群管运行记录。"
+            )
+        finally:
+            event.stop_event()
 
     @filter.command("排行榜", alias={"积分排行"})
     async def show_ranking(self, event: AstrMessageEvent) -> None:
@@ -20836,6 +21061,7 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "排行榜只能在群聊中使用")
             return
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
+            yield self._yield_plain(event, "本群已关闭签到与统计功能。")
             return
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
@@ -20864,6 +21090,7 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "签到排行只能在群聊中使用")
             return
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
+            yield self._yield_plain(event, "本群已关闭签到与统计功能。")
             return
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
@@ -20893,6 +21120,7 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "个人信息只能在群聊中使用")
             return
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
+            yield self._yield_plain(event, "本群已关闭签到与统计功能。")
             return
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
@@ -20930,12 +21158,14 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "群统计只能在群聊中使用")
             return
         if not self._check_feature_cached(event, self.qqadmin_enable_stats, "stats_enabled"):
+            yield self._yield_plain(event, "本群已关闭签到与统计功能。")
             return
         if not await self._check_feature_permission_async(
             event, "stats", "use", required_sub_admin_permission="stats"
         ):
             yield self._yield_plain(event, "当前统计权限不足。")
             return
+
         stats = get_group_stats(group_id)
         
         text = f"""群统计
@@ -23354,6 +23584,7 @@ class MyPlugin(Star):
             "signin",
             "signin_status",
             "signin_calendar",
+            "signin_history",
             "signin_ranking",
             "ranking",
             "user_info",
@@ -23650,7 +23881,11 @@ class MyPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def handle_mute_commands(self, event: AstrMessageEvent) -> None:
         message_str = self._get_event_message_text(event)
-        cmd = message_str.lstrip('/').strip().replace("\u3000", " ")
+        cmd = message_str.lstrip('/／').strip().replace("\u3000", " ")
+        if cmd == "查看禁言":
+            cmd = "查看禁言列表"
+        elif cmd == "设置禁言" or cmd.startswith("设置禁言 "):
+            cmd = cmd.replace("设置禁言", "设置禁言时长", 1)
         group_id = self._get_group_id_from_event(event)
 
         # 检查是否是禁言相关命令
@@ -26837,6 +27072,7 @@ class MyPlugin(Star):
             f"  /{commands['signin']}：执行签到",
             f"  /{commands['bind']}、/我的绑定：查看 SteamID 绑定状态或用法",
             "  管理员：/绑定列表 [页码]、/查看SteamID绑定 [QQ号]",
+            "  /签到记录 [页码]，管理员可用 /重置签到 QQ号 [日期] [方案ID] [仅记录]",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看签到数据",
             "独立方案 / 多签到方案：",
         ]
@@ -26928,6 +27164,7 @@ class MyPlugin(Star):
             f"  /{commands['signin']}：执行签到",
             f"  /{commands['bind']}、/我的绑定：查看 SteamID 绑定状态或用法",
             "  管理员：/绑定列表 [页码]、/查看SteamID绑定 [QQ号]",
+            "  /签到记录 [页码]，管理员可用 /重置签到 QQ号 [日期] [方案ID] [仅记录]",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看数据",
         ]
         if profile_lines:

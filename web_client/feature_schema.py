@@ -376,8 +376,8 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
             b("bunkers", "地堡开放与关闭时间", False, "/地堡刷新", group_only=True),
             b("clock", "游戏内时间", False, "/游戏时间", group_only=True),
             b("redeem", "私聊兑现已有礼品卡", False, "/兑换礼品卡 群号 卡密", group_only=True),
-            b("build", "建家授权", False, "机器人主人发送 /建家授权 QQ号 分钟", group_only=True),
-            b("adjust", "熊币奖惩", False, "机器人主人发送 /熊币奖惩 QQ号 +100 或 -100", group_only=True),
+            b("build", "授权建家", False, "本群管理员或获 RCON 授权的分群管理员发送 /授权建家 QQ号 分钟", group_only=True),
+            b("adjust", "调整熊币", False, "本群管理员或获 RCON 授权的分群管理员发送 /调整熊币 QQ号 +100 或 -100", group_only=True),
         ),
     ),
     FeatureSpec(

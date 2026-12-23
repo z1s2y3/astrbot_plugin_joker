@@ -30,7 +30,7 @@ GROUP_SECTIONS = (
         "gift_stock", "bunker_calculator",
     )),
     ("签到与抽奖", "list", (
-        "stats", ("signin-profiles", "签到方案"), ("stats-data", "签到数据"),
+        "stats", ("signin-profiles", "签到方案"), ("signin-records", "签到记录"), ("stats-data", "签到数据"),
         "lottery", ("lottery-awards", "抽奖奖项"), ("lottery-campaigns", "抽奖活动"),
     )),
     ("互动游戏", "layout-dashboard", (
