@@ -41,7 +41,6 @@
     ('礼品卡兑换与管理指令', ('redeem', 'build', 'adjust'))
   ],
   'stats': [
-    ('SteamID 绑定', ('bind_command', 'allow_group_steam_binding', 'recall_group_steam_binding_message', 'group_steam_binding_recall_seconds')),
     ('连续签到奖励', ('signin_reward_3_days', 'signin_reward_7_days', 'signin_reward_14_days', 'signin_reward_30_days')),
     ('奖励说明与回复文案', ('custom_rewards', 'signin_message', 'signin_reset_success_message', 'signin_reset_failure_message')),
     ('群统计', ('update_interval', 'auto_update_on_join', 'abnormal_invite_threshold'))
@@ -52,13 +51,14 @@
   ],
   'gift_stock': [('清空卡池', ('clear_stock',))]
 } %}
-{% set managed_features = namespace(reply=None, player_reply=None, timed_message=None, sub_admin=None) %}
+{% set managed_features = namespace(reply=None, player_reply=None, timed_message=None, sub_admin=None, stats=None) %}
 {% set entertainment_feature = namespace(item=None) %}
 {% for item in features %}
   {% if item.spec.key == "reply" %}{% set managed_features.reply = item %}
   {% elif item.spec.key == "player_reply" %}{% set managed_features.player_reply = item %}
   {% elif item.spec.key == "timed_message" %}{% set managed_features.timed_message = item %}
   {% elif item.spec.key == "sub_admin" %}{% set managed_features.sub_admin = item %}
+  {% elif item.spec.key == "stats" %}{% set managed_features.stats = item %}
   {% elif item.spec.key == "entertainment" %}{% set entertainment_feature.item = item %}
   {% endif %}
 {% endfor %}
@@ -171,7 +171,7 @@
 <nav class="group-task-links" aria-label="当前群常用功能">
   {% for target, label in group_records %}{{ group_link(target, label) }}{% endfor %}
   {{ group_link('feature-rcon', 'RCON 通联') }}
-  {{ group_link('feature-stats', '签到管理') }}
+  {% if managed_features.stats %}{{ group_link('feature-stats', feature_labels.stats) }}{% endif %}
 </nav>
 
 <section class="sync-flow panel" aria-labelledby="sync-flow-title"
@@ -289,8 +289,15 @@
     <section class="directory-section">
       <h3>{{ icon(symbol) }}{{ category }}</h3>
       {% for target, label, item in entries %}
+      {% set fields = item.spec.fields if item else () %}
+      {% if target == 'feature-stats' %}
+        {% set fields = fields|rejectattr('key', 'in', steam_binding_fields + ('signin_profiles',))|list %}
+      {% elif target == 'steam-binding' %}
+        {% set fields = managed_features.stats.spec.fields|selectattr('key', 'in', steam_binding_fields)|list %}
+      {% endif %}
       <a href="#{{ target }}" data-group-section-switch="{{ target }}" class="directory-link"
-         {% if item %}title="{{ item.spec.description }}" data-keywords="{{ item.spec.label }} {{ item.spec.fields|map(attribute='label')|join(' ') }} {{ item.spec.fields|map(attribute='help')|join(' ') }}"{% endif %}>
+         {% if item %}title="{{ item.spec.description }}"{% endif %}
+         {% if fields %}data-keywords="{{ item.spec.label if item else '' }} {{ fields|map(attribute='label')|join(' ') }} {{ fields|map(attribute='help')|join(' ') }}"{% endif %}>
         <span>{{ label }}</span>
         {% if item %}
         {% set enabled = item['values'].get('enabled', false) %}
@@ -672,22 +679,14 @@
         <div class="feature-help-item"><strong>群成员资料</strong><p>群名片使用 /设置群员名称，自己设置称号使用 /自动授予称号 称号，指定成员使用 /授予称号；自动授予称号默认关闭。先发送 /群资料状态 确认机器人群主与 NapCat PacketBackend 状态。</p></div>
       </div>
       {% endif %}
-      {% if item.spec.key == 'stats' %}
-      <nav class="signin-nav" aria-label="签到管理">
-        <a href="#feature-stats" data-group-section-switch="feature-stats">签到设置</a>
-        <a href="#signin-profiles" data-group-section-switch="signin-profiles">签到方案</a>
-        <a href="#steam-bindings" data-group-section-switch="steam-bindings">绑定列表</a>
-        <a href="#signin-records" data-group-section-switch="signin-records">签到记录</a>
-        <a href="#stats-data" data-group-section-switch="stats-data">签到数据</a>
-      </nav>
-      {% endif %}
-      <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/{{ item.spec.key }}" class="settings-form" data-feature-form data-group-draft-form{% if item.spec.key == 'stats' %} data-signin-view="feature-stats" id="signin-settings"{% endif %}>
+      <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/{{ item.spec.key }}" class="settings-form" data-feature-form data-group-draft-form{% if item.spec.key == 'stats' %} id="signin-settings"{% endif %}>
       {% if item.spec.key == 'bunker_calculator' %}<input type="hidden" name="bunker_image_controls" value="1">{% endif %}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <fieldset {% if not can_edit %}disabled{% endif %}>
         {% set groups = setting_groups.get(item.spec.key, []) %}
         {% set folded_keys = groups|map(attribute=1)|sum(start=()) %}
         {% if item.spec.key == 'rcon' %}{% set folded_keys = folded_keys + rcon_endpoint_fields %}{% endif %}
+        {% if item.spec.key == 'stats' %}{% set folded_keys = folded_keys + steam_binding_fields %}{% endif %}
         {% for field in item.spec.fields if field.key not in folded_keys and field.key != 'signin_profiles' %}
           {% if item.spec.key == 'bunker_calculator' and field.key == 'api_type' %}<details class="bunker-image-settings"><summary>识图接口设置</summary>{% endif %}
           {{ setting_field(item, field) }}
@@ -695,13 +694,11 @@
         {% if item.spec.key == 'bunker_calculator' %}</details>{% endif %}
         {% if item.spec.key == 'rcon' %}{% include '_group_rcon.html' %}{% endif %}
         {% for heading, keys in groups %}
-        <details class="settings-fold"{% if item.spec.key == 'stats' and 'bind_command' in keys %} id="steam-binding"{% endif %}>
+        <details class="settings-fold">
           <summary>{{ heading }}</summary>
           <div class="settings-options">
             {% if item.spec.key == 'rcon' %}
-            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限在「签到管理 → SteamID 绑定」设置。' if 'sync_card' in keys else '本群管理员或获授权的分群管理员可用 /发放查单 QQ号 流水号 查询发放结果。' }}</small>
-            {% elif item.spec.key == 'stats' and 'bind_command' in keys %}
-            <small>私聊绑定指令为 /绑定SteamID {{ group_id }} 17位SteamID。群内绑定使用当前群号，回复仅显示号码尾号。</small>
+            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限见「SCUM 服务器 → SteamID 绑定设置」。' if 'sync_card' in keys else '本群管理员或获授权的分群管理员可用 /发放查单 QQ号 流水号 查询发放结果。' }}</small>
             {% endif %}
             {% for field in item.spec.fields if field.key in keys %}
               {{ setting_field(item, field) }}
@@ -717,9 +714,9 @@
         </div>
         </fieldset>
       </form>
-      {% if item.spec.key == 'stats' %}{% include '_group_signin.html' %}{% endif %}
       {% if item.spec.key == 'bunker_calculator' %}{% include '_bunker_calculator.html' %}{% endif %}
     </article>
+    {% if item.spec.key == 'stats' %}{% include '_group_signin.html' %}{% endif %}
   {% endfor %}
 
 {% set lottery_config = lottery_config|default({}) %}

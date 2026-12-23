@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.523",
+    [string]$Version = "1.11.524",
     [string]$ArchiveSuffix = "windows-plugin",
     [switch]$PreservePreviousReleases
 )

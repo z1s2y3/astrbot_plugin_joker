@@ -1,7 +1,7 @@
 """Shared directory for the group sidebar and the feature overview."""
 
 FEATURE_LABELS = {
-    "stats": "签到管理",
+    "stats": "签到设置",
     "sub_admin": "分群管理员",
     "timed_message": "定时任务",
     "entertainment": "娱乐总设置",
@@ -26,7 +26,7 @@ GROUP_SECTIONS = (
         "reply", "player_reply", "ai_reply", "timed_message", "text_to_image",
     )),
     ("SCUM 服务器", "plug", (
-        "rcon", ("steam-binding", "SteamID 绑定"), ("steam-bindings", "绑定列表"),
+        "rcon", ("steam-binding", "SteamID 绑定设置"), ("steam-bindings", "SteamID 绑定列表"),
         "gift_stock", "bunker_calculator",
     )),
     ("签到与抽奖", "list", (
@@ -53,6 +53,7 @@ GROUP_SECTIONS = (
 def group_navigation(features, can_view_console=False, clone_sources=(), *, global_only=False):
     remaining = {item["spec"].key: item for item in features}
     entertainment = remaining.get("entertainment")
+    stats = remaining.get("stats")
     sections = []
     for title, icon, keys in GROUP_SECTIONS:
         entries = []
@@ -70,6 +71,8 @@ def group_navigation(features, can_view_console=False, clone_sources=(), *, glob
             if target == "clone-config" and not clone_sources:
                 continue
             if target.startswith("entertainment-") and not entertainment:
+                continue
+            if target in {"steam-binding", "steam-bindings", "signin-profiles", "signin-records", "stats-data"} and not stats:
                 continue
             entries.append((target, label, None))
         if entries:

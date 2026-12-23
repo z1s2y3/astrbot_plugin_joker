@@ -191,6 +191,12 @@ RCON_ROUTES = {
     "economy_connection": "余额、签到、兑换、奖惩、建家与查单",
 }
 RCON_PROFILE_FIELDS = {"connections", "connections_version", "default_connection", *RCON_ROUTES}
+STEAM_BINDING_FIELDS = (
+    "bind_command",
+    "allow_group_steam_binding",
+    "recall_group_steam_binding_message",
+    "group_steam_binding_recall_seconds",
+)
 
 
 FEATURE_SPECS: tuple[FeatureSpec, ...] = (
@@ -392,7 +398,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     FeatureSpec(
         "stats",
         "统计与签到",
-        "管理本群的签到方式、奖励和记录。",
+        "设置本群的签到命令、周期和默认奖励。",
         (
             b("enabled", "启用统计和签到"),
             choice("reward_backend", "签到方式", "inherit",

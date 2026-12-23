@@ -1,6 +1,6 @@
 {% set signin_profiles = signin_profiles|default([]) %}
-<section id="signin-profiles" data-signin-view="signin-profiles">
-  <div class="section-heading"><div><p>每个方案可以单独设置命令、周期和奖励数量，签到方式与奖励类型沿用本群设置。</p></div></div>
+<section class="panel management-panel group-section-panel" id="signin-profiles" data-group-section-panel="signin-profiles">
+  <div class="section-heading"><div><h2>签到方案</h2><p>每个方案可以单独设置命令、周期和奖励数量，签到方式与奖励类型沿用本群设置。</p></div></div>
   <div class="collection-toolbar">
     <label>当前签到方案
       <select data-collection-picker="signin-profiles" aria-controls="signin-profile-items">
@@ -54,9 +54,28 @@
   </div>
 </section>
 
-<section id="steam-bindings" data-signin-view="steam-bindings">
+<article class="feature-card group-section-panel group-settings-panel" id="steam-binding" data-group-section-panel="steam-binding">
+  <div class="feature-title">
+    <div><h3>SteamID 绑定设置</h3><p>成员可私聊发送 /绑定SteamID {{ group_id }} 17位SteamID。群内绑定使用当前群号，回复仅显示号码尾号。</p></div>
+  </div>
+  <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/stats" class="settings-form" data-feature-form data-group-draft-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="stats_section" value="steam-binding">
+    <fieldset {% if not can_edit %}disabled{% endif %}>
+      {% for field in item.spec.fields if field.key in steam_binding_fields %}
+        {{ setting_field(item, field) }}
+      {% endfor %}
+      <div class="form-submit-row">
+        <small>保存后等待 Windows 同步。</small>
+        <button class="button primary" type="submit">保存绑定设置</button>
+      </div>
+    </fieldset>
+  </form>
+</article>
+
+<section class="panel management-panel group-section-panel" id="steam-bindings" data-group-section-panel="steam-bindings">
   <div class="section-heading">
-    <h3>SteamID 绑定列表</h3>
+    <h2>SteamID 绑定列表</h2>
     <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#steam-bindings">刷新列表</a>
   </div>
   {% if not (current_user.is_admin or can_edit) %}
@@ -69,7 +88,7 @@
       <button class="button secondary small" type="submit">查询</button>
       <span class="list-result-count">共 {{ binding_pagination.total }} 条</span>
     </form>
-    <div class="table-wrap">
+    <div class="table-wrap" data-server-paginated>
       <table>
         <thead><tr><th>QQ 号</th><th>名称</th><th>SteamID</th><th>绑定来源</th><th>绑定时间（北京时间）</th></tr></thead>
         <tbody>
@@ -85,9 +104,9 @@
   {% endif %}
 </section>
 
-<section id="signin-records" data-signin-view="signin-records">
+<section class="panel management-panel group-section-panel" id="signin-records" data-group-section-panel="signin-records">
   <div class="section-heading">
-    <h3>签到记录</h3>
+    <h2>签到记录</h2>
     <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#signin-records">刷新记录</a>
   </div>
   {% if not (current_user.is_admin or can_edit) %}
@@ -98,10 +117,10 @@
     <form method="get" action="{{ group_prefix }}/{{ group_id }}#signin-records" class="list-filter-form" role="search" data-no-draft>
       <label>查找签到<input type="search" name="signin_filter" value="{{ signin_filter }}" maxlength="80" placeholder="QQ、SteamID、昵称、日期或方案"></label>
       <button class="button secondary small" type="submit">查询</button>
-      <span>近 5000 条中匹配 {{ signin_pagination.total }} 条</span>
+      <span class="list-result-count">近 5000 条中匹配 {{ signin_pagination.total }} 条</span>
     </form>
-    <p>重置时默认撤回该笔本地积分。RCON 保留原发放流水，同期补签只核对原流水。历史奖励缺少明细时保留原奖励。</p>
-    <div class="table-wrap"><table>
+    <p class="muted">重置时默认撤回该笔本地积分。RCON 保留原发放流水，同期补签只核对原流水。历史奖励缺少明细时保留原奖励。</p>
+    <div class="table-wrap" data-server-paginated><table>
       <thead><tr><th>签到日期</th><th>QQ 号</th><th>昵称</th><th>当前 SteamID</th><th>方案</th><th>奖励</th><th>操作</th></tr></thead>
       <tbody>
       {% for row in signin_rows %}
@@ -128,8 +147,8 @@
   {% endif %}
 </section>
 
-<section id="stats-data" data-signin-view="stats-data">
-  <div class="section-heading"><div><p>本群签到和积分汇总，排名显示前 100 名成员。</p></div></div>
+<section class="panel management-panel group-section-panel" id="stats-data" data-group-section-panel="stats-data">
+  <div class="section-heading"><div><h2>签到数据</h2><p>本群签到和积分汇总，排名显示前 100 名成员。</p></div></div>
   {% if not stats_summary.available %}
     <div class="empty-state">{{ stats_summary.message }}</div>
   {% else %}

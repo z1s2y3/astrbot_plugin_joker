@@ -9,6 +9,16 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.524",
+        "date": "2026-12-23",
+        "title": "群管签到与 SteamID 绑定导航优化",
+        "items": (
+            "「签到与抽奖」下的签到设置、签到方案、签到记录和签到数据各有独立页面，移除了页面中间重复的导航按钮。",
+            "SteamID 绑定设置和绑定列表统一放在「SCUM 服务器」下。绑定设置与签到设置分别保存，原有链接仍可直接打开对应页面。",
+            "签到记录和绑定列表各保留一套搜索和分页控件，手机上可横向滑动表格查看完整号码。",
+        ),
+    },
+    {
         "version": "1.11.523",
         "date": "2026-12-23",
         "title": "签到记录、逐笔重置与分群 RCON 管理",

@@ -71,7 +71,14 @@ from .execution_control import (
     record_execution_client,
     save_execution_control,
 )
-from .feature_schema import FEATURE_BY_KEY, RCON_ENDPOINT_FIELDS, RCON_ROUTES, display_value, parse_field_value
+from .feature_schema import (
+    FEATURE_BY_KEY,
+    RCON_ENDPOINT_FIELDS,
+    RCON_ROUTES,
+    STEAM_BINDING_FIELDS,
+    display_value,
+    parse_field_value,
+)
 from .rcon_settings import parse_rcon_form, rcon_probe
 from .group_navigation import FEATURE_LABELS, group_navigation
 from .global_config import (
@@ -961,6 +968,7 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.globals["display_value"] = display_value
 templates.env.globals["rcon_endpoint_fields"] = RCON_ENDPOINT_FIELDS
 templates.env.globals["rcon_routes"] = RCON_ROUTES
+templates.env.globals["steam_binding_fields"] = STEAM_BINDING_FIELDS
 templates.env.globals["group_navigation"] = group_navigation
 templates.env.globals["feature_labels"] = FEATURE_LABELS
 try:
@@ -6254,6 +6262,7 @@ def create_app() -> FastAPI:
             raise PortalError("未知功能模块")
         wants_json = request.headers.get("accept", "").startswith("application/json")
         validation_field = ""
+        binding_only = feature_key == "stats" and form.get("stats_section") == "steam-binding"
         try:
             # Entertainment is rendered as several independent panels.  Each
             # panel submits only its own controls; merge those controls with
@@ -6309,24 +6318,16 @@ def create_app() -> FastAPI:
                     get_feature_values(group_id, feature_key, db=db)
                     if feature_key == "bunker_calculator" and "bunker_image_controls" not in form else {}
                 )
-                binding_previous = (
-                    get_feature_values(group_id, feature_key, db=db)
-                    if feature_key == "stats" and "bind_command" not in form
-                    else {}
-                )
+                fields = spec.fields
+                if feature_key == "stats":
+                    # Older tabs submit both groups of settings in one form.
+                    fields = [field for field in fields if field.key != "signin_profiles"]
+                    if binding_only:
+                        fields = [field for field in fields if field.key in STEAM_BINDING_FIELDS]
+                    elif "bind_command" not in form:
+                        fields = [field for field in fields if field.key not in STEAM_BINDING_FIELDS]
                 values = {}
-                for field in spec.fields:
-                    # Profiles are edited independently, including for older open tabs.
-                    if feature_key == "stats" and field.key == "signin_profiles":
-                        continue
-                    if binding_previous and field.key in {
-                        "bind_command",
-                        "allow_group_steam_binding",
-                        "recall_group_steam_binding_message",
-                        "group_steam_binding_recall_seconds",
-                    }:
-                        values[field.key] = binding_previous[field.key]
-                        continue
+                for field in fields:
                     if bunker_previous and field.key != "enabled" and field.key not in form:
                         values[field.key] = bunker_previous.get(field.key, field.default)
                         continue
@@ -6393,7 +6394,7 @@ def create_app() -> FastAPI:
                 f"更新{spec.label}配置",
                 {feature_key: {"enabled": values.get("enabled")} if feature_key == "gift_stock" else redact_ai_settings(values) if feature_key in {"ai_reply", "bunker_calculator", "rcon"} else values},
             )
-            _flash(request, f"{spec.label}配置已保存", "success")
+            _flash(request, "SteamID 绑定设置已保存" if binding_only else f"{spec.label}配置已保存", "success")
         except PortalError as exc:
             db.rollback()
             if wants_json:
@@ -6415,11 +6416,11 @@ def create_app() -> FastAPI:
             if wants_json:
                 return JSONResponse({"status": "error", "detail": "分群配置未保存，请稍后重试。"}, status_code=503)
             _flash(request, "分群配置未保存，请稍后重试。", "error")
-        redirect_section = (
-            f"#entertainment-{quote(section)}"
-            if partial_entertainment and section != "overview"
-            else f"#feature-{quote(feature_key)}"
-        )
+        redirect_section = f"#feature-{quote(feature_key)}"
+        if binding_only:
+            redirect_section = "#steam-binding"
+        elif partial_entertainment and section != "overview":
+            redirect_section = f"#entertainment-{quote(section)}"
         if wants_json:
             return JSONResponse({"status": "ok", "redirect": _group_path(user, group_id, redirect_section)})
         return _redirect(_group_path(user, group_id, redirect_section))

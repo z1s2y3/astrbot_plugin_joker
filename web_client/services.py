@@ -29,6 +29,7 @@ from .feature_schema import (
     SCUM_COMMAND_ALIASES,
     SCUM_COMMAND_ALIAS_GROUPS,
     SCUM_COMMAND_DEFAULTS,
+    STEAM_BINDING_FIELDS,
     FieldSpec,
     default_database_profiles,
     default_steam_signin_profiles,
@@ -1034,6 +1035,24 @@ _SIGNIN_PROFILE_SCHEDULES = frozenset(
 _SIGNIN_REWARD_MODES = frozenset({"database", "disabled"})
 _SIGNIN_REWARD_OPERATION_RE = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
 _DEFAULT_SIGNIN_REWARD_COMMAND = "#ChangeCurrencyBalance Normal {reward} {steam_id}"
+
+
+def _validate_stats_commands(stats: dict[str, Any]) -> None:
+    """Check both panels and the saved profiles against the same configuration."""
+    signin = split_command_aliases(stats.get("signin_command"), "签到")
+    binding = split_command_aliases(stats.get("bind_command"), "绑定SteamID")
+    aliases = [alias.casefold() for alias in (*signin, *binding)]
+    if len(set(aliases)) != len(aliases):
+        raise PortalError("签到命令及 SteamID 绑定命令的别名不能重复")
+    if any(alias.casefold() in {"绑定", "绑定id", "id绑定", "签到"} for alias in binding):
+        raise PortalError("SteamID 绑定命令不能使用服务器绑定或签到的保留指令")
+    if any(alias.casefold() in {"绑定steam", "绑定steamid"} for alias in signin):
+        raise PortalError("签到命令不能使用 SteamID 绑定的保留指令")
+    _validate_signin_profile_commands(
+        _signin_profiles_for_view({"features": {"stats": stats}}),
+        signin_command=stats.get("signin_command", "签到"),
+        bind_command=stats.get("bind_command", "绑定SteamID"),
+    )
 
 
 def _validate_signin_profile_commands(
@@ -2965,6 +2984,10 @@ def apply_feature_values(
         allowed.update(RCON_PROFILE_FIELDS)
     if feature_key == "stats" and "signin_profiles" not in values:
         allowed.discard("signin_profiles")
+        if "signin_command" not in values:
+            allowed = set(STEAM_BINDING_FIELDS)
+        elif "bind_command" not in values:
+            allowed.difference_update(STEAM_BINDING_FIELDS)
     if set(values) != allowed:
         raise PortalError("提交的配置字段不完整或包含未知字段")
     values = deepcopy(values)
@@ -2999,32 +3022,9 @@ def apply_feature_values(
         values.update(commands)
     if feature_key == "stats":
         command_defaults = {"signin_command": "签到", "bind_command": "绑定SteamID"}
-        command_values = {
-            key: "|".join(split_command_aliases(values.get(key), default))
-            for key, default in command_defaults.items()
-        }
-        command_aliases = {
-            key: split_command_aliases(value, command_defaults[key])
-            for key, value in command_values.items()
-        }
-        all_aliases = [
-            alias.casefold()
-            for aliases in command_aliases.values()
-            for alias in aliases
-        ]
-        if len(set(all_aliases)) != len(all_aliases):
-            raise PortalError("签到命令及 SteamID 绑定命令的别名不能重复")
-        if any(
-            alias.casefold() in {"绑定", "绑定id", "id绑定", "签到"}
-            for alias in command_aliases["bind_command"]
-        ):
-            raise PortalError("SteamID 绑定命令不能使用服务器绑定或签到的保留指令")
-        if any(
-            alias.casefold() in {"绑定steam", "绑定steamid"}
-            for alias in command_aliases["signin_command"]
-        ):
-            raise PortalError("签到命令不能使用 SteamID 绑定的保留指令")
-        values.update(command_values)
+        for key, default in command_defaults.items():
+            if key in values:
+                values[key] = "|".join(split_command_aliases(values[key], default))
         if "signin_profiles" in values:
             values["signin_profiles"] = _validate_signin_profiles(values["signin_profiles"])
     if feature_key == "entertainment":
@@ -3132,12 +3132,7 @@ def apply_feature_values(
             module_config.pop("clear_api_key", None)
         module_config.update(next_values)
         if feature_key == "stats":
-            # Validate against the latest profiles within the configuration update.
-            _validate_signin_profile_commands(
-                _signin_profiles_for_view({"features": {"stats": module_config}}),
-                signin_command=module_config.get("signin_command", "签到"),
-                bind_command=module_config.get("bind_command", "绑定SteamID"),
-            )
+            _validate_stats_commands(module_config)
         if feature_key == "recall":
             module_config["self_recall_enabled"] = bool(values.get("self_recall"))
             # Keep the legacy web checkbox and the command-era explicit

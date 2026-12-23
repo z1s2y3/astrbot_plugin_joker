@@ -266,11 +266,8 @@ document.addEventListener("submit", (event) => {
       }
     };
 
-    const signinViews = [...groupWorkspace.querySelectorAll("[data-signin-view]")];
     const showSection = (requestedKey) => {
-      const view = signinViews.find((item) => item.dataset.signinView === requestedKey)
-        || document.getElementById(requestedKey)?.closest("[data-signin-view]");
-      const key = normalizedKey(view ? "feature-stats" : requestedKey);
+      const key = normalizedKey(requestedKey);
       const next = panelForKey(key) || panels[0] || null;
       if (!(next instanceof HTMLElement)) return null;
       panels.forEach((panel) => {
@@ -278,24 +275,19 @@ document.addEventListener("submit", (event) => {
         panel.hidden = !selected;
         panel.setAttribute("aria-hidden", selected ? "false" : "true");
       });
-      if (view) {
-        signinViews.forEach((item) => { item.hidden = item !== view; });
-      }
       // Keep only the active category expanded, including after a save or a deep link.
       const navigation = document.querySelector(".group-nav-compact");
-      const activeTarget = view ? requestedKey : key;
       navigation?.querySelectorAll(".group-nav-category").forEach((category) => {
         category.open = [...category.querySelectorAll("a")].some(
-          (link) => link.dataset.groupSectionSwitch === activeTarget
+          (link) => link.dataset.groupSectionSwitch === key
         );
       });
       switches.forEach((link) => {
-        const inSigninNav = link.closest(".signin-nav");
-        const selected = link.dataset.groupSectionSwitch === (inSigninNav && view ? view.dataset.signinView : activeTarget);
+        const selected = link.dataset.groupSectionSwitch === key;
         link.classList.toggle("active", selected);
         if (selected) {
           link.setAttribute("aria-current", "page");
-          link.setAttribute("aria-controls", inSigninNav && view ? view.id : next.id);
+          link.setAttribute("aria-controls", next.id);
         } else {
           link.removeAttribute("aria-current");
         }
@@ -324,18 +316,8 @@ document.addEventListener("submit", (event) => {
     const selectFromHash = () => {
       const requestedKey = hashKey();
       const directAnchor = document.getElementById(requestedKey);
-      if (directAnchor?.closest("[data-signin-view]")) {
-        const next = showSection(requestedKey);
-        revealDetails(directAnchor);
-        (directAnchor.matches("details") ? directAnchor : next)?.scrollIntoView({ block: "start" });
-        return;
-      }
       const ownerPanel = directAnchor?.closest("[data-group-section-panel]");
-      const next = panelForKey(requestedKey)
-        ? showSection(requestedKey)
-        : ownerPanel instanceof HTMLElement
-          ? showSection(ownerPanel.dataset.groupSectionPanel)
-          : showSection(requestedKey);
+      const next = showSection(ownerPanel?.dataset.groupSectionPanel || requestedKey);
       if (
         directAnchor instanceof HTMLElement
         && ownerPanel instanceof HTMLElement
@@ -357,9 +339,7 @@ document.addEventListener("submit", (event) => {
         const next = showSection(key);
         if (!next) return;
         history.replaceState(null, "", `#${encodeURIComponent(key)}`);
-        const target = document.getElementById(key);
-        if (target?.matches("details")) revealDetails(target);
-        (target?.matches("details") ? target : next).scrollIntoView({ block: "start" });
+        next.scrollIntoView({ block: "start" });
       });
     });
 
@@ -1244,7 +1224,7 @@ const initGroupCollectionSearch = () => {
     });
 
     document.querySelectorAll(".group-section-panel .table-wrap:not(.console-table):not(.message-cache-table):not(.member-directory)").forEach((wrapper) => {
-      if (!(wrapper instanceof HTMLElement)) return;
+      if (!(wrapper instanceof HTMLElement) || wrapper.hasAttribute("data-server-paginated")) return;
       const rows = Array.from(wrapper.querySelectorAll("tbody tr")).filter((row) => (
         row instanceof HTMLElement && !row.querySelector(".muted")
       ));
