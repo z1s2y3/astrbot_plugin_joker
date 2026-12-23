@@ -1420,6 +1420,14 @@ def build_runtime_summary(
     except Exception:
         logger.debug("Unable to build Windows statistics runtime summary", exc_info=True)
 
+    try:
+        from .steam_signin import steam_binding_summary
+
+        bindings = steam_binding_summary(str(group_id))
+        summary.setdefault("stats", {})["steam_bindings"] = bindings
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        logger.exception("Unable to read SteamID bindings for the portal")
+
     # Moderation/audit summaries are deliberately small and value-limited.
     # Import inside the heartbeat so an optional legacy module cannot prevent
     # the normal configuration exchange from running.
@@ -1951,11 +1959,21 @@ class PortalSyncClient:
                 self._runtime_summary_tasks.pop(group_id, None)
                 if not task.cancelled():
                     try:
-                        summaries[group_id] = task.result()
+                        summary = task.result()
+                        # A binding or directory write can race the background read.
+                        # Leave the group pending and rebuild before uploading it.
+                        if group_id not in self._runtime_dirty_group_ids:
+                            summaries[group_id] = summary
+                        else:
+                            self.request_sync()
                     except Exception:
-                        logger.debug("读取本地运行数据失败 group=%s", group_id, exc_info=True)
+                        logger.debug(
+                            "读取本地运行数据失败 group=%s", group_id, exc_info=True
+                        )
                 continue
             if task is None and len(self._runtime_summary_tasks) < _MAX_RUNTIME_SUMMARY_GROUPS_PER_EXCHANGE:
+                # The pending ACK still forces an upload if the value is unchanged.
+                self._runtime_dirty_group_ids.discard(group_id)
                 task = asyncio.create_task(asyncio.to_thread(self._build_runtime_summary, group_id))
                 self._runtime_summary_tasks[group_id] = task
                 task.add_done_callback(lambda done: self.request_sync() if not done.cancelled() else None)
@@ -3995,10 +4013,10 @@ class PortalSyncClient:
                 "client_id": self.client_id,
                 "execution_control": execution_control,
             }
+        accepted_known = False
+        accepted_group_ids: set[str] = set()
         if runtime_summaries:
             accepted = 0
-            accepted_known = False
-            accepted_group_ids: set[str] = set()
             if isinstance(result, dict):
                 raw_accepted = result.get("runtime_accepted_group_ids", [])
                 accepted_known = "runtime_accepted_group_ids" in result
@@ -4015,14 +4033,14 @@ class PortalSyncClient:
                 # retried on the next heartbeat instead of remaining stuck at
                 # “等待 Windows 同步成员”.
                 self._runtime_pending_ack_group_ids.difference_update(
-                    accepted_group_ids
+                    accepted_group_ids - self._runtime_dirty_group_ids
                 )
             else:
                 # Compatibility with portals predating the acknowledgement
                 # field: the successful HTTP exchange is the only signal
                 # available, so treat the submitted groups as accepted.
                 self._runtime_pending_ack_group_ids.difference_update(
-                    runtime_summaries
+                    runtime_summaries.keys() - self._runtime_dirty_group_ids
                 )
             logger.debug(
                 "网页运行数据上传完成 groups=%s accepted=%s",
@@ -4079,15 +4097,17 @@ class PortalSyncClient:
         # timeout occurs after the request is constructed, the next retry must
         # carry the same summaries instead of silently dropping them.
         if config_source_complete:
-            self._last_runtime_summaries.update(runtime_summaries)
+            for group_id, summary in runtime_summaries.items():
+                if group_id in self._runtime_dirty_group_ids:
+                    continue
+                if accepted_known and group_id not in accepted_group_ids:
+                    self._runtime_pending_ack_group_ids.add(group_id)
+                    continue
+                self._last_runtime_summaries[group_id] = summary
             if runtime_group_ids:
                 self._next_runtime_summary_at = (
                     time.monotonic() + _RUNTIME_SUMMARY_REFRESH_SECONDS
                 )
-            # A dirty marker means the summary was requested, not that its
-            # value necessarily changed.  Clear it after a successful
-            # exchange so a deleted record is not rebuilt on every heartbeat.
-            self._runtime_dirty_group_ids.difference_update(runtime_group_ids)
             for group_id in tuple(self._last_runtime_summaries):
                 if group_id not in scoped_config_group_ids:
                     self._last_runtime_summaries.pop(group_id, None)

@@ -163,6 +163,7 @@ from .self_update import (
 )
 from .services import (
     PortalError,
+    _format_runtime_timestamp,
     _normalize_runtime_panels,
     _safe_sync_state,
     add_audit_log,
@@ -386,7 +387,6 @@ def _process_sync_exchange(
     game_auth_source_complete: bool | None = None,
     public_origin: str = "",
     local_group_ids: list | None = None,
-    defer_runtime_summaries: bool = False,
 ) -> dict:
     """Run one Windows exchange away from Uvicorn's event loop.
 
@@ -396,9 +396,6 @@ def _process_sync_exchange(
     unrelated customer form requests while preserving transaction ordering.
     """
 
-    reported_runtime_summaries = runtime_summaries or {}
-    if defer_runtime_summaries:
-        runtime_summaries = {}
     # The request dependency session belongs to Uvicorn's event-loop thread.
     # Never pass it to this worker: SQLAlchemy sessions are intentionally not
     # thread-safe and a slow sync can otherwise corrupt a concurrent request.
@@ -433,7 +430,6 @@ def _process_sync_exchange(
         # configuration/auth sources were read completely.
         console_events = []
         runtime_summaries = {}
-        reported_runtime_summaries = {}
         apply_failures = []
         local_group_ids = []
 
@@ -468,6 +464,9 @@ def _process_sync_exchange(
                 "game_auth_source_complete": game_auth_source_complete,
                 "sync_scope_complete": bool(sync_scope_complete),
             }
+        # Commit the bounded runtime batch with the exchange before acknowledging
+        # it. A later heartbeat may already contain a replacement or an unbind.
+        stored_runtime_groups: set[str] = set()
         changes = remote_store.apply_bot_exchange(
             db,
             client_id,
@@ -475,6 +474,7 @@ def _process_sync_exchange(
             known_group_ids,
             authoritative_group_ids=authoritative_group_ids,
             runtime_summaries=runtime_summaries,
+            stored_runtime_groups=stored_runtime_groups,
             config_source_complete=config_source_complete,
             auth_source_complete=auth_source_complete,
             sync_scope_complete=sync_scope_complete,
@@ -555,19 +555,7 @@ def _process_sync_exchange(
         # configuration remain on their existing authenticated paths.
         bound_group_ids = sorted(bound_group_id_set)
         claimable_group_ids = sorted(remote_store.claimable_group_ids(db, client_id))
-        # Echo the runtime groups accepted for this client and web scope. The
-        # member directory is read-only; this acknowledgement only confirms
-        # routing and never sends member rows back to Windows.
-        runtime_accepted_group_ids: list[str] = []
-        for raw_group_id in (reported_runtime_summaries or {}):
-            group_id = str(raw_group_id).strip()
-            if group_id not in bound_group_id_set:
-                continue
-            snapshot = remote_store.get_sync_snapshot(db, group_id)
-            if snapshot is not None and group_id in bound_group_id_set:
-                runtime_accepted_group_ids.append(group_id)
-        runtime_accepted_group_ids.sort()
-        bound_group_id_set = set(bound_group_ids)
+        runtime_accepted_group_ids = sorted(stored_runtime_groups & bound_group_id_set)
         # A member-detail view may discover that Linux retained fewer message
         # rows than Windows still has in its local cache.  Return those small
         # durable replay requests only to the owning Windows client; no member
@@ -692,36 +680,6 @@ def _process_sync_heartbeat_details(
         )
     finally:
         db.close()
-
-
-def _process_sync_runtime_summaries(
-    client_id: str,
-    runtime_summaries: dict,
-) -> None:
-    """Persist runtime panels one group at a time after the main exchange."""
-
-    for raw_group_id, raw_runtime in list(runtime_summaries.items())[:5000]:
-        group_id = str(raw_group_id or "").strip()
-        if not remote_store.GROUP_ID_RE.fullmatch(group_id):
-            continue
-        db = get_session_factory()()
-        try:
-            if remote_store.store_runtime_summary(
-                db, client_id, group_id, raw_runtime
-            ):
-                db.commit()
-            else:
-                db.rollback()
-        except Exception:
-            db.rollback()
-            logger.warning(
-                "Windows 运行摘要后台写入失败 client=%s group=%s",
-                client_id,
-                group_id,
-                exc_info=True,
-            )
-        finally:
-            db.close()
 
 
 def _process_sync_ack(client_id: str, groups: list) -> dict:
@@ -1885,9 +1843,6 @@ def create_app() -> FastAPI:
     app.state.sync_group_locks_guard = asyncio.Lock()
     app.state.sync_write_slots = asyncio.Semaphore(max(1, min(4, settings.database_pool_size // 2)))
     app.state.update_upload_lock = asyncio.Lock()
-    # Runtime panels are informational and can be refreshed in short batches.
-    # Do not let several Windows heartbeats rebuild every group panel at once.
-    app.state.runtime_summary_last_queued = {}
     # Admit expensive requests before parsing JSON or opening a history cursor.
     app.state.sync_read_slots = asyncio.Semaphore(4)
     app.state.history_read_slots = asyncio.Semaphore(2)
@@ -2597,39 +2552,6 @@ def create_app() -> FastAPI:
         # orders. Browser requests never use this gate.
         exchange_lock_keys = {"__execution_exchange__"}
 
-        def queue_runtime_summaries(sync_result: object) -> None:
-            if not (config_source_complete and runtime_summaries):
-                return
-            accepted_ids = {
-                str(group_id).strip()
-                for group_id in (
-                    sync_result.get("runtime_accepted_group_ids", [])
-                    if isinstance(sync_result, dict)
-                    else []
-                )
-                if remote_store.GROUP_ID_RE.fullmatch(str(group_id).strip())
-            }
-            now = unix_time()
-            recent = app.state.runtime_summary_last_queued
-            if len(recent) >= 5000:
-                recent = {key: at for key, at in recent.items() if now - at < 20}
-                app.state.runtime_summary_last_queued = recent
-            selected = {
-                str(group_id).strip(): runtime
-                for group_id, runtime in runtime_summaries.items()
-                if str(group_id).strip() in accepted_ids
-                and now - recent.get(str(group_id).strip(), 0.0) >= 20.0
-            }
-            if selected:
-                for group_id in selected:
-                    if len(recent) >= 10000:
-                        recent.pop(next(iter(recent)))
-                    recent[group_id] = now
-                background_tasks.add_task(
-                    _process_sync_runtime_summaries,
-                    client_id,
-                    selected,
-                )
         try:
             result = await _run_serialized_sync_write(
                 _process_sync_exchange,
@@ -2647,11 +2569,9 @@ def create_app() -> FastAPI:
                 game_auth_source_complete,
                 _public_request_origin(request),
                 local_group_ids,
-                True,
                 timeout=settings.sync_exchange_timeout_seconds,
                 lock_keys=exchange_lock_keys,
             )
-            queue_runtime_summaries(result)
             game_auth_rows = [
                 {
                     "group_id": item.get("group_id"),
@@ -2709,13 +2629,11 @@ def create_app() -> FastAPI:
                         game_auth_source_complete,
                         _public_request_origin(request),
                         local_group_ids,
-                        True,
                         timeout=settings.sync_exchange_timeout_seconds,
                         lock_keys=exchange_lock_keys,
                     )
                     if isinstance(fallback, dict):
                         fallback["runtime_deferred"] = True
-                        queue_runtime_summaries(fallback)
                         return fallback
                 except Exception:
                     logger.exception(
@@ -5645,6 +5563,32 @@ def create_app() -> FastAPI:
             )
             can_edit = False
             edit_block_reason = "分群状态暂时无法确认，请刷新页面后重试。"
+        stats = view.get("stats_summary") or {}
+        binding_filter = request.query_params.get("binding_filter", "").strip()[:80]
+        bindings = stats.pop("steam_bindings", [])
+        if not (user.is_admin or can_edit) or not isinstance(bindings, list):
+            bindings = []
+        if binding_filter:
+            query = binding_filter.casefold()
+            bindings = [
+                row
+                for row in bindings
+                if query in row["user_id"]
+                or query in row["steam_id"]
+                or query in row["user_name"].casefold()
+            ]
+        binding_pagination = _pagination_context(
+            request,
+            len(bindings),
+            page_param="binding_page",
+            page_size=25,
+            anchor="#steam-bindings",
+        )
+        start = (binding_pagination["page"] - 1) * binding_pagination["page_size"]
+        binding_rows = [
+            {**row, "bound_at_text": _format_runtime_timestamp(row.get("bound_at"))}
+            for row in bindings[start : start + binding_pagination["page_size"]]
+        ]
         return templates.TemplateResponse(
             request=request,
             name="group.html",
@@ -5660,6 +5604,9 @@ def create_app() -> FastAPI:
                 console_enabled=console_settings["enabled"],
                 console_events=console_events,
                 console_pagination=console_pagination,
+                binding_filter=binding_filter,
+                binding_pagination=binding_pagination,
+                binding_rows=binding_rows,
                 console_filter=console_filter,
                 console_user_id=console_user_id,
                 console_user_name=console_user_name,

@@ -1903,34 +1903,16 @@ def _remote_runtime_summaries(snapshot: Any) -> tuple[dict[str, Any], dict[str, 
                     "signin_count": max(0, _safe_expire_value(item.get("signin_count", 0))),
                 }
             )
-        raw_bindings = stats.get("steam_bindings", [])
-        raw_bindings = raw_bindings if isinstance(raw_bindings, list) else []
-        steam_bindings = []
-        for item in raw_bindings[:100]:
-            if not isinstance(item, dict):
-                continue
-            steam_id = str(item.get("steam_id", "")).strip()
-            user_id = str(item.get("user_id", "")).strip()
-            if not steam_id.isdigit() or len(steam_id) != 17 or not user_id:
-                continue
-            steam_bindings.append(
-                {
-                    "steam_id": steam_id,
-                    "user_id": user_id[:32],
-                    "user_name": str(item.get("user_name", ""))[:80],
-                    "bound_at": _safe_expire_value(item.get("bound_at", 0)),
-                    "last_signin": str(item.get("last_signin", ""))[:16],
-                    "signin_count": max(0, _safe_expire_value(item.get("signin_count", 0))),
-                    "monthly_count": max(0, _safe_expire_value(item.get("monthly_count", 0))),
-                    "weekly_count": max(0, _safe_expire_value(item.get("weekly_count", 0))),
-                }
-            )
+        bindings_reported = stats.get("bindings_reported") is True
         stats_summary = {
             "available": True,
             "message": "",
             "group": group,
             "ranking": normalized_ranking,
-            "steam_bindings": steam_bindings,
+            "bindings_reported": bindings_reported,
+            "steam_bindings": stats.get("steam_bindings", [])
+            if bindings_reported
+            else [],
         }
     return blacklist_summary, stats_summary
 
@@ -2032,7 +2014,9 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
             if command:
                 signin_rows.append((command, "直接发送", enabled("stats") and bool(profile.get("enabled", True)), "member"))
     add_group("统计与签到", signin_rows + [
-        ("/查看SteamID绑定 /绑定列表", "直接发送", enabled("stats"), "admin"),
+        ("/我的绑定", "查询本人绑定，也可发送 /查询SteamID绑定", True, "member"),
+        ("/查看SteamID绑定", "查询本群绑定，可加 QQ 号查单人", True, "admin"),
+        ("/绑定列表", "可加页码，例如 /绑定列表 2", True, "admin"),
         ("/解绑SteamID /解绑steam /解除SteamID /删除SteamID", "QQ号或SteamID", enabled("stats"), "admin"),
         ("/签到状态", "直接发送", enabled("stats"), "member"),
         ("/签到日历", "直接发送", enabled("stats"), "member"),
@@ -2862,6 +2846,9 @@ def get_group_view(
                 }
             )
         blacklist_summary, stats_summary = _remote_runtime_summaries(snapshot)
+        if not any(item["primary"] and item["online"] for item in execution_bindings):
+            stats_summary["bindings_reported"] = False
+            stats_summary["steam_bindings"] = []
         runtime_panels = _normalize_runtime_panels(
             getattr(snapshot, "runtime_json", None) if snapshot is not None else None,
             include_members=include_members,
@@ -4113,7 +4100,22 @@ def _local_stats_summary(group_id: str) -> dict[str, Any]:
                         "signin_count": _count("signin_count"),
                     }
                 )
-        return {"available": True, "message": "", "group": group, "ranking": ranking}
+        summary = {"available": True, "message": "", "group": group, "ranking": ranking}
+        try:
+            module = _plugin_module("qqadmin.steam_signin")
+            summary["steam_bindings"] = module.steam_binding_summary(group_id)
+            summary["bindings_reported"] = True
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RuntimeError,
+            AttributeError,
+        ):
+            logger.exception("Unable to read local SteamID bindings")
+        return summary
     except Exception:
         logger.warning("Unable to load local statistics summary group_id=%s", group_id, exc_info=True)
         return {

@@ -388,6 +388,32 @@ def _snapshot_auth_payload(snapshot: GroupConfigSnapshot) -> dict[str, Any]:
     }
 
 
+def normalize_steam_bindings(rows: Any) -> list[dict[str, Any]]:
+    """Validate the read-only group directory, bounded by the Windows store."""
+    if not isinstance(rows, list):
+        return []
+    result = []
+    for row in rows[:5000]:
+        if not isinstance(row, dict):
+            continue
+        steam_id = str(row.get("steam_id", "")).strip()
+        user_id = str(row.get("user_id", "")).strip()
+        if not re.fullmatch(r"[0-9]{17}", steam_id) or not user_id:
+            continue
+        result.append(
+            {
+                "steam_id": steam_id,
+                "user_id": user_id[:32],
+                "user_name": bounded_text(row.get("user_name"), 80),
+                "bound_at": max(0, _safe_bigint(row.get("bound_at"))),
+                "source": "admission"
+                if row.get("source") == "admission"
+                else "command",
+            }
+        )
+    return result
+
+
 def _safe_runtime_summary(value: Any) -> dict[str, Any]:
     """Validate the bounded, read-only runtime data sent by Windows.
 
@@ -576,33 +602,7 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
                         "signin_count": rank_count("signin_count"),
                     }
                 )
-        steam_bindings: list[dict[str, Any]] = []
-        raw_bindings = raw_stats.get("steam_bindings", [])
-        if isinstance(raw_bindings, list):
-            for raw in raw_bindings[:100]:
-                if not isinstance(raw, dict):
-                    continue
-                steam_id = str(raw.get("steam_id", "")).strip()
-                user_id = str(raw.get("user_id", "")).strip()
-                if not re.fullmatch(r"\d{17}", steam_id) or not user_id:
-                    continue
-                def binding_count(name: str) -> int:
-                    try:
-                        return max(0, int(raw.get(name, 0) or 0))
-                    except (TypeError, ValueError, OverflowError):
-                        return 0
-                steam_bindings.append(
-                    {
-                        "steam_id": steam_id,
-                        "user_id": user_id[:32],
-                        "user_name": str(raw.get("user_name", ""))[:80],
-                        "bound_at": binding_count("bound_at"),
-                        "last_signin": str(raw.get("last_signin", ""))[:16],
-                        "signin_count": binding_count("signin_count"),
-                        "monthly_count": binding_count("monthly_count"),
-                        "weekly_count": binding_count("weekly_count"),
-                    }
-                )
+        raw_bindings = raw_stats.get("steam_bindings")
         result["stats"] = {
             "available": True,
             "message": "",
@@ -613,7 +613,8 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
                 "avg_points": count("avg_points"),
             },
             "ranking": ranking,
-            "steam_bindings": steam_bindings,
+            "steam_bindings": normalize_steam_bindings(raw_bindings),
+            "bindings_reported": isinstance(raw_bindings, list),
         }
     # The following panels are read-only operational projections.  Keep the
     # same strict limits here as on the Windows side because a compromised or
@@ -3439,6 +3440,7 @@ def apply_bot_exchange(
     *,
     authoritative_group_ids: bool = False,
     runtime_summaries: dict[str, Any] | None = None,
+    stored_runtime_groups: set[str] | None = None,
     config_source_complete: bool = True,
     auth_source_complete: bool = True,
     sync_scope_complete: bool = False,
@@ -4050,7 +4052,9 @@ def apply_bot_exchange(
                 continue
             if group_id not in normalized_known_ids:
                 continue
-            store_runtime_summary(db, client_id, group_id, raw_runtime)
+            stored = store_runtime_summary(db, client_id, group_id, raw_runtime)
+            if stored and stored_runtime_groups is not None:
+                stored_runtime_groups.add(group_id)
     # ``get_snapshot(..., for_update=True)`` uses ``populate_existing`` and the
     # portal session has autoflush disabled.  Persist all changes before the
     # caller performs failure/missing/refresh queries, otherwise a dirty ORM

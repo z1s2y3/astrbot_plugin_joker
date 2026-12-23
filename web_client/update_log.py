@@ -9,6 +9,17 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.522",
+        "date": "2026-12-23",
+        "title": "恢复 SteamID 绑定查询和网页列表",
+        "items": (
+            "恢复群内 /查看SteamID绑定、/绑定列表 和 /查看绑定。管理员可按 QQ 号查询或每页查看 15 条，群聊仅显示 SteamID 尾号。",
+            "成员可发送 /我的绑定 或 /查询SteamID绑定。查询期间重新绑定或切换服务器时，提示重新查询。",
+            "签到管理新增绑定列表，支持按 QQ、SteamID 和名称搜索，每页显示 25 条。绑定变更触发同步，主执行端离线或尚未上报时显示等待提示。",
+            "修复 20 秒内连续同步丢失后续更新的问题。Linux 写入成功后确认，Windows 在写入失败或同步时发生解绑的情况下重新上报。",
+        ),
+    },
+    {
         "version": "1.11.521",
         "date": "2026-12-23",
         "title": "熊币查询、回复更新与 Linux 内存控制",

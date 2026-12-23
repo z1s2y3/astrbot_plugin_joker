@@ -133,6 +133,14 @@ _STEAM_BIND_COMMAND = re.compile(
     r"/?\s*绑定\s*steam(?:\s*id)?(?=$|[\s:：0-9])[\s:：]*(.*)",
     re.IGNORECASE | re.DOTALL,
 )
+_STEAM_LIST_COMMAND = re.compile(
+    r"[/／]?\s*(?:查看\s*steam\s*id\s*绑定|steam\s*id\s*绑定列表|查看绑定|(?:查看)?绑定(?:信息)?列表)(?:\s+(.+))?",
+    re.IGNORECASE,
+)
+_STEAM_STATUS_COMMAND = re.compile(
+    r"[/／]?\s*(?:我的绑定|我的steamid|查询\s*steam\s*id\s*绑定|查询绑定|绑定查询)",
+    re.IGNORECASE,
+)
 from .scum.rcon import Channel, RconError, match_rcon_command
 from .scum import (
     lookup_user_list_steam_id,
@@ -304,7 +312,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.521")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.522")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3523,7 +3531,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.521")
+        logger.debug("Joker 插件初始化完成，版本 1.11.522")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -17062,7 +17070,14 @@ class MyPlugin(Star):
         kind, target, argument = route
         try:
             if kind in {"bind", "disabled_bind"} and not self._claim_group_event_action(
-                event, "steam-binding", argument or "help"
+                event,
+                "steam-binding",
+                argument
+                or (
+                    "help"
+                    if self._get_event_message_id(event) in (None, "", 0, "0")
+                    else ""
+                ),
             ):
                 return
             if kind in {"disabled_signin", "disabled_bind"}:
@@ -18926,6 +18941,7 @@ class MyPlugin(Star):
                         [
                             f"{signin_command('signin', '签到')}",
                             f"{signin_command('bind', '绑定SteamID')} 查看绑定状态或用法",
+                            "/我的绑定、/绑定列表 [页码]（管理员）、/查看SteamID绑定 QQ号（管理员）",
                             "/删除签到 @用户 YYYY-MM-DD [仅记录]",
                             f"{signin_command('status', '签到状态')}、{signin_command('calendar', '签到日历')}、{signin_command('ranking', '签到排行')}",
                         ],
@@ -19752,12 +19768,7 @@ class MyPlugin(Star):
         player = {key: row.get(key) for key in ("steam_id", "user_name", "nick_name")}
         return {"success": True, "code": "ok", "player": player, "message": "验证成功"}
 
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11950)
-    async def rcon_commands(self, event: AstrMessageEvent):
-        message = self._get_event_message_text(event)
-        command = match_rcon_command(message)
-        if not command:
-            return
+    def _active_group_command_sender(self, event: AstrMessageEvent) -> tuple[str, str]:
         group = self._get_group_id_from_event(event)
         user = self._get_sender_id_from_event(event)
         if (
@@ -19769,6 +19780,17 @@ class MyPlugin(Star):
             or not self._check_group_authorized(event)
             or not self._is_group_powered_on(event)
         ):
+            return "", ""
+        return group, user
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11950)
+    async def rcon_commands(self, event: AstrMessageEvent):
+        message = self._get_event_message_text(event)
+        command = match_rcon_command(message)
+        if not command:
+            return
+        group, user = self._active_group_command_sender(event)
+        if not group:
             return
         # Separate rapid read requests by message ID. Keep the content lease
         # for grants that can arrive through multiple QQ accounts.
@@ -20337,6 +20359,88 @@ class MyPlugin(Star):
         task.add_done_callback(self._remove_recall_task)
         self._recall_tasks.add(task)
 
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11950)
+    async def handle_steam_binding_queries(self, event: AstrMessageEvent):
+        """Handle read-only queries before keyword replies and moderation."""
+        message = self._get_event_message_text(event)
+        # Older portal versions displayed the two aliases as one copyable line.
+        if message.lstrip("/／").casefold() == "查看steamid绑定 /绑定列表":
+            message = message.split()[0]
+        listing = _STEAM_LIST_COMMAND.fullmatch(message)
+        if not listing and not _STEAM_STATUS_COMMAND.fullmatch(message):
+            return
+        group, _ = self._active_group_command_sender(event)
+        if not group:
+            return
+        claim = (
+            message if self._get_event_message_id(event) in (None, "", 0, "0") else ""
+        )
+        if not self._claim_group_event_action(event, "steam-query", claim):
+            event.stop_event()
+            return
+        original = str(getattr(event.message_obj, "message_str", "") or "").strip()
+        try:
+            if (
+                message.startswith(("/", "／")) or original.startswith(("/", "／"))
+            ) and not self._is_slash_prefix_allowed(event):
+                reply = "本群已关闭斜杠前缀，请去掉 / 后重新发送。"
+            elif listing:
+                reply = await self._steam_binding_list_reply(
+                    event, group, (listing.group(1) or "").strip()
+                )
+            else:
+                async for result in self._bind_steam_id_for_event(event):
+                    yield result
+                return
+            yield self._yield_plain(event, reply)
+        finally:
+            event.stop_event()
+
+    async def _steam_binding_list_reply(
+        self, event: AstrMessageEvent, group: str, argument: str
+    ) -> str:
+        from .qqadmin.steam_signin import MAX_BINDINGS
+
+        if not self.enable_binding:
+            return "SteamID 绑定功能已关闭，请联系机器人主人。"
+        if self.stats_modify_permission == "member":
+            allowed = await self._is_admin_or_owner_async(event, "stats")
+        else:
+            allowed = await self._check_feature_permission_async(
+                event, "stats", "modify", required_sub_admin_permission="stats"
+            )
+        if not allowed:
+            return "查看绑定列表需要签到管理权限。发送 /我的绑定 可查询自己的绑定。"
+        page_size = 15
+        if re.fullmatch(r"[1-9][0-9]{4,11}", argument):
+            row = get_steam_binding(group, user_id=argument)
+            if not row:
+                return "该 QQ 在本群暂无 SteamID 绑定记录。"
+            rows = [row]
+            page = 1
+        else:
+            if argument and not re.fullmatch(r"[1-9][0-9]{0,3}", argument):
+                return "用法：/绑定列表 [页码] 或 /查看SteamID绑定 QQ号"
+            page = int(argument or 1)
+            rows = list_steam_bindings(group, limit=MAX_BINDINGS)
+        if not rows:
+            return "本群暂无 SteamID 绑定记录。"
+        pages = (len(rows) + page_size - 1) // page_size
+        if page > pages:
+            return f"页码超出范围。本群绑定列表共 {pages} 页，请发送 /绑定列表 1。"
+        start = (page - 1) * page_size
+        lines = [f"本群 SteamID 绑定（共 {len(rows)} 条，第 {page}/{pages} 页）"]
+        for index, row in enumerate(rows[start : start + page_size], start + 1):
+            source = "入群验证" if row["source"] == "admission" else "指令绑定"
+            name = " ".join(row["user_name"].split()) or "未设置"
+            name = re.sub(r"[0-9]{13}([0-9]{4})", r"****\1", name)
+            lines.append(
+                f"{index}. {name[:24]} | QQ {row['user_id']} | SteamID ****{row['steam_id'][-4:]} | {source}"
+            )
+        if page < pages:
+            lines.append(f"下一页：/绑定列表 {page + 1}")
+        return "\n".join(lines)
+
     async def _group_steam_binding_help(
         self, group_id: str, user_id: str, policy: dict
     ) -> str:
@@ -20349,6 +20453,11 @@ class MyPlugin(Star):
             if not channel.enabled:
                 return status
             validation = await self._validate_group_steam_id(group_id, steam_id)
+            current = get_steam_binding(group_id, user_id=user_id) or {}
+            if current.get("steam_id") != steam_id:
+                return "查询期间 SteamID 绑定已变更，请重新查询。"
+            if self._rcon(group_id).settings != channel.settings:
+                return "查询期间服务器设置已更新，请重新查询。"
             if not validation["success"]:
                 return status + "\n" + validation["message"]
             name = self._steam_player_name_from_validation(validation).replace(
@@ -26726,7 +26835,8 @@ class MyPlugin(Star):
             f"统计与签到｜{'开' if enabled else '关'}｜基础奖励 {rewards['base_reward']}分",
             "玩家指令：",
             f"  /{commands['signin']}：执行签到",
-            f"  /{commands['bind']}：查看 SteamID 绑定状态或用法",
+            f"  /{commands['bind']}、/我的绑定：查看 SteamID 绑定状态或用法",
+            "  管理员：/绑定列表 [页码]、/查看SteamID绑定 [QQ号]",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看签到数据",
             "独立方案 / 多签到方案：",
         ]
@@ -26816,7 +26926,8 @@ class MyPlugin(Star):
             f"签到｜今日{today}｜连签 {status.get('consecutive_days', 0)}天｜{status.get('points', 0)}积分",
             "玩家指令：",
             f"  /{commands['signin']}：执行签到",
-            f"  /{commands['bind']}：查看 SteamID 绑定状态或用法",
+            f"  /{commands['bind']}、/我的绑定：查看 SteamID 绑定状态或用法",
+            "  管理员：/绑定列表 [页码]、/查看SteamID绑定 [QQ号]",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看数据",
         ]
         if profile_lines:

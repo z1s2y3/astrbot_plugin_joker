@@ -351,12 +351,26 @@ def record_steam_signin(group_id: str, user_id: object, user_name: object = "") 
 def list_steam_bindings(group_id: str, limit: int = 200) -> list[dict[str, Any]]:
     store = load_steam_signin_data(group_id)
     try:
-        size = max(0, min(int(limit), 500))
+        size = max(0, min(int(limit), MAX_BINDINGS))
     except (TypeError, ValueError, OverflowError):
         size = 200
     rows = [{"steam_id": steam_id, **record} for steam_id, record in store["bindings"].items()]
     rows.sort(key=lambda row: (str(row.get("user_name", "")), str(row.get("user_id", ""))))
     return rows[:size]
+
+
+def steam_binding_summary(group_id: str) -> list[dict[str, Any]]:
+    """Only project the fields shown in the group portal."""
+    return [
+        {
+            "user_id": row["user_id"][:32],
+            "steam_id": row["steam_id"],
+            "user_name": row["user_name"][:80],
+            "source": row["source"],
+            "bound_at": row["bound_at"],
+        }
+        for row in list_steam_bindings(group_id, limit=MAX_BINDINGS)
+    ]
 
 
 def signin_policy(detail: object) -> dict[str, Any]:

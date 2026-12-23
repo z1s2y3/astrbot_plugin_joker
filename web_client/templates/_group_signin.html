@@ -54,6 +54,37 @@
   </div>
 </section>
 
+<section id="steam-bindings" data-signin-view="steam-bindings">
+  <div class="section-heading">
+    <h3>SteamID 绑定列表</h3>
+    <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#steam-bindings">刷新列表</a>
+  </div>
+  {% if not (current_user.is_admin or can_edit) %}
+    <div class="empty-state">{{ edit_block_reason or '需要本群管理权限。' }}</div>
+  {% elif not stats_summary.bindings_reported %}
+    <div class="empty-state">等待主执行端同步绑定记录。请确认 Windows 插件已更新并在线。</div>
+  {% else %}
+    <form method="get" action="{{ group_prefix }}/{{ group_id }}#steam-bindings" class="list-filter-form" role="search" data-no-draft>
+      <label>查找绑定<input type="search" name="binding_filter" value="{{ binding_filter }}" maxlength="80" placeholder="QQ 号、SteamID 或名称" autocomplete="off"></label>
+      <button class="button secondary small" type="submit">查询</button>
+      <span class="list-result-count">共 {{ binding_pagination.total }} 条</span>
+    </form>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>QQ 号</th><th>名称</th><th>SteamID</th><th>绑定来源</th><th>绑定时间（北京时间）</th></tr></thead>
+        <tbody>
+          {% for row in binding_rows %}
+          <tr><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td><td>{{ row.steam_id }}</td><td>{{ '入群验证' if row.source == 'admission' else '指令绑定' }}</td><td>{{ row.bound_at_text }}</td></tr>
+          {% else %}
+          <tr><td colspan="5" class="muted">{{ '没有匹配的绑定记录' if binding_filter else '本群暂无 SteamID 绑定记录' }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% with pagination = binding_pagination %}{% include "_pagination.html" %}{% endwith %}
+  {% endif %}
+</section>
+
 <section id="stats-data" data-signin-view="stats-data">
   <div class="section-heading"><div><p>本群签到和积分汇总，排名显示前 100 名成员。</p></div></div>
   {% if not stats_summary.available %}

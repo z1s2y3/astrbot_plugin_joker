@@ -26,7 +26,8 @@ GROUP_SECTIONS = (
         "reply", "player_reply", "ai_reply", "timed_message", "text_to_image",
     )),
     ("SCUM 服务器", "plug", (
-        "rcon", ("steam-binding", "SteamID 绑定"), "gift_stock", "bunker_calculator",
+        "rcon", ("steam-binding", "SteamID 绑定"), ("steam-bindings", "绑定列表"),
+        "gift_stock", "bunker_calculator",
     )),
     ("签到与抽奖", "list", (
         "stats", ("signin-profiles", "签到方案"), ("stats-data", "签到数据"),
