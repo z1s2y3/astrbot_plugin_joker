@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from .feature_schema import normalize_database_profile_descriptor
+from .database_archive import archive_database, ensure_existing_archived
 from .models import PortalDatabaseSnapshot, PortalSetting, utcnow
 from .services import PortalError
 from .settings import Settings
@@ -1209,6 +1210,7 @@ def save_ftp_connection(
         except (TypeError, ValueError, OverflowError):
             normalized_owner = 0
         if normalized_owner > 0 and affected_profiles:
+            ensure_existing_archived(db, normalized_owner, group)
             db.execute(
                 delete(PortalDatabaseSnapshot).where(
                     PortalDatabaseSnapshot.owner_user_id == normalized_owner,
@@ -1284,6 +1286,7 @@ def delete_ftp_connection(
         except (TypeError, ValueError, OverflowError):
             normalized_owner = 0
         if normalized_owner > 0:
+            ensure_existing_archived(db, normalized_owner, group)
             db.execute(
                 delete(PortalDatabaseSnapshot).where(
                     PortalDatabaseSnapshot.owner_user_id == normalized_owner,
@@ -1659,6 +1662,7 @@ def save_server_database_binding(
         except (TypeError, ValueError, OverflowError):
             normalized_owner = 0
         if normalized_owner > 0:
+            ensure_existing_archived(db, normalized_owner, group)
             db.execute(
                 delete(PortalDatabaseSnapshot).where(
                     PortalDatabaseSnapshot.owner_user_id == normalized_owner,
@@ -1828,6 +1832,7 @@ def save_integration_config(
             except (TypeError, ValueError, OverflowError):
                 normalized_owner = 0
             if normalized_owner > 0:
+                ensure_existing_archived(db, normalized_owner, group_scope)
                 db.execute(
                     delete(PortalDatabaseSnapshot).where(
                         PortalDatabaseSnapshot.owner_user_id == normalized_owner,
@@ -1995,6 +2000,7 @@ def save_integration_config(
         except (TypeError, ValueError, OverflowError):
             normalized_owner = 0
         if normalized_owner > 0:
+            ensure_existing_archived(db, normalized_owner, group_scope)
             db.execute(
                 delete(PortalDatabaseSnapshot).where(
                     PortalDatabaseSnapshot.owner_user_id == normalized_owner,
@@ -2194,6 +2200,7 @@ def delete_integration_profile(
     except (TypeError, ValueError, OverflowError):
         normalized_owner = 0
     if normalized_owner > 0:
+        ensure_existing_archived(db, normalized_owner, group)
         db.execute(
             delete(PortalDatabaseSnapshot).where(
                 PortalDatabaseSnapshot.owner_user_id == normalized_owner,
@@ -3871,6 +3878,7 @@ def validate_ftp_database_steam_id(
     try:
         resolved_path, original = _download_validated_sqlite_database(config, database.sqlite_path)
         del resolved_path
+        archive_database(db, owner_id, str(group_id), profile, 0, original)
         with tempfile.NamedTemporaryFile(prefix="joker-steam-lookup-", suffix=".db", delete=False) as temporary:
             temporary_path = temporary.name
             temporary.write(original)
@@ -4273,6 +4281,10 @@ def save_database_snapshot(
     if data[:16] != b"SQLite format 3\x00":
         raise PortalError("所选文件不是有效的 SQLite 数据库")
     digest = hashlib.sha256(data).hexdigest()
+    if db.get_bind().dialect.name == "mysql":
+        packet_limit = int(db.scalar(text("SELECT @@max_allowed_packet")) or 0)
+        if packet_limit and len(data) * 2 + 4096 > packet_limit:
+            raise PortalError("MySQL 单次写入限制不足，请管理员增大 max_allowed_packet 后重试；原数据库未删除。")
 
     # Lock the settings row before checking the profile and update its public
     # metadata together with the snapshot row.  This mirrors the existing
@@ -4297,6 +4309,9 @@ def save_database_snapshot(
         .with_for_update()
     )
     snapshot = db.scalar(statement)
+    if snapshot is not None:
+        archive_database(db, normalized_owner, group, profile,
+                         int(snapshot.revision or 1), bytes(snapshot.database_data), snapshot.sha256)
     previous_revision = 0
     previous_sha256 = ""
     if snapshot is not None:
@@ -4338,6 +4353,7 @@ def save_database_snapshot(
             # the observable revision or rewriting a large BLOB.
             if int(snapshot.size_bytes or 0) != len(data):
                 snapshot.size_bytes = len(data)
+    archive_database(db, normalized_owner, group, profile, revision, data, digest)
     updated_payload = deepcopy(dict(payload))
     profiles = deepcopy(dict(_profiles_payload(updated_payload)))
     group_profiles = deepcopy(dict(_group_profiles(updated_payload, group)))

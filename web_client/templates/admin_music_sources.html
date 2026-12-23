@@ -1,7 +1,7 @@
 {% extends "admin_base.html" %}
 {% block title %}音乐源服务 · {{ portal_name }}{% endblock %}
 {% block content %}
-<div class="websocket-page">
+<div class="music-sources-page">
   <a class="back-link" href="/admin">← 返回管理后台</a>
   {% set soda = music_sources.soda %}
   {% set signer = music_sources.music_card_signer %}
@@ -17,9 +17,9 @@
 
   <div class="license-warning neutral"><strong>后台专属</strong><span>这里保存音乐平台 Cookie、汽水兼容服务和名片签名配置。Cookie 会加密保存，只通过认证心跳下发到 Windows；分群和玩家只选择音乐平台，不填写接口或 Cookie。</span></div>
 
-  <form method="post" action="/admin/music-sources" class="settings-form websocket-settings-form">
+  <form method="post" action="/admin/music-sources" class="settings-form music-sources-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <section class="panel management-panel websocket-config-section">
+    <section class="panel management-panel music-sources-section">
       <div class="section-heading"><div><h2>音乐平台 Cookie</h2><p>每个平台填写自己的登录 Cookie，用于搜索、解析和生成可播放名片。留空表示保留已保存内容。</p></div><span class="pill neutral">{{ cookies.qq.cookie_configured + cookies['163'].cookie_configured + cookies.kugou.cookie_configured + cookies.soda.cookie_configured }} / 4 已设置</span></div>
       <fieldset>
         <div class="form-grid two">
@@ -30,7 +30,7 @@
         </div>
       </fieldset>
     </section>
-    <section class="panel management-panel websocket-config-section">
+    <section class="panel management-panel music-sources-section">
       <div class="section-heading"><div><h2>汽水音乐兼容服务</h2><p>填写可提供 <code>/api/capabilities</code>、<code>/search</code> 与 <code>/song/detail</code> 的自建服务根地址。</p></div><span class="pill {{ 'active' if soda.api_key_configured else 'neutral' }}">{{ '密钥已保存' if soda.api_key_configured else '无需密钥或未设置' }}</span></div>
       <fieldset>
         <label class="switch-row"><span><strong>启用汽水音乐</strong><small>关闭后即使有分群勾选，也不会向该服务请求歌曲。</small></span><input type="hidden" name="soda_enabled" value="off"><input type="checkbox" name="soda_enabled" value="on" {% if soda.enabled %}checked{% endif %}></label>
@@ -41,7 +41,7 @@
         <div class="form-submit-row"><small>先保存，再检测当前已保存的服务连通性。</small><button class="button secondary" name="operation" value="test_soda" formnovalidate type="submit">检测汽水通联</button><button class="button" type="submit">保存音乐源</button></div>
       </fieldset>
     </section>
-    <section class="panel management-panel websocket-config-section">
+    <section class="panel management-panel music-sources-section">
       <div class="section-heading"><div><h2>音乐名片签名服务</h2><p>默认地址已内置，通常只需填写平台 Cookie。用户端不需要填写网站、账号或密钥，只需验证主人发放的对应卡密。</p></div><span class="pill {{ 'active' if signer.enabled and signer.sign_url else 'neutral' }}">{{ '已配置' if signer.enabled and signer.sign_url else '未启用' }}</span></div>
       <fieldset>
         <label class="switch-row"><span><strong>启用后台签名服务</strong><small>启用后，Windows 通过认证心跳获取此配置，点歌时优先生成可播放音乐名片。</small></span><input type="hidden" name="signer_enabled" value="off"><input type="checkbox" name="signer_enabled" value="on" {% if signer.enabled %}checked{% endif %}></label>

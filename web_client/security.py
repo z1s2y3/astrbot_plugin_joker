@@ -91,7 +91,7 @@ def normalize_card(value: str) -> str:
 
 
 def normalize_game_card(value: str) -> str:
-    """Normalize a game/WebSocket card without accepting a QQ card."""
+    """Normalize a game authorization card without accepting a QQ card."""
     card = re.sub(r"\s+", "", value or "").upper()
     if len(card) > 96 or not GAME_CARD_RE.fullmatch(card):
         raise ValueError("游戏卡密格式不正确")

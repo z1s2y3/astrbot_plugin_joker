@@ -10,6 +10,10 @@
      reverse proxy, causing browsers to block the stylesheet as mixed content. #}
   <link rel="stylesheet" href="/static/app.css?v={{ static_asset_version }}">
   <script defer src="/static/app.js?v={{ static_asset_version }}"></script>
+  <script defer src="/static/bunker-calculator.js?v={{ static_asset_version }}"></script>
+  <script defer src="/static/ai-settings.js?v={{ static_asset_version }}"></script>
+  <script defer src="/static/ai-sources.js?v={{ static_asset_version }}"></script>
+  <script defer src="/static/form-validation.js?v={{ static_asset_version }}"></script>
 </head>
 <body data-theme-mode="{{ theme.mode }}" data-theme-day="{{ theme.day_url }}" data-theme-night="{{ theme.night_url }}">
   <div class="theme-background" aria-hidden="true"></div>

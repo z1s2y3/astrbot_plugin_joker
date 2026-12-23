@@ -1,0 +1,101 @@
+{% set ai_feature = namespace(item=None) %}
+{% for feature in features if feature.spec.key == 'ai_reply' %}{% set ai_feature.item = feature %}{% endfor %}
+{% if ai_feature.item %}
+{% set ai_values = ai_feature.item['values'] %}
+{% set ai_command = ai_values.get('command') or 'AI' %}
+{% macro ai_field(key) -%}
+  {% for field in ai_feature.item.spec.fields if field.key == key %}
+    {% set value = ai_values.get(field.key, field.default) %}
+    {% if field.kind == 'bool' %}
+    <label class="switch-row"><span><strong>{{ field.label }}</strong></span><input type="checkbox" name="{{ field.key }}" value="on" {% if value %}checked{% endif %}></label>
+    {% elif field.kind == 'choice' %}
+    <label>{{ field.label }}<select name="{{ field.key }}" data-ai-api-type>{% for key, label in field.choices %}<option value="{{ key }}" {% if value == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    {% elif field.kind == 'secret' %}
+    <label>{{ field.label }}<input type="password" name="{{ field.key }}" value="" maxlength="{{ field.max_length }}" autocomplete="new-password" placeholder="{{ '已保存，留空保留' if ai_values.get('api_key_configured') else '本地无鉴权服务可留空' }}">{% if ai_values.get('api_key_configured') %}<small>密钥已保存，填写新密钥可替换。</small>{% endif %}</label>
+    {% elif field.kind == 'text' %}
+    <label class="ai-reply-wide">{{ field.label }}<textarea name="{{ field.key }}" rows="5" maxlength="{{ field.max_length }}">{{ value }}</textarea>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
+    {% elif field.kind == 'int' %}
+    <label>{{ field.label }}<input type="number" name="{{ field.key }}" value="{{ value }}" min="{{ field.minimum }}" max="{{ field.maximum }}" required>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
+    {% else %}
+    <label>{{ field.label }}<input name="{{ field.key }}" value="{{ value }}" maxlength="{{ field.max_length }}" {% if key == 'model' %}placeholder="填写接口支持的模型名"{% elif key == 'base_url' %}required{% endif %}>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
+    {% endif %}
+  {% endfor %}
+{%- endmacro %}
+<article class="feature-card group-section-panel ai-reply-panel" id="feature-ai_reply" data-group-section-panel="feature-ai_reply">
+  <div class="feature-title"><h3>AI 回复</h3><span class="pill{% if ai_values.get('enabled') %} active{% endif %}">{{ '已开启' if ai_values.get('enabled') else '已关闭' }}</span></div>
+  <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/ai_reply" class="settings-form" data-feature-form data-group-draft-form data-ai-settings>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% for marker in ['ai_speed_controls', 'ai_chat_controls', 'ai_variety_controls', 'ai_game_controls'] %}<input type="hidden" name="{{ marker }}" value="1">{% endfor %}
+    <fieldset {% if not can_edit %}disabled{% endif %}>
+      {{ ai_field('enabled') }}
+      <nav class="ai-tabs" aria-label="AI 设置分类" role="tablist">
+        {% for key, label in [('roles', 'AI 角色'), ('connections', '模型接口'), ('rules', '回复规则'), ('knowledge', 'SCUM 资料')] %}
+        <button type="button" role="tab" id="ai-tab-{{ key }}" aria-controls="ai-section-{{ key }}" aria-selected="{{ 'true' if loop.first else 'false' }}" data-ai-tab="{{ key }}">{{ label }}</button>
+        {% endfor %}
+      </nav>
+      <section class="ai-settings-page" id="ai-section-roles" role="tabpanel" aria-labelledby="ai-tab-roles" data-ai-page="roles">
+        <section data-ai-personas>
+          <div class="feature-title"><h4>已添加的角色 <span data-ai-role-count></span></h4><button class="button secondary small" type="button" data-ai-persona-add>添加角色</button></div>
+          <div class="ai-reply-options">
+            <label>默认角色<select name="default_persona" data-ai-persona-default><option value="">默认助手</option>{% for item in ai_values.get('personas', []) %}<option value="{{ item.id }}" {% if ai_values.get('default_persona') == item.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></label>
+            <div class="ai-preset-row"><label>角色预设<select data-ai-persona-preset><option value="">选择角色</option>{% for item in ai_persona_presets %}<option value="{{ loop.index0 }}">{{ item.name }}</option>{% endfor %}</select></label><button class="button secondary small" type="button" data-ai-persona-apply>添加</button></div>
+          </div>
+          <input type="hidden" name="personas" value="{{ ai_values.get('personas', []) | tojson | forceescape }}" data-ai-personas-value data-validation-label="AI 角色">
+          <script type="application/json" data-ai-persona-presets>{{ ai_persona_presets | tojson }}</script>
+          <div class="ai-saved-list" data-ai-persona-list></div>
+          <template data-ai-persona-template>
+            <details class="ai-saved-card"><summary><span><strong data-item-title></strong><small data-item-meta></small></span><span class="ai-edit-label">编辑</span></summary>
+              <div class="ai-card-editor">
+                <div class="ai-reply-options"><label>角色名称<input data-persona-field="name" maxlength="20" placeholder="例如 淑女" required></label><label>使用接口<select data-persona-field="connection_id"></select></label><label>模型名<input data-persona-field="model" maxlength="120" placeholder="留空使用所选接口的模型"></label></div>
+                <label>角色提示词<textarea data-persona-field="system_prompt" rows="4" maxlength="4000" placeholder="填写说话风格和回答要求" required></textarea></label>
+                <button class="button secondary small" type="button" data-ai-persona-delete>删除角色</button>
+              </div>
+            </details>
+          </template>
+          <details class="ai-default-role"><summary>默认助手提示词</summary>{{ ai_field('system_prompt') }}</details>
+        </section>
+        <div class="ai-reply-usage"><span><code>{{ ai_command }} 角色</code></span><span><code>{{ ai_command }} 切换 淑女</code></span><span><code>{{ ai_command }} 淑女 你好</code></span></div>
+      </section>
+      <section class="ai-settings-page" id="ai-section-connections" role="tabpanel" aria-labelledby="ai-tab-connections" data-ai-page="connections">
+        <div class="feature-title"><h4>模型接口</h4><button class="button secondary small" type="button" data-ai-connection-add>添加接口</button></div>
+        <label>默认接口<select name="default_connection" data-ai-connection-default><option value="">原有接口</option>{% for item in ai_values.get('connections', []) %}<option value="{{ item.id }}" {% if ai_values.get('default_connection') == item.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></label>
+        <input type="hidden" name="connections" value="{{ ai_values.get('connections', []) | tojson | forceescape }}" data-ai-connections-value data-validation-label="模型接口">
+        <details class="ai-saved-card" data-ai-legacy {% if not ai_values.get('model') %}open{% endif %}><summary><span><strong>原有接口</strong><small>{{ ai_values.get('api_type', 'ollama') }} · {{ ai_values.get('model') or '尚未填写模型' }}</small></span><span class="ai-edit-label">编辑</span></summary>
+          <div class="ai-card-editor">
+            <div class="ai-preset-row"><label>服务商<select data-ai-api-preset><option value="">选择服务商</option>{% for label, type, url in ai_api_presets %}<option value="{{ loop.index }}" data-api-type="{{ type }}" data-api-url="{{ url }}">{{ label }}</option>{% endfor %}</select></label><button class="button secondary small" type="button" data-ai-apply-preset>填写地址</button></div>
+            <div class="ai-reply-options">{{ ai_field('api_type') }}{{ ai_field('model') }}</div>
+            {{ ai_field('base_url') }}{{ ai_field('api_key') }}{{ ai_field('clear_api_key') }}
+          </div>
+        </details>
+        <div class="ai-saved-list" data-ai-connection-list></div>
+        <template data-ai-connection-template>
+          <details class="ai-saved-card"><summary><span><strong data-item-title></strong><small data-item-meta></small></span><span class="ai-edit-label">编辑</span></summary>
+            <div class="ai-card-editor">
+              <div class="ai-reply-options"><label>接口名称<input data-connection-field="name" maxlength="40" required></label><label>服务商<select data-connection-preset><option value="">选择服务商</option>{% for label, type, url in ai_api_presets %}<option value="{{ loop.index }}" data-api-type="{{ type }}" data-api-url="{{ url }}">{{ label }}</option>{% endfor %}</select></label><label>接口类型<select data-connection-field="api_type">{% for field in ai_feature.item.spec.fields if field.key == 'api_type' %}{% for key, label in field.choices %}<option value="{{ key }}">{{ label }}</option>{% endfor %}{% endfor %}</select></label><label>模型名<input data-connection-field="model" maxlength="120" required></label></div>
+              <label>接口地址<input data-connection-field="base_url" maxlength="500" required></label>
+              <label>API Key<input type="password" data-connection-field="api_key" maxlength="2048" autocomplete="new-password"></label>
+              <label class="switch-row"><span>清除已保存密钥</span><input type="checkbox" data-connection-field="clear_api_key"></label>
+              <button class="button secondary small" type="button" data-ai-connection-delete>删除接口</button>
+            </div>
+          </details>
+        </template>
+      </section>
+      <section class="ai-settings-page" id="ai-section-rules" role="tabpanel" aria-labelledby="ai-tab-rules" data-ai-page="rules">
+        <div class="ai-reply-layout">
+          <section class="ai-reply-section"><h4>触发方式</h4>{{ ai_field('command') }}{{ ai_field('mention_trigger') }}{{ ai_field('chat_enabled') }}<div class="ai-reply-options">{{ ai_field('reply_probability') }}{{ ai_field('group_cooldown') }}{{ ai_field('cooldown') }}</div><small>0% 只响应指令和已开启的艾特触发；关闭艾特触发仍可随机接话。</small></section>
+          <section class="ai-reply-section"><h4>回复长度</h4><div class="ai-reply-options">{{ ai_field('chat_max_chars') }}{{ ai_field('max_chars') }}{{ ai_field('history_turns') }}</div>{{ ai_field('avoid_repetition') }}{{ ai_field('fast_reply') }}</section>
+        </div>
+        <details class="ai-default-role"><summary>高级参数</summary><div class="ai-reply-options">{{ ai_field('timeout') }}{{ ai_field('max_tokens') }}{{ ai_field('keep_alive_minutes') }}</div></details>
+        <div class="ai-reply-usage"><span><code>{{ ai_command }} 内容</code></span><span><code>{{ ai_command }} 清空</code></span></div>
+      </section>
+      <section class="ai-settings-page" id="ai-section-knowledge" role="tabpanel" aria-labelledby="ai-tab-knowledge" data-ai-page="knowledge">
+        {% include '_ai_video_sources.html' %}
+        {{ ai_field('game_knowledge_enabled') }}{{ ai_field('guide_max_chars') }}{{ ai_field('knowledge_notes') }}
+        <details class="ai-default-role"><summary>已核对的正式版资料与来源</summary>{% for item in ai_game_references %}<details><summary>{{ item.title }}</summary><p>{{ item.version }}</p><p class="ai-reference-content">{{ item.content }}</p>{% for link in item.source.splitlines() %}<p><a href="{{ link }}" target="_blank" rel="noopener noreferrer">官方公告</a></p>{% endfor %}</details>{% endfor %}</details>
+      </section>
+      <noscript>各类设置列在下方；编辑角色和新增接口需要开启 JavaScript。</noscript>
+      <div class="form-submit-row ai-save-row"><button class="button primary" type="submit">保存 AI 回复设置</button></div>
+    </fieldset>
+  </form>
+</article>
+{% endif %}

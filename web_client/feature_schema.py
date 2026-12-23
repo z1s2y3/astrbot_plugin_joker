@@ -6,22 +6,37 @@ runtime records such as sign-in history, audit queues, or message caches.
 
 from __future__ import annotations
 
-import re
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 try:
     from feature_catalog import (
         FEATURE_BY_KEY as GROUP_FEATURE_BY_KEY,
+    )
+    from feature_catalog import (
         split_command_aliases,
     )
 except ImportError:  # pragma: no cover - package imported through its parent
     from ..feature_catalog import (
         FEATURE_BY_KEY as GROUP_FEATURE_BY_KEY,
+    )
+    from ..feature_catalog import (
         split_command_aliases,
     )
+
+try:
+    from ai_connections import validate_connections
+    from ai_personas import validate_personas
+    from ai_providers import API_TYPES, normalize_api_url, validate_api_key
+    from ai_sources import validate_sources
+except ImportError:
+    from ..ai_connections import validate_connections
+    from ..ai_personas import validate_personas
+    from ..ai_providers import API_TYPES, normalize_api_url, validate_api_key
+    from ..ai_sources import validate_sources
 
 
 @dataclass(frozen=True)
@@ -173,29 +188,28 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     FeatureSpec(
         "audit",
         "入群审核",
-        "为新成员和成员邀请启用数学验证、ID 验证、群内验证码或直接审批。审核规则由 Windows 机器人执行，网页只保存本群设置。",
+        "选择新成员的验证方式，设置超时和失败处理。",
         (
-            b("enabled", "启用入群审核", False, "关闭后不创建新的审核或验证请求；已存在的待处理请求仍由 Windows 机器人按其当前状态处理。"),
+            b("enabled", "启用入群审核", False),
             choice(
                 "approval_mode",
                 "审核方式",
                 "math",
                 (
+                    ("steamid", "SteamID 验证（私聊）"),
                     ("id", "ID 验证"),
                     ("code", "群内验证码"),
                     ("math", "数学验证"),
                     ("direct", "直接审批"),
-                    ("steamid", "SteamID 查库"),
                 ),
-                "ID 验证会让新成员入群后按机器人给出的 ID 在群内完成验证；群内验证码会在入群后发送验证码；数学验证会让新成员入群后回答算式；直接审批会在收到申请后自动同意；SteamID 查库会先验证当前服务器数据库中存在该 SteamID，成功后才批准入群并设置游戏名片。",
+                "新成员私聊发送 17 位 SteamID。机器人通过本群 RCON 查询，匹配到唯一玩家并绑定 QQ 后通过验证。",
             ),
-            i("verification_timeout", "验证或审批超时（秒）", 300, 30, 3600, "超过此时间未完成的请求会由 Windows 审核流程处理为超时。"),
+            i("verification_timeout", "验证或审批超时（秒）", 300, 30, 3600, "超时后按下方规则处理。"),
             text("verification_timeout_message", "验证超时提示", "用户 {user_name}({user_id}) 验证超时，{reason}。", TEMPLATE_VARIABLE_HELP),
-            i("max_attempts", "数学验证最大尝试次数", 3, 1, 20, "仅数学验证使用；达到次数后，机器人按审核规则移出未通过成员。"),
-            b("kick_on_verification_failure", "验证失败后踢出成员", False, "达到最大失败次数或验证超时后是否移出成员；默认关闭，只清理审核记录并保留成员。"),
+            i("max_attempts", "数学验证最大尝试次数", 3, 1, 20, "达到上限后按验证失败处理。"),
+            b("kick_on_verification_failure", "验证失败后踢出成员", False, "关闭时只清理超时记录，保留成员。"),
             b("admin_bypass", "管理员/群主邀请免验证", True, "开启后，由群主或管理员邀请入群的成员不会进入邀请验证。"),
             b("enable_invite_audit", "审核成员邀请", True, "关闭后只审核普通入群申请，不为成员邀请创建验证请求。"),
-            text("steamid_success_message", "SteamID 验证欢迎语", "SteamID 验证成功，欢迎 {user_name} 加入本群！", TEMPLATE_VARIABLE_HELP),
             text("approval_success_message", "审核通过回复", "已批准用户 {user_name}({user_id}) 入群。", TEMPLATE_VARIABLE_HELP),
             text("approval_failure_message", "审核失败回复", "审核失败：{reason}", TEMPLATE_VARIABLE_HELP),
             text("rejection_success_message", "拒绝入群回复", "已拒绝用户 {user_name}({user_id}) 的入群申请。理由：{reason}", TEMPLATE_VARIABLE_HELP),
@@ -305,93 +319,130 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
         ),
     ),
     FeatureSpec(
+        "ai_reply", "AI 回复", "独立模型接口与回复设置。",
+        (
+            b("enabled", "启用 AI 回复", False),
+            choice("api_type", "接口类型", "ollama", API_TYPES),
+            s("base_url", "接口地址", "http://127.0.0.1:11434", "填写机器人电脑可访问的地址；云端接口使用服务商提供的 Base URL。", 500),
+            FieldSpec("api_key", "API Key", "secret", "", "留空保留已保存的密钥。", max_length=2048, group_only=True),
+            b("clear_api_key", "清除已保存的 API Key", False, group_only=True),
+            s("model", "模型名", "", "Ollama 填写 ollama list 中的 NAME，例如 qwen3-vl:2b；不要填写 AstrBot 的 ollama/模型名。云端填写账号可调用的模型名。", 120),
+            s("command", "回复指令", "AI", "不带空格和斜杠，例如 AI。", 32),
+            b("mention_trigger", "艾特时直接回复", False),
+            b("chat_enabled", "群聊随机接话", True),
+            i("reply_probability", "接话概率（%）", 20, 0, 100, "0 表示不随机接话，100 表示每条符合条件的消息都接话；仍受冷却限制。"),
+            i("group_cooldown", "群接话间隔（秒）", 20, 0, 3600),
+            i("chat_max_chars", "闲聊字数上限", 120, 20, 500),
+            b("game_knowledge_enabled", "SCUM 玩法资料", True),
+            i("guide_max_chars", "攻略字数上限", 1000, 100, 3000),
+            FieldSpec("knowledge_notes", "本服补充资料", "text", "", "按【主题】换行写内容；多条资料分别用【主题】开头。主题中可用 | 分隔查询关键词。", max_length=12000, group_only=True),
+            text("system_prompt", "系统提示词", "请用简洁的中文回答。"),
+            FieldSpec("personas", "AI 角色", "personas", [], max_length=52000, group_only=True),
+            FieldSpec("default_persona", "默认角色", "string", "", max_length=48, group_only=True),
+            FieldSpec("video_sources", "视频资料", "video_sources", [], max_length=100000, group_only=True),
+            FieldSpec("connections", "模型接口", "connections", [], max_length=52000, group_only=True),
+            FieldSpec("default_connection", "默认接口", "string", "", max_length=48, group_only=True),
+            i("cooldown", "成员冷却（秒）", 10, 0, 3600),
+            i("timeout", "请求超时（秒）", 60, 5, 120),
+            i("history_turns", "上下文轮数", 4, 0, 10),
+            i("max_chars", "回复字数上限", 1500, 100, 4000),
+            i("max_tokens", "生成 Token 上限", 1024, 64, 8192),
+            i("keep_alive_minutes", "Ollama 保活（分钟）", 30, 0, 120, "模型空闲后保留在内存的时间；设为 0 则每次回复后卸载。"),
+            b("fast_reply", "Ollama 快速回复", True, "兼容 Qwen3-VL 忽略关闭思考参数的问题，直接生成答案。"),
+            b("avoid_repetition", "减少重复表达", True),
+        ),
+    ),
+    FeatureSpec(
+        "rcon", "RCON 通联",
+        "连接本群的 SCUM 服务器，按需开启查询和管理指令。",
+        (
+            b("enabled", "启用本群 RCON 通联", group_only=True),
+            FieldSpec("rcon_ip", "服务器 IP", "string", "", "填写公网 IPv4 地址", max_length=15, group_only=True),
+            FieldSpec("rcon_port", "RCON 端口", "string", "", "填写启动日志中的监听端口", max_length=5, group_only=True),
+            FieldSpec("api_key", "API Key", "secret", "", max_length=2048, group_only=True),
+            b("use_https", "使用 HTTPS", group_only=True),
+            b("clear_api_key", "清除已保存的密钥", group_only=True),
+            b("sync_card", "验证或绑定后同步游戏名到群名片", group_only=True),
+            b("balance", "玩家余额", False, "/我的余额", group_only=True),
+            b("bunkers", "地堡开放与关闭时间", False, "/地堡刷新", group_only=True),
+            b("clock", "游戏内时间", False, "/游戏时间", group_only=True),
+            b("redeem", "私聊兑现已有礼品卡", False, "/兑换礼品卡 群号 卡密", group_only=True),
+            b("build", "建家授权", False, "机器人主人发送 /建家授权 QQ号 分钟", group_only=True),
+            b("adjust", "熊币奖惩", False, "机器人主人发送 /熊币奖惩 QQ号 +100 或 -100", group_only=True),
+        ),
+    ),
+    FeatureSpec(
+        "gift_stock", "礼品卡管理",
+        "导入本服卡密，用于服务器签到自动发卡。",
+        (
+            b("enabled", "允许签到自动发卡", group_only=True),
+            FieldSpec("card_input", "批量追加卡密", "card_input", "", "每行一张，自动去重。留空保留原卡池。", max_length=32000, group_only=True),
+            b("clear_stock", "清空本群网页卡池", group_only=True),
+        ),
+    ),
+    FeatureSpec(
         "stats",
         "统计与签到",
-        "配置签到、签到状态、签到日历、签到排行、积分排行、个人信息和群统计。",
+        "管理本群的签到方式、奖励和记录。",
         (
             b("enabled", "启用统计和签到"),
-            i("update_interval", "统计更新间隔（秒）", 300, 10, 86400),
-            b("auto_update_on_join", "进群时更新统计", True),
-            i("abnormal_invite_threshold", "异常邀请阈值", 5, 1, 1000),
-            i("signin_base_reward", "每日签到积分", 10, 0, 1_000_000),
-            i("signin_reward_3_days", "连续 3 天奖励", 30, 0, 1_000_000),
-            i("signin_reward_7_days", "连续 7 天奖励", 100, 0, 1_000_000),
-            i("signin_reward_14_days", "连续 14 天奖励", 200, 0, 1_000_000),
-            i("signin_reward_30_days", "连续 30 天奖励", 500, 0, 1_000_000),
-            choice(
-                "signin_mode",
-                "签到方式",
-                "basic",
-                (("basic", "普通签到"), ("steam", "绑定 SteamID 后签到")),
-                "普通签到保留原有本地积分；SteamID 模式要求成员先绑定唯一的 17 位 SteamID，奖励和签到记录写入当前群的 SCUM 数据库。",
-            ),
+            choice("reward_backend", "签到方式", "inherit",
+                   (("inherit", "沿用 RCON 通联开关"), ("local", "本地签到 · 群积分"), ("rcon", "RCON 服务器签到")),
+                   "服务器签到需开启通联并绑定 SteamID。", group_only=True),
+            choice("server_reward", "服务器签到奖励", "amount",
+                   (("amount", "熊币 · amount"), ("coins", "机器人金币 · coins"),
+                    ("fragments", "碎片 · fragments"), ("card", "自动兑现一张礼品卡")),
+                   "请在礼品卡管理导入卡密并开启自动发卡，在 RCON 通联开启兑换。", group_only=True),
             choice(
                 "schedule_mode",
                 "签到周期",
                 "daily",
                 (("daily", "每日签到"), ("weekly", "每周签到"), ("monthly", "每月签到"), ("streak", "连续签到")),
-                "签到记录按所选周期判断重复；连续签到模式会按连续天数使用阶梯奖励。旧配置中的 custom 仍可读取，但新配置不再生成无法独立定义规则的周期。",
+                "每个周期可签到一次。",
             ),
-            s("signin_command", "签到命令", "签到", "默认一个命令；需要多个命令时用 | 分隔，例如 签到|打卡|今日签到；不带斜杠和空格。首个命令用于帮助展示。", 256),
-            s("bind_command", "SteamID 绑定命令", "绑定SteamID", "默认一个命令；需要多个命令时用 | 分隔，例如 绑定SteamID|绑定Steam；不带斜杠和空格。首个命令用于帮助展示。", 256),
-            b("allow_group_steam_binding", "允许群内提交 SteamID", False, "默认关闭以保护 SteamID。成员应私聊机器人：/绑定SteamID 群号 17位SteamID。开启后允许群内使用绑定命令。"),
-            b("recall_group_steam_binding_message", "撤回群内 SteamID 消息", True, "仅在“允许群内提交 SteamID”开启时生效；机器人会撤回成员的原始绑定消息，避免 SteamID 长时间留在群聊。"),
-            i("group_steam_binding_recall_seconds", "群内 SteamID 撤回延迟（秒）", 5, 0, 600, "0 表示尽快撤回；建议保留 3-10 秒，便于成员确认机器人已收到。"),
-            b("unbind_steam_on_leave", "退群后删除 SteamID 绑定", False, "默认保留绑定；开启后成员主动退群时删除本群 QQ 与 SteamID 关联，重新进群需重新验证。"),
-            b("steamid_verification_required", "强制 SteamID 验证", False, "开启后，未绑定有效 SteamID 的普通群消息会被拦截并禁言；绑定命令、入群验证回答和管理员不受影响。"),
-            i("unverified_mute_duration", "未验证发言禁言时长（秒）", 300, 1, 2592000, "未绑定 SteamID 的成员发言时自动禁言；建议 60-3600 秒。"),
-            text("unverified_mute_message", "未验证禁言提示", "请先完成 SteamID 验证后再发言。", "留空不发送提示；支持 {user_id}、{user_name}、{duration}、{group_id}。"),
+            s("signin_command", "签到命令", "签到", "多个命令用 | 分隔，如 签到|打卡。", 256),
+            s(
+                "bind_command",
+                "群内 SteamID 绑定命令",
+                "绑定SteamID",
+                "单独发送可查看绑定状态或用法。多个命令用 | 分隔。",
+                256,
+            ),
+            b(
+                "allow_group_steam_binding",
+                "允许在群内提交 SteamID",
+                False,
+                "关闭时成员需私聊绑定。启用 RCON 后，绑定前会核对本服数据库中的玩家记录。",
+                group_only=True,
+            ),
+            b(
+                "recall_group_steam_binding_message",
+                "自动撤回含号码的绑定命令",
+                True,
+                "机器人需要撤回权限。",
+                group_only=True,
+            ),
+            i(
+                "group_steam_binding_recall_seconds",
+                "绑定命令撤回延迟（秒）",
+                5,
+                0,
+                600,
+                "填 0 立即撤回。",
+            ),
+            i("signin_base_reward", "基础奖励", 10, 0, 1_000_000),
+            i("signin_reward_3_days", "连续 3 天奖励", 30, 0, 1_000_000),
+            i("signin_reward_7_days", "连续 7 天奖励", 100, 0, 1_000_000),
+            i("signin_reward_14_days", "连续 14 天奖励", 200, 0, 1_000_000),
+            i("signin_reward_30_days", "连续 30 天奖励", 500, 0, 1_000_000),
             items("custom_rewards", "自定义奖励说明", [], "每行一条奖励规则说明。用于向成员展示，实际积分仍由 Windows 按签到奖励字段结算。"),
-            items("signin_profiles", "多个签到方案", default_steam_signin_profiles(), "已提供一条禁用的 SteamID 签到示例；修改数据库或 WebSocket 设置并确认后，再手动启用。方案命令不能与当前签到或 SteamID 绑定命令重复。"),
+            items("signin_profiles", "多个签到方案", [], "设置普通签到的命令、周期和积分。"),
             text("signin_message", "签到成功文案", "{name} 的签到成功，第 {count} 次，奖励 {reward}。", "支持 {name}、{user_name}、{qq}、{steam_id}、{reward}、{balance}、{database_balance}、{count}、{month_count}、{week_count}、{streak}、{time}、{date}。"),
-            text("bind_success_message", "SteamID 绑定成功文案", "绑定成功：{name} -> {steam_id}", "支持 {name}、{user_name}、{qq}、{steam_id}、{time}、{date}。"),
-            text("bind_failure_message", "SteamID 绑定失败文案", "SteamID 绑定失败：{message}", "支持 {name}、{user_name}、{qq}、{steam_id}、{message}、{code}、{time}、{date}。"),
-            text("unbind_success_message", "SteamID 解绑成功文案", "已解除 QQ {user_id} 的 SteamID 绑定。"),
-            text("unbind_failure_message", "SteamID 解绑失败文案", "SteamID 解绑失败：{message}"),
             text("signin_reset_success_message", "签到重置成功文案", "签到重置成功：{user_id} {date}（{detail}）。"),
             text("signin_reset_failure_message", "签到重置失败文案", "签到重置失败：{message}"),
-            text("duplicate_steam_message", "SteamID 已被绑定文案", "该 SteamID 已被其他 QQ 绑定，请联系管理员解绑。", "成员试图绑定已属于其他 QQ 的 SteamID 时使用。"),
-            text("steam_not_found_message", "SteamID 不存在文案", "未找到该 SteamID，请确认已加入当前服务器。", "成员提交的 SteamID 不在当前服务器 user_list 表时使用。支持 {name}、{user_name}、{qq}、{steam_id}。"),
-            text("steam_database_error_message", "SteamID 数据库错误文案", "SteamID 数据库暂时不可用，请联系管理员。", "当前服务器数据库无法读取或缺少 user_list.steam_id 时使用。支持 {name}、{user_name}、{qq}、{steam_id}。"),
-            text("database_reward_error_message", "Steam 奖励写入失败文案", "奖励发放失败，本次签到未完成，请稍后重试。", "奖励未能写入当前群数据库时使用。支持 {name}、{user_name}、{qq}、{steam_id}、{reward}。"),
-            text("database_already_signed_message", "数据库重复签到文案", "你在当前周期已经签到过了。", "sign_log 已有当前周期签到时使用。"),
-            s("database_path", "数据库快照路径", "", "由“服务器与数据库”自动同步；没有绑定服务器数据库时不使用本地快照。", 1024),
-            s("database_profile", "当前服务器数据库", "", "由分群“服务器与数据库”自动选择；留空时使用当前正在使用的服务器。无需手填内部编号。", 64),
-            items("database_profiles", "服务器数据库列表", default_database_profiles(), "由分群“服务器与数据库”自动同步。每条记录对应一台服务器的远程 FTP SQLite 数据库和 Windows 本地快照，不在此处手填路径或 FTP 密码。"),
-            choice(
-                "currency_column",
-                "Steam 奖励余额字段",
-                "amount",
-                (("amount", "熊币 amount"), ("integral", "积分 integral"), ("normal_integral", "普通积分 normal_integral"), ("coins", "金币 coins"), ("fragments", "碎片 fragments"), ("dlb_num", "大喇叭 dlb_num")),
-                "默认使用数据库现有签到逻辑的 user_list.amount；只允许这些固定字段。",
-            ),
-            choice(
-                "steam_reward_mode",
-                "Steam 签到奖励方式",
-                "database",
-                (("database", "关联数据库增加熊币"), ("websocket", "WebSocket 执行游戏代码")),
-                "普通签到只增加群管本地积分；SteamID 签到可选择数据库奖励或游戏代码奖励。",
-            ),
-            choice(
-                "steam_reward_operation",
-                "WebSocket 游戏操作",
-                "execute_game_command",
-                (("execute_game_command", "执行游戏指令"), ("steam_reward", "Steam 奖励指令")),
-                "只使用 Windows 执行端已实现的操作；两者都会在执行成功后才记录签到。",
-            ),
-            text(
-                "steam_reward_command",
-                "Steam 奖励游戏指令",
-                "#ChangeCurrencyBalance Normal {reward} {steam_id}",
-                "支持 {reward}、{steam_id}、{qq}、{name}、{group_id}；SteamID 始终取当前群绑定值，不能由成员覆盖。",
-            ),
-            text(
-                "steam_reward_failure_message",
-                "游戏奖励失败文案",
-                "签到奖励执行失败，未完成本次签到，请稍后重试。",
-                "只有游戏执行端返回成功后才会写入签到记录。",
-            ),
-            b("database_sync", "普通签到也同步数据库", False, "兼容旧配置：开启后普通签到也要求绑定 SteamID 并写入当前群数据库；SteamID 签到请使用上方奖励方式。"),
+            i("update_interval", "统计更新间隔（秒）", 300, 10, 86400),
+            b("auto_update_on_join", "进群时更新统计", True),
+            i("abnormal_invite_threshold", "异常邀请阈值", 5, 1, 1000),
         ),
     ),
     FeatureSpec(
@@ -480,39 +531,18 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
         ),
     ),
     FeatureSpec(
-        "scum",
-        "SCUM 查询",
-        "普通分群仅可绑定服务器ID并查询在线状态。关键词搜索仅机器人主人或白名单群可用。",
+        "bunker_calculator",
+        "地堡计算器",
+        "输入面板数字与两列运算，计算需要开启的行。",
         (
-            # Keep this enabled by default for existing groups: the Windows
-            # plugin historically exposed the three query commands whenever
-            # ``scum.enable_query`` was enabled.  Customers can disable the
-            # feature per group from the portal without changing the global
-            # plugin setting.
-            b("enabled", "启用 SCUM 查询", True),
-            b(
-                "allow_server_binding",
-                "允许绑定服务器ID",
-                True,
-                "关闭后本群不能绑定或解绑服务器ID。绑定仍要求群管理权限。",
-                group_only=True,
-            ),
-            b(
-                "allow_online_query",
-                "允许查询在线状态",
-                True,
-                "开启后本群成员可使用在线查询指令；需先绑定服务器ID。",
-                group_only=True,
-            ),
-            choice(
-                "permission_mode",
-                "权限模式",
-                "read_only",
-                (("read_only", "只读"), ("full_access", "完全访问")),
-                "完全访问时群主和管理员可绑定服务器；只读时仅机器人主人可绑定。",
-            ),
-            s("keyword_command", "关键词查询命令", "查询", "仅机器人主人或白名单群可用；不带斜杠和空格。", 256),
-            s("online_command", "在线查询命令", "查询在线", "普通分群可用；需先绑定服务器ID。不带斜杠和空格。", 256),
+            b("enabled", "启用群内地堡计算", True),
+            b("image_enabled", "截图识别", True),
+            choice("api_type", "识图接口类型", "ollama", API_TYPES),
+            s("base_url", "识图接口地址", "http://127.0.0.1:11434", "填写 Windows 执行端能访问的地址。", 500),
+            s("model", "识图模型", "qwen3-vl:2b", "需要支持图片的模型。", 120),
+            FieldSpec("api_key", "识图 API Key", "secret", "", max_length=2048, group_only=True),
+            b("clear_api_key", "清除识图 API Key", False, group_only=True),
+            i("image_timeout", "识图超时（秒）", 60, 5, 120),
         ),
     ),
     FeatureSpec(
@@ -576,47 +606,6 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
         (b("enabled", "启用定时任务", False, "关闭后所有本群定时任务暂停执行，但每条任务及其启用状态会保留。"),),
     ),
     FeatureSpec(
-        "game_commands",
-        "游戏指令",
-        "按群保存 SCUM 游戏指令模板；支持任意合法 SCUM 代码和多段代码，运行时只会把当前发言人的本群 SteamID 填入模板。可恢复金币和生成僵尸的默认模板，不会清除绑定、签到记录或服务器密码。",
-        (
-            b("enabled", "启用游戏指令", False, "关闭后不会处理以 # 开头的游戏指令。"),
-            text("success_message", "执行成功回复", "游戏指令执行成功：{message}", "支持 {message}、{result}、{name}、{qq}、{steam_id}、{group_id}；留空使用系统默认回复。"),
-            text("failure_message", "执行失败回复", "游戏指令执行失败：{reason}", "支持 {reason}、{code}、{name}、{qq}、{steam_id}、{group_id}；留空使用系统默认失败原因。"),
-            choice(
-                "execution_mode",
-                "游戏指令执行方式",
-                "local",
-                (
-                    ("local", "Windows 本地执行"),
-                    ("websocket", "使用后台 WebSocket"),
-                ),
-                "选择 WebSocket 后，本群的游戏指令会通过后台已配置的 WebSocket 转发到 Windows 执行端；不会使用其他群的连接。",
-            ),
-            items(
-                "commands",
-                "游戏指令模板",
-                [],
-                "每行一个 JSON 对象或一条完整代码；完整代码可用逗号或 | 分隔多段，例如 #ChangeCurrencyBalance Normal 10000000|#ChangeGoldBalance 20。含 location 时在其后插入本群绑定 SteamID，没有 location 时追加 SteamID；也支持 {steam_id}、{location}、{qq}、{name}、{group_id}。数据库余额操作可将 operation 设为 database_credit 或 database_debit，并用 currency_column 选择 amount/coins/fragments 等字段，只有 SQLite 提交成功才回复成功。",
-            ),
-        ),
-    ),
-    FeatureSpec(
-        "game_servers",
-        "游戏插件连接",
-        "在 Linux 网页为本群配置多个 SCUM 插件 WebSocket 链接，并为每台服务器关联对应的 FTP/SQLite 数据库。Windows 负责检测、连接和按群执行。",
-        (
-            b("enabled", "启用本群游戏服务器配置", False, "开启后，本群的游戏指令和 WebSocket Steam 奖励会使用下方档案。"),
-            items(
-                "profiles",
-                "游戏插件 WebSocket 连接",
-                [],
-                "在下方逐台添加，不需要填写 JSON。每台服务器只填写开发文档中的 WebSocket 链接；API Key 通过 HTTPS 加密同步到 Windows。FTP/数据库通过档案 ID 关联。",
-            ),
-            s("active_profile_id", "当前使用的服务器", "", "多台服务器时选择游戏指令和签到奖励实际发送到哪一台；留空使用第一条启用服务器。", 48),
-        ),
-    ),
-    FeatureSpec(
         "sub_admin",
         "分群管理员",
         "把本群内的部分管理权限授予指定 QQ 用户，不影响其他群。",
@@ -637,8 +626,6 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
                 "控制谁可以查看本群实际指令用法。",
             ),
             s("nickname", "群显示名称", "", "用于网页标题、群列表和机器人日志；留空时使用 QQ 群号。", 100),
-            s("database_player_name", "服务器数据库初始玩家名称", "", "入群绑定 SteamID 后写入服务器 user_list 的名称；留空自动使用群显示名称。", 255),
-            b("steam_name_as_group_card", "SteamID 绑定后初始化群名片", True, "开启后，SteamID 验证/绑定成功时，把数据库核验得到的游戏名字设置为 QQ 群名片；这与服务器数据库玩家名称是两项独立设置。"),
             items("tags", "群标签", [], "每行一个标签，例如：活动群、管理群；标签只用于筛选和识别。"),
             i("priority", "配置优先级", 0, -1000, 1000, "数值越大越优先，用于多个群配置批量管理时排序。"),
             text("bot_account_priorities", "同群机器人优先级", "", "一行一个：机器人QQ=优先级，例如 123456=100。留空表示不限制账号；填写后，只有数值最高的账号执行群指令、定时任务和群管动作，未填写的账号按 0 处理。"),
@@ -822,141 +809,6 @@ SCUM_COMMAND_ALIAS_GROUPS = {
 JSON_LINE_FIELD_KEYS = {"signin_profiles", "campaigns", "member_names", "member_titles", "database_profiles", "profiles", "commands"}
 DATABASE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 DATABASE_PROFILE_SERVER_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-GAME_SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
-GAME_SERVER_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,253}$")
-GAME_SERVER_EXECUTOR_TYPES = frozenset({"plugin_websocket"})
-
-
-def _parse_plugin_websocket_url(value: object) -> dict[str, Any]:
-    """Validate the plugin documentation URL without retaining it in clear text."""
-    text = str(value or "").strip()
-    parsed = urlsplit(text)
-    if (
-        not text
-        or len(text) > 2048
-        or parsed.scheme.lower() not in {"ws", "wss"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.path != "/ws"
-        or parsed.fragment
-    ):
-        raise ValueError("插件 WebSocket 链接必须为 ws(s)://主机:端口/ws?apiKey=...")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("插件 WebSocket 链接端口无效") from exc
-    if port is None or not 1 <= port <= 65535:
-        raise ValueError("插件 WebSocket 链接必须包含 1-65535 的端口")
-    query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
-    if set(query) != {"apiKey"} or len(query["apiKey"]) != 1:
-        raise ValueError("插件 WebSocket 链接只能包含一个 apiKey 参数")
-    api_key = str(query["apiKey"][0] or "").strip()
-    if not api_key or len(api_key) > 512 or "\r" in api_key or "\n" in api_key:
-        raise ValueError("插件 WebSocket API Key 无效")
-    return {
-        "host": str(parsed.hostname).strip(),
-        "port": port,
-        "api_key": api_key,
-        "websocket_path": "/ws",
-        "websocket_scheme": parsed.scheme.lower(),
-    }
-
-
-def normalize_game_server_profile_descriptor(value: Any) -> dict[str, Any]:
-    """Validate one documented plugin WebSocket server profile."""
-    parsed = value
-    if isinstance(parsed, str):
-        try:
-            parsed = json.loads(parsed)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            raise ValueError("游戏服务器档案 JSON 格式无效") from None
-    if not isinstance(parsed, dict):
-        raise ValueError("游戏服务器档案必须是 JSON 对象")
-    profile_id = str(parsed.get("id", parsed.get("profile_id", "")) or "").strip()
-    if not GAME_SERVER_ID_RE.fullmatch(profile_id):
-        raise ValueError("游戏服务器档案 id 只能使用字母、数字、点、下划线或短横线")
-    name = str(parsed.get("name", profile_id) or profile_id).strip()
-    if not name or len(name) > 80 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
-        raise ValueError("游戏服务器名称长度应为 1-80 个字符")
-    websocket_url = str(parsed.get("websocket_url", "") or "").strip()
-    websocket_values = _parse_plugin_websocket_url(websocket_url) if websocket_url else {}
-    host = str(websocket_values.get("host", parsed.get("host", "")) or "").strip().strip("[]")
-    if not host or len(host) > 255 or not GAME_SERVER_HOST_RE.fullmatch(host) or ".." in host:
-        raise ValueError("游戏服务器 host 必须是 IP 或域名")
-    try:
-        port = int(websocket_values.get("port", parsed.get("port", 28016)))
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("游戏服务器 port 必须是 1-65535 的整数") from None
-    if not 1 <= port <= 65535:
-        raise ValueError("游戏服务器 port 必须在 1-65535 之间")
-    executor_type = str(parsed.get("type", "plugin_websocket") or "plugin_websocket").strip().lower()
-    if websocket_values:
-        executor_type = "plugin_websocket"
-    if executor_type not in GAME_SERVER_EXECUTOR_TYPES:
-        raise ValueError("游戏服务器连接类型只能使用插件 WebSocket")
-    try:
-        timeout = float(parsed.get("timeout_seconds", 10) or 10)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("游戏服务器超时时间格式无效") from None
-    if not 1 <= timeout <= 30:
-        raise ValueError("游戏服务器超时时间必须在 1-30 秒之间")
-    api_key = str(websocket_values.get("api_key", parsed.get("api_key", "")) or "")
-    if len(api_key) > 512 or "\r" in api_key or "\n" in api_key:
-        raise ValueError("插件 WebSocket API Key 格式无效")
-    websocket_path = str(websocket_values.get("websocket_path", parsed.get("websocket_path", "/ws")) or "/ws").strip()
-    if websocket_path != "/ws":
-        raise ValueError("插件 WebSocket 路径必须是 /ws")
-    websocket_scheme = str(
-        websocket_values.get(
-            "websocket_scheme", parsed.get("websocket_scheme", "ws")
-        )
-        or "ws"
-    ).strip().lower()
-    if websocket_scheme not in {"ws", "wss"}:
-        raise ValueError("插件 WebSocket 协议只能是 ws 或 wss")
-    integration_profile_id = str(
-        parsed.get("integration_profile_id", parsed.get("database_profile", "")) or ""
-    ).strip()
-    if integration_profile_id and not DATABASE_PROFILE_ID_RE.fullmatch(integration_profile_id):
-            raise ValueError("关联 FTP/服务器数据库 ID 格式无效")
-    enabled = parsed.get("enabled", True)
-    if isinstance(enabled, str):
-        enabled = enabled.strip().lower() not in {"", "0", "false", "off", "no"}
-    groups = parsed.get("groups", parsed.get("group_ids", []))
-    if isinstance(groups, str):
-        groups = [item for item in re.split(r"[\s,，]+", groups.strip()) if item]
-    elif not isinstance(groups, (list, tuple, set)):
-        groups = []
-    normalized_groups = []
-    for group_id in groups:
-        group_id = str(group_id or "").strip()
-        if group_id and group_id.isdigit() and len(group_id) <= 32 and group_id not in normalized_groups:
-            normalized_groups.append(group_id)
-    result = {
-        "id": profile_id,
-        "name": name,
-        "enabled": bool(enabled),
-        "type": executor_type,
-        "host": host,
-        "port": port,
-        "api_key": api_key,
-        "websocket_path": websocket_path,
-        "websocket_scheme": websocket_scheme,
-        "timeout_seconds": timeout,
-        "integration_profile_id": integration_profile_id,
-    }
-    if normalized_groups:
-        result["groups"] = normalized_groups[:256]
-    return result
-
-
-def _canonical_game_server_profile_line(field: FieldSpec, item: str) -> str:
-    try:
-        profile = normalize_game_server_profile_descriptor(item)
-    except ValueError as exc:
-        raise ValueError(f"{field.label}：{exc}") from None
-    return json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
 
 
 def _canonical_member_rule_line(field: FieldSpec, item: str) -> str:
@@ -1085,6 +937,12 @@ def parse_field_value(
     raw: str | list[str] | tuple[str, ...] | None,
     present: bool = True,
 ) -> Any:
+    if field.kind == "video_sources":
+        return validate_sources(raw or "[]")
+    if field.kind == "connections":
+        return validate_connections(raw or "[]")
+    if field.kind == "personas":
+        return validate_personas(raw or "[]", "openai")
     if field.kind == "bool":
         return bool(present and str(raw or "").lower() in {"1", "true", "on", "yes"})
 
@@ -1120,6 +978,8 @@ def parse_field_value(
         return number
 
     if field.kind == "choice":
+        if value == "websocket" and field.key in {"steam_reward_mode", "execution_mode"}:
+            value = "disabled"
         allowed = {option[0] for option in field.choices}
         if value not in allowed:
             raise ValueError(f"{field.label}选项无效")
@@ -1142,8 +1002,6 @@ def parse_field_value(
                     item = _canonical_member_rule_line(field, item)
                 elif item and field.key == "database_profiles":
                     item = _canonical_database_profile_line(field, item)
-                elif item and field.key == "profiles":
-                    item = _canonical_game_server_profile_line(field, item)
                 if item and item not in values:
                     values.append(item)
         if len(values) > 200:
@@ -1162,6 +1020,31 @@ def parse_field_value(
 
     if field.key in {"font_color", "bg_color"} and not COLOR_RE.fullmatch(value):
         raise ValueError(f"{field.label}应为 #RRGGBB 格式")
+    if field.key == "command" and (not value or value.startswith("/") or any(char.isspace() for char in value)):
+        raise ValueError("AI 指令只能填写不带斜杠和空格的命令名")
+    if field.key == "rcon_ip" and value:
+        from ipaddress import IPv4Address
+        try:
+            ip = IPv4Address(value)
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError
+        except ValueError:
+            raise ValueError("请填写有效的公网 IPv4 地址") from None
+    if field.key == "rcon_port" and value:
+        if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+            raise ValueError("RCON 端口应为 1 至 65535")
+        return str(int(value))
+    if field.key == "base_url":
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or any(char.isspace() for char in value)
+        ):
+            raise ValueError("模型接口地址应为不带密码和参数的 HTTP 或 HTTPS 地址")
+        parsed.port
+    if field.kind == "secret":
+        return validate_api_key(value)
     if field.key in COMMAND_FIELD_KEYS:
         if not value or value.startswith("/"):
             raise ValueError(f"{field.label}只能填写不带斜杠和空格的命令名")

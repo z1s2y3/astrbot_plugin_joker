@@ -1,0 +1,84 @@
+{% set signin_profiles = signin_profiles|default([]) %}
+<section id="signin-profiles" data-signin-view="signin-profiles">
+  <div class="section-heading"><div><p>每个方案可以单独设置命令、周期和奖励数量，签到方式与奖励类型沿用本群设置。</p></div></div>
+  <div class="collection-toolbar">
+    <label>当前签到方案
+      <select data-collection-picker="signin-profiles" aria-controls="signin-profile-items">
+        <option value="__new__">＋ 新增签到方案</option>
+        {% for profile in signin_profiles %}<option value="{{ profile.id }}">{{ profile.name or profile.id }}（{{ profile.command }}）</option>{% endfor %}
+      </select>
+    </label>
+    <small>已保存 {{ signin_profiles|length }} 个方案</small>
+  </div>
+  <div data-collection-create="signin-profiles">
+  <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="management-form" data-group-draft-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation" value="add">
+    <fieldset {% if not can_edit %}disabled{% endif %}>
+      <div class="form-grid four">
+        <label>方案 ID（可留空自动生成）<input name="profile_id" maxlength="48" pattern="[A-Za-z0-9_-]{1,48}" placeholder="daily"></label>
+        <label>方案名称<input name="name" maxlength="80" placeholder="每日签到" required></label>
+        <label>签到命令<input name="command" maxlength="32" placeholder="签到1" required><small>不带 /，每个方案不能重复。</small></label>
+        <label>签到周期<select name="schedule"><option value="daily">每日</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="streak">连续签到</option></select></label>
+        <label>基础奖励<input name="base_reward" type="number" min="0" max="1000000" placeholder="留空继承默认奖励"><small>填 0 表示该方案不奖励。</small></label>
+        <label>连续 3 天奖励<input name="reward_3_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
+        <label>连续 7 天奖励<input name="reward_7_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
+        <label>连续 14 天奖励<input name="reward_14_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
+        <label>连续 30 天奖励<input name="reward_30_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
+        <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" checked> 启用方案</label>
+      </div>
+      <label>签到成功文案<textarea name="signin_message" rows="2" maxlength="1000" placeholder="留空使用默认文案；可用 {name}、{count}、{month_count}、{time} 等变量"></textarea></label>
+      <div class="form-submit-row"><small>奖励留空时沿用默认值，填 0 时该项奖励为零。</small><button class="button primary" type="submit">新增签到方案</button></div>
+    </fieldset>
+  </form>
+  </div>
+  <div class="item-list" id="signin-profile-items" data-collection-scope="signin-profiles">
+    {% for profile in signin_profiles %}
+    <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="list-item signin-profile-row" data-collection-item data-collection-id="{{ profile.id }}" data-group-draft-form>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="profile_id" value="{{ profile.id }}">
+      <fieldset class="signin-profile-fields" {% if not can_edit %}disabled{% endif %}>
+        <label>ID<input name="profile_id_display" value="{{ profile.id }}" readonly></label>
+        <label>名称<input name="name" value="{{ profile.name }}" maxlength="80" required></label>
+        <label>命令<input name="command" value="{{ profile.command }}" maxlength="32" required></label>
+        <label>周期<select name="schedule"><option value="daily" {% if profile.schedule == 'daily' %}selected{% endif %}>每日</option><option value="weekly" {% if profile.schedule == 'weekly' %}selected{% endif %}>每周</option><option value="monthly" {% if profile.schedule == 'monthly' %}selected{% endif %}>每月</option><option value="streak" {% if profile.schedule == 'streak' %}selected{% endif %}>连续</option></select></label>
+        <label>基础奖励<input name="base_reward" type="number" min="0" max="1000000" value="{{ '' if profile.base_reward is none else profile.base_reward }}"></label>
+        <label>连续 3 天奖励<input name="reward_3_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_3_days is none else profile.reward_3_days }}"></label>
+        <label>连续 7 天奖励<input name="reward_7_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_7_days is none else profile.reward_7_days }}"></label>
+        <label>连续 14 天奖励<input name="reward_14_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_14_days is none else profile.reward_14_days }}"></label>
+        <label>连续 30 天奖励<input name="reward_30_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_30_days is none else profile.reward_30_days }}"></label>
+        <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" {% if profile.enabled %}checked{% endif %}> 启用</label>
+        <label class="signin-profile-message">成功文案<textarea name="signin_message" rows="2" maxlength="1000">{{ profile.signin_message }}</textarea></label>
+      </fieldset>
+      <div class="row-actions"><button class="button secondary small" name="operation" value="update" {% if not can_edit %}disabled{% endif %}>保存</button><button class="button danger small" name="operation" value="delete" formnovalidate {% if not can_edit %}disabled{% endif %}>删除</button></div>
+    </form>
+    {% else %}<div class="empty-state compact">当前使用默认签到设置。</div>{% endfor %}
+  </div>
+</section>
+
+<section id="stats-data" data-signin-view="stats-data">
+  <div class="section-heading"><div><p>本群签到和积分汇总，排名显示前 100 名成员。</p></div></div>
+  {% if not stats_summary.available %}
+    <div class="empty-state">{{ stats_summary.message }}</div>
+  {% else %}
+    <div class="summary-grid">
+      <div><strong>{{ stats_summary.group.total_users }}</strong><span>统计用户</span></div>
+      <div><strong>{{ stats_summary.group.today_signins }}</strong><span>今日签到</span></div>
+      <div><strong>{{ stats_summary.group.total_points }}</strong><span>积分总数</span></div>
+      <div><strong>{{ stats_summary.group.avg_points }}</strong><span>平均积分</span></div>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th>排名</th><th>QQ号</th><th>名称</th><th>积分</th><th>签到次数</th></tr></thead><tbody>
+      {% for entry in stats_summary.ranking %}<tr><td>{{ entry.rank }}</td><td>{{ entry.user_id }}</td><td>{{ entry.user_name or '-' }}</td><td>{{ entry.points }}</td><td>{{ entry.signin_count }}</td></tr>
+      {% else %}<tr><td colspan="5" class="muted">暂无统计排名</td></tr>{% endfor %}
+    </tbody></table></div>
+  {% endif %}
+  {% if action_features %}
+  <div class="section-heading compact-heading"><div><h3>签到与统计指令</h3></div></div>
+  <div class="feature-summary-grid action-feature-summary-grid">
+    {% for item in action_features %}
+    <div class="feature-summary-item {{ 'is-enabled' if item.enabled else 'is-disabled' }}">
+      <span><strong>{{ item.label }}</strong><small>{{ item.summary }}</small></span>
+      <b>{{ '已开启' if item.enabled else '未开启' }}</b>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>

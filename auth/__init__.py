@@ -21,6 +21,7 @@ from .manager import (
     is_group_authorized,
     get_group_auth_state,
     get_group_auth_info,
+    record_auth_expiry_reminder,
     add_auth_time,
     reduce_auth_time,
     list_all_authorizations,
@@ -29,13 +30,8 @@ from .manager import (
     delete_authorization,
     get_auth_statistics,
     
-    # 绑定管理
-    load_bindings,
-    save_bindings,
-    bind_server,
-    unbind_server,
-    get_group_binding,
-    
+    clear_retired_server_bindings,
+
     # 设置管理
     load_group_settings,
     save_group_settings,
@@ -75,6 +71,7 @@ __all__ = [
     'is_group_authorized',
     'get_group_auth_state',
     'get_group_auth_info',
+    'record_auth_expiry_reminder',
     'add_auth_time',
     'reduce_auth_time',
     'list_all_authorizations',
@@ -82,11 +79,6 @@ __all__ = [
     'delete_expired_authorizations',
     'delete_authorization',
     'get_auth_statistics',
-    'load_bindings',
-    'save_bindings',
-    'bind_server',
-    'unbind_server',
-    'get_group_binding',
     'load_group_settings',
     'save_group_settings',
     'get_group_setting',

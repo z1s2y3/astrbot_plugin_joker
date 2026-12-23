@@ -1,5 +1,22 @@
 # Joker 群管客户中心
 
+`1.11.478`：同步完成按在线电脑的真实确认判断，离线电脑的待同步版本单独保留。尚未确认最新版本的 Windows 仍不能覆盖 Linux；已经确认的 Windows 可以上传新修改，不受其他电脑离线影响。网页状态、用户群组和后台群组显示同一套结果。
+
+`1.11.477`：分群“获取 Windows 配置”会即时通知已绑定电脑，支持超时重试；用户登录不再自动排队补传。Linux 保存的未应用配置仍优先，不会被一次补传覆盖。
+
+
+首次部署可打开 ZIP 根目录的 `setup.html`，填写域名、已有 MySQL 数据库及账号密码、管理员账号与路径，下载安装配置并按页面命令运行；也支持 `bash install.sh` 交互填写。安装器验证连接并建表，升级保留现有数据库和密钥。服务器需具备可用 MySQL、Python、systemd 和反向代理环境。
+
+后台更新同一时间只接受一个任务；重复上传会被拒绝，更新目录至少保留 768 MB 可用空间。root 更新服务使用较低 CPU/磁盘优先级和内存上限，单次任务最长 30 分钟。升级安装器后才会应用新的 systemd 资源设置。
+
+双端同步最多并行处理四个数据库写事务；重叠分群仍串行。数据库繁忙时返回带 `Retry-After` 的状态，Windows 保留本地数据，延后重试并继续复用 HTTPS 连接；轻量心跳与配置写入独立。
+
+分群“AI 回复”默认关闭。填写机器人电脑可访问的 Ollama 地址、已安装模型名并启用后，在群里使用 `AI 问题` 或 `/AI 问题`；可勾选艾特触发。`127.0.0.1` 指运行 Windows 插件的电脑，Ollama 在另一台服务器时应填写那台服务器的可访问地址。需要 Bearer 密钥时，在 Windows 运行环境设置 `OLLAMA_API_KEY`。上下文只保存在 Windows 内存，按机器人、群、成员隔离；不会上传聊天历史。
+
+后台按日常管理、服务配置和维护组织导航，用户中心保留自己的群组及账号入口。手机端使用可关闭的抽屉导航。分群功能页切换保留当前页面草稿，离开页面前会提示未保存内容；草稿不写入浏览器存储，提交对应表单后才会保存和同步。
+
+`static/workspace.css`、`static/workspace.js` 和本地 Lucide 图标由管理员与用户模板共用，发布时须与原有静态文件一起更新。静态缓存版本会随这些资源变化，不依赖外部 CDN。
+
 独立的客户网页后台。Linux 服务器只保存网页账号和可编辑的群配置；电脑上的 AstrBot/Joker 主动拉取配置并执行群功能。客户使用邮箱验证码注册独立网页账号；群授权卡密只在登录后用于登记群聊。卡密续费或更换不会影响客户账号。
 
 推荐使用“本地主控 + 远程网页”模式：Windows 本地 AstrBot 是唯一群功能执行端，主动连接服务器网页上传状态并拉取客户改动。服务器无需访问你的电脑，也不要求公网 IP、端口映射或内网穿透。电脑关闭时网页仍能保存配置，待 AstrBot 恢复运行后自动应用；电脑关闭期间机器人不会处理群消息。
@@ -22,37 +39,9 @@
 
 网页自动回复可添加文字、图片或两者。Linux 会校验并保存图片，分群配置只保留图片资源 ID 和哈希；Windows 机器人在下一次 HTTPS 同步时使用现有同步令牌主动下载、校验哈希并缓存到本地后发送。因此无需向 Windows 暴露公网端口，也不会把图片、令牌或固定域名写入规则。
 
-网页还提供一个可选的低延迟游戏操作通道：兼容的 Windows 执行端使用独立游戏 WebSocket 入口令牌连接
-`/api/sync/v1/ws`（别名 `/api/game/v1/ws`），首帧发送
-`{"type":"hello","protocol":"joker-game-v1","client_id":"..."}`。受信任的后端可向
-`/api/sync/v1/game/call` 提交 `client_id`、`operation` 和 `payload`，由 Windows 在本地执行
-并通过 WebSocket 返回结果。SCUM 服务器查询则走受同步令牌保护的
-`/api/sync/v1/scum/query/{group_id}`，Linux 网页端再通过 `SCUM_RELAY_KEY`
-调用 BattleMetrics 中转站；Windows 只转发命令并回显结果。该通道不会让网页服务器访问群消息或 QQ 接口。
-未配置游戏 WebSocket 入口令牌时，游戏操作连接会被拒绝。
-
-`JOKER_WEB_SYNC_TOKEN` 与游戏 WebSocket 入口令牌完全分离：前者只用于 Linux 网页与 Windows 插件的 HTTPS 配置同步，必须与 Windows `web_sync.sync_token` 相同；后者只能在管理员“游戏 WebSocket”页面生成、加密保存，并在一次已认证同步后自动写入 Windows `web_sync.game_websocket_token`。不要把两个令牌设为同一值，也不要把游戏入口令牌填回 `web_sync.sync_token`。
-
-管理员可直接打开后台“游戏 WebSocket”页面设置 Windows 执行端开关、im3 Socket.IO 网站地址/路径/身份和默认游戏插件 WebSocket 链接。Linux-Windows 内部公网入口、固定路径和入口令牌由网页保存时自动生成，不需要后台手填。网页同步令牌仍只在 Linux `.env` 和 Windows 插件设置中配对。im3 按文档使用 `join_room` 的用户网站卡 `key` 和后台配置的 `type`，游戏执行链接按文档使用 `ws(s)://主机:端口/ws?apiKey=...`。
-游戏 WebSocket 入口令牌和游戏插件 API Key 在网页数据库中加密保存；网页同步令牌只保留在 Linux 环境变量和 Windows 初始配置。用户网站卡密按群加密保存，Windows 收到已认证同步响应后自动写入运行配置，网页不会把凭据写入审计日志。首次建立 HTTPS 通联前，执行端仍必须获得网页地址、网页同步令牌和 Card Pepper，这是出站连接的安全引导信息。
-
-多台 SCUM 服务器推荐直接在 Linux 网页的分群配置“游戏服务器”中维护，每个群可保存多条
-插件 WebSocket 档案。网页数据库使用会话密钥加密保存 API Key，页面不回显明文；Windows 心跳拉取当前群
-配置通过已认证同步下发到本地执行端。实际连接优先使用 Linux 分群配置档案，没有匹配时使用 Linux 页面的全局回退。多台 Windows 电脑则分别运行插件、使用各自生成的持久 `client_id`
-连接同一个网页，在后台 WebSocket 设置中把最大执行端数量调到不小于在线电脑数。
-
-Windows 网页同步会复用 HTTPS keep-alive 连接，配置保存后的唤醒请求不再重复建立 DNS、TCP 和 TLS
-连接。在分群“游戏服务器”卡片中保存档案后，等待 Windows 插件完成一次配置同步，再填写档案 ID
-并点击“检测 Windows 插件 WebSocket 连接”。网页只通过已认证控制 WebSocket 发起检测请求，插件
-WebSocket 主机、端口和 API Key 由对应群的 Windows 执行端使用；Windows 只发送认证握手，不执行游戏指令。成功或失败结果会回到网页，失败时优先根据安全错误代码检查 Windows CMD 中的连接日志、插件端口、防火墙和 API Key。
+Windows 插件定期通过 HTTPS 拉取分群配置。Linux 的 JOKER_WEB_SYNC_TOKEN 应与 Windows 的 web_sync.sync_token 一致。
 
 ## 已有功能
-
-## 游戏连接操作
-
-后台管理员在“游戏 WebSocket”页面配置 im3 Socket.IO 的 `server_url/socketio_path/bot_type`，以及默认游戏插件的完整 `ws(s)://主机:端口/ws?apiKey=...` 链接。网页会自动管理 Linux-Windows 内部入口，保存后点击检测，再等待 Windows 执行端在线。后台配置的是网站和执行端入口，不代替用户卡密。
-
-用户端不填写 WebSocket 地址、`apiKey` 或同步令牌。主人生成的 `JG...` 游戏卡密只用于用户游戏心跳授权；用户在群详情页先输入 JG 卡，再输入小程序/WebSocket 网站发放的实际卡密（例如网站提供的 32 位十六进制卡），网页会向后台配置的网站提交 `join_room`，并要求明确的授权字段。当前公开 im3 只返回普通入房回执而不返回独立卡密授权结果，因此用户卡验证会失败且不会保存；要区分两个合法格式的卡密是否有效，必须由 im3 服务端返回允许/拒绝字段。
 
 - 邮箱验证码注册、邮箱找回密码、账号密码登录、退出和修改密码
 - 后台可配置任意标准 SMTP 邮箱（QQ、163、Gmail、Outlook 等），并发送测试邮件
@@ -68,7 +57,6 @@ WebSocket 主机、端口和 API Key 由对应群的 Windows 执行端使用；W
 - 网页数据库（MySQL/SQLite）配置快照与操作审计
 - 分群娱乐支持自定义点歌候选等待选歌时间（10-3600 秒）
 - 管理员后台统一配置音乐平台 Cookie、音乐名片签名网站和可选凭据；Cookie 与签名凭据加密保存并只随认证心跳传给 Windows，用户端只选择音乐平台和验证对应卡密
-- 在目标分群的“服务器与数据库”中独立保存 FTP/FTPS 连接，再让服务器档案选择连接并浏览或选择 SQLite 数据库文件；管理员不提供公共连接表单
 - CSRF 防护、签名会话、scrypt 密码哈希和登录频率限制
 - 浏览器登录 Cookie 有效期可由 `JOKER_WEB_SESSION_MAX_AGE` 设置（300 秒至 30 天），也可在管理员后台“安全设置”中持久化调整；管理员和客户分别使用 `joker_admin_session`、`joker_user_session`，登录状态互不覆盖
 - 独立管理员后台：用户、角色、账号状态、密码、分群、日志和全局配置管理
@@ -82,27 +70,6 @@ WebSocket 主机、端口和 API Key 由对应群的 Windows 执行端使用；W
 - 远程模式下网页先保存待同步版本，本地机器人拉取并合并到对应群配置；本地运行数据不会被网页覆盖。
 - 同一账号可以管理多个自己的群；同一个群不能同时归属不同客户账号。
 - 客户之间不能查看群列表、功能配置、定时任务、回复内容或操作日志。
-
-## 外部业务连接（FTP 与数据库）
-
-客户登录后进入目标分群的“服务器与数据库”，先维护独立 FTP 连接，再由服务器档案选择其中一条连接并配置数据库文件。一个群可保存多条 FTP 和多套服务器档案；保存并绑定后，页面只浏览当前服务器所选 FTP 的受限目录：
-
-- FTP/FTPS：服务器 IP 或域名、端口（默认 `21`）、账号、密码、远程目录、TLS 和主动/被动模式。
-- SQLite：从 FTP 目录选择 `.db`、`.sqlite` 或 `.sqlite3` 文件，也可以手动填写路径；“自动选择”只查找 `beijixiong.db`，不会猜测其他文件。SQLiteStudio 是打开 SQLite 文件的桌面工具，不是数据库连接类型。
-- 旧版本保存的 MySQL 连接记录只保留兼容读取；新页面不再要求填写独立数据库服务器，统一从 FTP 选择 SQLite 文件。
-
-这不是网页配置中心自己的数据库。网页主数据库仍由 `JOKER_WEB_DATABASE_URL` 和
-`.env` 中的设置决定；外部业务连接只保存到 `portal_settings` 的
-`external_integrations:user:<用户ID>` 配置项的 `ftp_connections[群号][FTP连接ID]` 与 `profiles[群号][服务器档案ID]` 下；服务器档案只保存 FTP 连接引用与数据库文件选择，后续业务只读取当前群选中的档案。群与群之间即使使用相同 ID 也完全隔离；旧版顶层 FTP/数据库记录不会再被任何分群继承或同步。启用某一连接时必须填写完整参数，
-端口必须在 `1-65535` 范围内，数据库名称只允许字母、数字、下划线、点和短横线；FTP 路径不允许 `..` 穿越。
-
-保存时密码会使用 `JOKER_WEB_SESSION_SECRET` 派生的 Fernet 密钥加密，模板、JSON 响应、
-审计日志和 Windows 同步数据都不会返回明文；密码输入框留空表示保留已经保存的密码。
-如果更换 `JOKER_WEB_SESSION_SECRET`，旧密码将无法解密，需要在此页面重新填写并保存。
-页面提供“测试 FTP”“测试数据库”和“测试全部”按钮，测试使用独立线程、短连接和 10 秒网络超时，
-不会长期占用网页进程的连接池。SQLite 测试只下载不超过 256 MB 的临时副本并在测试后删除，
-不会把数据库文件保存到网页主数据库。MySQL 启用前请确认服务器允许网页主机访问对应端口，
-且数据库账号具有所需权限。
 
 ## 1. 准备 MySQL
 
@@ -140,14 +107,6 @@ Copy-Item web_client/.env.example web_client/.env
 - `JOKER_WEB_DATA_MODE=remote`
 - `JOKER_WEB_SYNC_TOKEN`
 - `JOKER_WEB_ADMIN_PATH`（可选，默认 `/admin`；例如 `/control-panel`）
-- `SCUM_RELAY_KEY`（中转站 `.env` 中 `RELAY_API_KEY` 的值）
-
-`SCUM_RELAY_URL` 默认为 `https://ba.yooyun.top`。SCUM 服务器搜索和 ID 详情
-只使用该中转站；`SCUM_RELAY_KEY` 只保存在 Linux 的 `web_client/.env`，不要写入
-Windows 插件设置、网页前端或群配置。只开放关键词搜索和服务器 ID 详情查询，旧版 IP、
-无关键词排行和资讯操作已从查询接口移除，不会切换到其他数据源。SCUM 关键词与在线查询
-命令可在网页的分群设置中分别配置。
-
 两个密钥应使用不同的随机值，可分别生成：
 
 ```powershell
@@ -218,7 +177,7 @@ python -m web_client
 ## 生产部署注意
 
 - 在 Nginx、Caddy 等 HTTPS 反向代理之后运行，并将 `JOKER_WEB_SECURE_COOKIES=true`。
-- 生产服务保持 `JOKER_WEB_HOST=127.0.0.1`；反向代理需保留 `Host`、`X-Forwarded-Host` 和 HTTPS 协议头，不能将网页直接公开在 `8765`。Linux 安装会自动写入 `JOKER_WEB_PUBLIC_ORIGIN=https://你的域名`，仅在 CDN 丢失转发头时供 Windows 游戏 WebSocket 同步地址回退使用，无需在网页或 Windows 手工填写。宝塔/EdgeOne 的完整 Nginx 与 525 排查步骤见 [`deploy/linux/README.md`](../deploy/linux/README.md)。
+- 生产服务保持 `JOKER_WEB_HOST=127.0.0.1`；反向代理需保留 `Host`、`X-Forwarded-Host` 和 HTTPS 协议头，不能将网页直接公开在 `8765`。Linux 安装会自动写入 `JOKER_WEB_PUBLIC_ORIGIN=https://你的域名`。宝塔/EdgeOne 的完整 Nginx 与 525 排查步骤见 [`deploy/linux/README.md`](../deploy/linux/README.md)。
 - 远程模式不上传 `plugin_data`，网页只通过带 Bearer 令牌的 HTTPS 同步 API 接收脱敏投影。
 - 不要把 `web_client/.env` 提交到 Git 或发送给客户。
 - 只向外开放 HTTPS 端口，不要把 MySQL 端口暴露到公网。

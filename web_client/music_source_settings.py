@@ -11,7 +11,7 @@ import httpx
 
 from .models import PortalSetting
 from .settings import Settings
-from .websocket_settings import _decrypt_token, _encrypt_token, _read_settings_fallback
+from .portal_secrets import _decrypt_token, _encrypt_token, _read_settings_fallback
 
 
 MUSIC_SOURCE_SERVICES_SETTING_KEY = "music_source_services"

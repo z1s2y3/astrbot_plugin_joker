@@ -3,60 +3,33 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
-from copy import deepcopy
-import json
 import hashlib
 import hmac
+import json
 import logging
-import math
 import re
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from time import perf_counter, sleep, time as unix_time
+from time import perf_counter, sleep
+from time import time as unix_time
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Request, WebSocket
+from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from .database import get_db, get_session_factory, init_database
-from .feature_schema import FEATURE_BY_KEY, display_value, parse_field_value
-from .global_config import (
-    GENERAL_FIELDS,
-    get_general_values,
-    get_global_feature_values,
-    load_global_config,
-    sync_global_to_groups,
-    update_general_values,
-    update_global_feature_values,
-)
-from .models import (
-    AuditLog,
-    GameAuthorization,
-    GroupAccess,
-    GroupClientSync,
-    GroupConfigSnapshot,
-    LoginAttempt,
-    PortalDatabaseSnapshot,
-    PortalFeedback,
-    User,
-    utcnow,
-)
 from . import remote_store, reply_asset_service, theme_service
-from .cookie_service import (
-    format_session_max_age,
-    get_session_max_age,
-    save_session_max_age,
-)
+from .ai_secrets import redact_ai_settings
 from .console_service import (
     DEFAULT_CONSOLE_KEYWORDS,
     get_console_settings,
@@ -64,63 +37,16 @@ from .console_service import (
     save_console_settings,
     user_can_view_console,
 )
-from .security import (
-    card_pepper_proof,
-    game_card_fingerprint,
-    ensure_csrf_token,
-    hash_password,
-    normalize_username,
-    normalize_game_card,
-    validate_root_relative_redirect,
-    valid_csrf,
-    validate_email,
-    validate_group_id,
-    validate_password,
-    validate_username,
-    verify_password,
+from .cookie_service import (
+    format_session_max_age,
+    get_session_max_age,
+    save_session_max_age,
 )
-from .services import (
-    PortalError,
-    add_audit_log,
-    add_auto_reply,
-    add_group_sub_admin,
-    add_timed_task,
-    add_user_reply,
-    apply_lottery_award_action,
-    apply_lottery_campaign_action,
-    apply_signin_profile_action,
-    apply_game_server_profile_action,
-    apply_feature_values,
-    reset_game_configuration,
-    authorization_state,
-    can_remove_admin,
-    claim_activated_card,
-    clone_group_config,
-    delete_auto_reply,
-    delete_group_sub_admin,
-    delete_unused_license_key,
-    delete_timed_task,
-    delete_user_reply,
-    get_group_view,
-    get_group_member_directory,
-    get_group_display_name,
-    get_feature_values,
-    get_admin_license_overview,
-    get_group_game_status,
-    get_user_group,
-    group_config_module,
-    generate_admin_license_keys,
-    known_group_ids,
-    list_admin_groups,
-    list_user_groups,
-    set_power,
-    toggle_timed_task,
-    update_timed_task,
-    upsert_snapshot,
-    remote_data_mode,
-    _safe_sync_state,
-    _normalize_runtime_panels,
-    user_has_login_entitlement,
+from .database import get_db, get_session_factory, init_database
+from .database_archive import (
+    ensure_existing_archived,
+    list_database_archives,
+    read_database_archive,
 )
 from .email_service import (
     VerificationCodeError,
@@ -131,16 +57,33 @@ from .email_service import (
     request_password_reset_code,
     request_registration_code,
     save_email_config,
-    send_test_email,
     send_feedback_notification,
+    send_test_email,
+)
+from .execution_control import (
+    execution_control_for_client,
+    get_execution_client_last_seen,
+    get_execution_client_liveness_map,
+    get_execution_control,
+    list_execution_clients,
+    record_execution_client,
+    save_execution_control,
+)
+from .feature_schema import FEATURE_BY_KEY, display_value, parse_field_value
+from .global_config import (
+    GENERAL_FIELDS,
+    get_general_values,
+    get_global_feature_values,
+    load_global_config,
+    sync_global_to_groups,
+    update_general_values,
+    update_global_feature_values,
 )
 from .integration_service import (
     browse_ftp_directory,
     delete_ftp_connection,
     delete_integration_profile,
     fetch_validated_ftp_database,
-    validate_ftp_database_steam_id,
-    rename_ftp_database_member,
     find_default_ftp_database,
     get_active_integration_profile,
     get_ftp_connection_view,
@@ -150,52 +93,33 @@ from .integration_service import (
     list_ftp_connections,
     list_integration_profiles,
     migrate_legacy_group_ftp_connections,
+    mutate_ftp_database_signin,
     normalize_integration_profile_id,
-    upload_validated_ftp_database,
+    rename_ftp_database_member,
+    rename_integration_profile,
+    reset_ftp_database_signin,
+    save_database_snapshot,
     save_ftp_connection,
     save_ftp_database_selection,
-    save_database_snapshot,
-    mutate_ftp_database_signin,
-    reset_ftp_database_signin,
     save_server_database_binding,
-    rename_integration_profile,
     set_active_integration_profile,
     set_integration_profile_enabled,
     test_integration_connection,
+    upload_validated_ftp_database,
     validate_ftp_database_file,
+    validate_ftp_database_steam_id,
 )
-from .runner_interface import get_runner_deployment, set_linux_migration_prepared
-from .execution_control import (
-    execution_control_for_client,
-    get_execution_client_last_seen,
-    get_execution_control,
-    list_execution_clients,
-    record_execution_client,
-    save_execution_control,
-)
-from .scum_query_service import LinuxScumQueryService
-from .websocket_api import (
-    GAME_WS_CLOSE_FORBIDDEN,
-    GameWebSocketError,
-    GameWebSocketHub,
-    serve_game_websocket,
-)
-from .control_websocket import (
-    CONTROL_WS_CLOSE_FORBIDDEN,
-    PortalControlHub,
-    serve_portal_control_websocket,
-)
-from .websocket_settings import (
-    game_websocket_user_view,
-    game_websocket_runtime_enabled,
-    get_game_websocket_settings,
-    probe_game_websocket_connection,
-    save_game_websocket_settings,
-)
-from .im3_socketio import (
-    get_im3_socketio_settings,
-    save_im3_socketio_settings,
-    test_im3_socketio_connection,
+from .models import (
+    AuditLog,
+    GameAuthorization,
+    GroupAccess,
+    GroupConfigSnapshot,
+    LoginAttempt,
+    PortalDatabaseArchive,
+    PortalDatabaseSnapshot,
+    PortalFeedback,
+    User,
+    utcnow,
 )
 from .music_source_settings import (
     MUSIC_CARD_DEFAULT_SIGN_URL,
@@ -204,8 +128,24 @@ from .music_source_settings import (
     test_music_card_signer,
     test_soda_music_source,
 )
+from .pagination import DEFAULT_PAGE_SIZE, pagination_metadata, parse_page
 from .release_service import get_installed_release_info
-from .update_log import get_update_log
+from .runner_interface import get_runner_deployment, set_linux_migration_prepared
+from .security import (
+    card_pepper_proof,
+    ensure_csrf_token,
+    game_card_fingerprint,
+    hash_password,
+    normalize_game_card,
+    normalize_username,
+    valid_csrf,
+    validate_email,
+    validate_group_id,
+    validate_password,
+    validate_root_relative_redirect,
+    validate_username,
+    verify_password,
+)
 from .self_update import (
     MAX_UPDATE_REQUEST_BYTES,
     UpdateError,
@@ -215,15 +155,60 @@ from .self_update import (
     get_update_status,
     queue_staged_update,
     stage_update_package,
+    stage_online_update,
 )
-from .pagination import DEFAULT_PAGE_SIZE, pagination_metadata, parse_page
-from .settings import Settings
+from .services import (
+    PortalError,
+    _normalize_runtime_panels,
+    _safe_sync_state,
+    add_audit_log,
+    add_auto_reply,
+    add_group_sub_admin,
+    add_timed_task,
+    add_user_reply,
+    apply_feature_values,
+    apply_lottery_award_action,
+    apply_lottery_campaign_action,
+    apply_signin_profile_action,
+    authorization_state,
+    can_remove_admin,
+    claim_activated_card,
+    clone_group_config,
+    delete_auto_reply,
+    delete_group_sub_admin,
+    delete_timed_task,
+    delete_unused_license_key,
+    delete_user_reply,
+    generate_admin_license_keys,
+    get_admin_license_overview,
+    get_feature_values,
+    get_group_member_directory,
+    get_group_view,
+    get_user_group,
+    group_config_module,
+    known_group_ids,
+    list_admin_groups,
+    list_user_groups,
+    remote_data_mode,
+    set_power,
+    toggle_timed_task,
+    update_timed_task,
+    upsert_snapshot,
+    user_has_login_entitlement,
+)
 from .session_middleware import PortalSessionMiddleware
-
+from .settings import Settings
+from .update_log import get_update_log
 
 BASE_DIR = Path(__file__).resolve().parent
 logger = logging.getLogger(__name__)
 SLOW_REQUEST_LOG_MS = 1500
+SYNC_STATUS_PUBLIC_FIELDS = (
+    "online", "pending", "status", "connection_state", "badge", "text", "display_text",
+    "detail", "revision", "applied_revision", "last_seen_text", "saved_at", "saved_by",
+    "refresh_requested", "refresh_stalled", "refresh_age_seconds", "online_client_count",
+    "online_pending_count", "offline_pending_count", "all_applied_revision",
+)
 
 # A Windows heartbeat and a browser save can legitimately touch the same
 # snapshot row at the same time. Retry only database errors known to be
@@ -294,78 +279,6 @@ def _public_request_origin(request: Request) -> str:
     return configured or fallback
 
 
-def _websocket_endpoint_url(request: Request, websocket_settings: dict) -> str:
-    """Build the public WS address shown in the admin form."""
-    configured = str(websocket_settings.get("portal_url", "") or "").strip().rstrip("/")
-    if not configured:
-        configured = _public_request_origin(request)
-    parsed = urlsplit(configured)
-    scheme = {"https": "wss", "http": "ws"}.get(parsed.scheme.lower(), "ws")
-    path = str(websocket_settings.get("endpoint_path", "/api/sync/v1/ws"))
-    return f"{scheme}://{parsed.netloc}{path}"
-
-
-async def _test_admin_game_executor(app: FastAPI, websocket_settings: dict) -> dict:
-    """Test the configured SCUM plugin through an online Windows worker."""
-
-    executor = websocket_settings.get("game_executor", {})
-    if not isinstance(executor, dict) or not executor.get("enabled"):
-        return {
-            "success": False,
-            "code": "executor_unavailable",
-            "message": "默认游戏插件连接未启用。请先打开该开关。",
-        }
-    if not executor.get("api_key"):
-        return {
-            "success": False,
-            "code": "plugin_websocket_key_missing",
-            "message": (
-                "默认游戏插件链接未配置。请填写开发文档格式 "
-                "ws(s)://主机:端口/ws?apiKey=..."
-            ),
-        }
-    connections = await app.state.game_ws.status()
-    if not connections:
-        return {
-            "success": False,
-            "code": "windows_executor_offline",
-            "message": (
-                "没有在线 Windows 执行端。请先确认网页同步令牌与 "
-                "JOKER_WEB_SYNC_TOKEN 配对，并等待 Windows 完成同步。"
-            ),
-        }
-    connection = next(
-        (
-            item
-            for item in connections
-            if "test_game_connection" in item.get("capabilities", [])
-            or "game.test_game_connection" in item.get("capabilities", [])
-        ),
-        connections[0],
-    )
-    try:
-        result = await app.state.game_ws.call(
-            connection["client_id"],
-            "test_game_connection",
-            {"group_id": "", "profile_id": "global"},
-            timeout=websocket_settings.get("call_timeout", 20.0),
-        )
-    except GameWebSocketError as exc:
-        return {"success": False, "code": exc.code, "message": exc.detail}
-    if not isinstance(result, dict):
-        return {
-            "success": False,
-            "code": "invalid_executor_response",
-            "message": "Windows 未返回有效的 /ping 检测结果。",
-        }
-    if result.get("success"):
-        result.setdefault(
-            "message",
-            "Windows 已通过开发文档规定的 GET /ping，实际游戏插件连接正常。",
-        )
-    return result
-
-
 def _update_status_with_installed_release() -> dict:
     """Combine root-worker progress with the code version serving this request."""
 
@@ -374,38 +287,6 @@ def _update_status_with_installed_release() -> dict:
     return status
 
 
-def _run_saved_integration_test(
-    target: str,
-    owner_id: int | None,
-    portal_settings: Settings,
-    group_id: str | None = None,
-    profile_id: str | None = None,
-) -> str:
-    """Run an external connection test with a thread-local DB session.
-
-    FTP/MySQL handshakes can take several seconds.  A session created for the
-    browser request must not be used from the worker thread, otherwise a slow
-    test can corrupt the request transaction or make the next save appear to
-    time out.
-    """
-
-    session = get_session_factory()()
-    try:
-        try:
-            return test_integration_connection(
-                session,
-                portal_settings,
-                target,
-                owner_id,
-                group_id=group_id,
-                profile_id=profile_id,
-            )
-        except SQLAlchemyError as exc:
-            # The external connection test must not turn a temporary portal
-            # database pool failure into a blank 500 page.
-            raise PortalError("网页数据库暂时不可用，请稍后重试") from exc
-    finally:
-        session.close()
 
 
 def _run_saved_ftp_browse(
@@ -435,289 +316,14 @@ def _run_saved_ftp_browse(
         session.close()
 
 
-def _run_auto_select_ftp_database(
-    owner_id: int,
-    portal_settings: Settings,
-    group_id: str | None = None,
-    profile_id: str | None = None,
-) -> str | None:
-    """Search for the conventional SQLite file without blocking the request."""
-
-    session = get_session_factory()()
-    try:
-        config = get_saved_ftp_connection_config(
-            session,
-            portal_settings,
-            owner_id,
-            group_id=group_id,
-            profile_id=profile_id,
-        )
-        return find_default_ftp_database(config)
-    except SQLAlchemyError as exc:
-        raise PortalError("网页数据库暂时不可用，请稍后重试") from exc
-    finally:
-        session.close()
 
 
-def _run_validate_saved_ftp_database(
-    owner_id: int,
-    path: str,
-    portal_settings: Settings,
-    group_id: str | None = None,
-    profile_id: str | None = None,
-    *,
-    include_snapshot: bool = False,
-) -> str | tuple[str, bytes]:
-    """Validate a selected FTP file in a worker-owned database session."""
-
-    session = get_session_factory()()
-    try:
-        config = get_saved_ftp_connection_config(
-            session,
-            portal_settings,
-            owner_id,
-            group_id=group_id,
-            profile_id=profile_id,
-        )
-        if include_snapshot:
-            return fetch_validated_ftp_database(
-                config,
-                path,
-                group_id=group_id,
-                profile_id=profile_id,
-            )
-        return validate_ftp_database_file(
-            config, path, group_id=group_id, profile_id=profile_id
-        )
-    except SQLAlchemyError as exc:
-        raise PortalError("网页数据库暂时不可用，请稍后重试") from exc
-    finally:
-        session.close()
 
 
-def _sync_group_integration_profile(
-    db: Session,
-    group_id: str,
-    owner_id: int,
-    updated_by: int | None = None,
-) -> dict:
-    """Project the selected group database profiles to Windows safely.
-
-    The portal keeps FTP/database credentials in ``PortalSetting``.  Windows
-    receives only the allow-listed ``features.stats`` descriptors and a local
-    relative path, allowing the existing SteamID validator to read the local
-    SQLite file without another portal/FTP request.
-    """
-
-    projection = get_windows_database_profile_projection(db, owner_id, group_id)
-
-    def update_features(existing):
-        features = deepcopy(existing) if isinstance(existing, dict) else {}
-        stats = features.get("stats")
-        stats = deepcopy(stats) if isinstance(stats, dict) else {}
-        stats.update(
-            {
-                "database_profile": str(projection.get("database_profile", "") or ""),
-                "database_path": str(projection.get("database_path", "") or ""),
-                "database_profiles": deepcopy(
-                    projection.get("database_profiles", [])
-                ),
-            }
-        )
-        features["stats"] = stats
-        # Keep the active SCUM server metadata in the Windows projection too.
-        # Only identifiers and enabled flags are copied; FTP credentials and
-        # remote paths remain in the portal-side integration store.  Clear a
-        # previous projection when the last profile is removed so a deleted
-        # server cannot remain queryable on Windows.
-        scum = features.get("scum")
-        scum = deepcopy(scum) if isinstance(scum, dict) else {}
-        managed = bool(projection.get("integration_managed"))
-        had_projection = any(
-            key in scum
-            for key in (
-                "integration_managed",
-                "integration_profile",
-                "server_id",
-                "server_profiles",
-            )
-        )
-        if managed:
-            scum.update(
-                {
-                    "integration_managed": True,
-                    "server_id": str(projection.get("server_id", "") or ""),
-                    "server_profiles": deepcopy(
-                        projection.get("server_profiles", [])
-                    ),
-                    "integration_profile": str(
-                        projection.get("database_profile", "") or ""
-                    ),
-                }
-            )
-            features["scum"] = scum
-        elif had_projection:
-            for key in (
-                "integration_managed",
-                "integration_profile",
-                "server_id",
-                "server_profiles",
-            ):
-                scum.pop(key, None)
-            features["scum"] = scum
-        return features
-
-    if remote_data_mode():
-        if db is None:
-            raise PortalError("网页数据库暂时不可用，请稍后重试")
-
-        def mutate(config):
-            config["features"] = update_features(config.get("features"))
-            return config
-
-        return remote_store.mutate_web_config(db, group_id, updated_by, mutate)
-
-    # Local mode is used by the Windows-side embedded portal and tests.  The
-    # group-config module performs one atomic JSON write and wakes the normal
-    # outbound sync loop exactly once.
-    return group_config_module().batch_update_group_data(
-        group_id, [("features", update_features)]
-    )
 
 
-def _mutate_database_signin_in_worker(
-    settings: Settings,
-    owner_id: int,
-    group_id: str,
-    profile_id: str,
-    *,
-    steam_id: str,
-    reward: int,
-    player_name: str,
-    sign_date: str,
-    currency_column: str,
-    period_mode: str,
-    reward_config: dict,
-) -> dict:
-    """Run a sign-in transaction with a portal Session owned by this worker."""
-
-    worker_db = get_session_factory()()
-    try:
-        result = mutate_ftp_database_signin(
-            worker_db, settings, owner_id, group_id, profile_id,
-            steam_id=steam_id, reward=reward, player_name=player_name,
-            sign_date=sign_date, currency_column=currency_column,
-            period_mode=period_mode, reward_config=reward_config,
-        )
-        if isinstance(result, dict) and result.get("success") is True:
-            # Commit the authoritative FTP mutation and snapshot first. The
-            # Windows projection is ancillary; a projection failure must not
-            # turn an already completed sign-in into a reported database
-            # failure (or cause a second reward attempt to conflict).
-            worker_db.commit()
-            try:
-                _sync_group_integration_profile(worker_db, group_id, owner_id, owner_id)
-                worker_db.commit()
-            except Exception as projection_exc:
-                worker_db.rollback()
-                logger.warning(
-                    "Database mutation projection refresh failed group=%s profile=%s error=%s",
-                    group_id,
-                    profile_id,
-                    type(projection_exc).__name__,
-                )
-        else:
-            worker_db.rollback()
-        return result if isinstance(result, dict) else {
-            "success": False,
-            "code": "database_mutation_failed",
-            "message": "服务器数据库事务未返回有效结果。",
-        }
-    except Exception as exc:
-        worker_db.rollback()
-        if isinstance(exc, PortalError):
-            message = str(exc) or "服务器数据库事务失败。"
-        elif isinstance(exc, SQLAlchemyError):
-            message = "网页数据库事务失败，请检查服务器数据库配置。"
-        else:
-            message = "服务器数据库事务失败，请检查 FTP 数据库权限、路径和 SQLite 文件。"
-        logger.exception(
-            "Database mutation worker failed group=%s profile=%s",
-            group_id,
-            profile_id,
-        )
-        return {
-            "success": False,
-            "code": "database_mutation_failed",
-            "message": message,
-            "detail": type(exc).__name__,
-        }
-    finally:
-        worker_db.close()
 
 
-def _reset_database_signin_in_worker(
-    settings: Settings,
-    owner_id: int,
-    group_id: str,
-    profile_id: str,
-    *,
-    steam_id: str,
-    sign_date: str,
-    reward: int | None,
-    remove_reward: bool,
-    currency_column: str,
-) -> dict:
-    """Run a sign-in reset with a portal Session owned by this worker."""
-
-    worker_db = get_session_factory()()
-    try:
-        result = reset_ftp_database_signin(
-            worker_db, settings, owner_id, group_id, profile_id,
-            steam_id=steam_id, sign_date=sign_date, reward=reward,
-            remove_reward=remove_reward, currency_column=currency_column,
-        )
-        if isinstance(result, dict) and result.get("success") is True:
-            worker_db.commit()
-            try:
-                _sync_group_integration_profile(worker_db, group_id, owner_id, owner_id)
-                worker_db.commit()
-            except Exception as projection_exc:
-                worker_db.rollback()
-                logger.warning(
-                    "Database reset projection refresh failed group=%s profile=%s error=%s",
-                    group_id,
-                    profile_id,
-                    type(projection_exc).__name__,
-                )
-        else:
-            worker_db.rollback()
-        return result if isinstance(result, dict) else {
-            "success": False,
-            "code": "database_mutation_failed",
-            "message": "服务器数据库重置未返回有效结果。",
-        }
-    except Exception as exc:
-        worker_db.rollback()
-        if isinstance(exc, PortalError):
-            message = str(exc) or "服务器数据库重置失败。"
-        elif isinstance(exc, SQLAlchemyError):
-            message = "网页数据库事务失败，请检查服务器数据库配置。"
-        else:
-            message = "服务器数据库重置失败，请检查 FTP 数据库权限、路径和 SQLite 文件。"
-        logger.exception(
-            "Database reset worker failed group=%s profile=%s",
-            group_id,
-            profile_id,
-        )
-        return {
-            "success": False,
-            "code": "database_mutation_failed",
-            "message": message,
-            "detail": type(exc).__name__,
-        }
-    finally:
-        worker_db.close()
 
 # Keep administrator and customer sessions in separate browser cookies.  The
 # signed payload format and expiry policy remain shared, but logging into one
@@ -803,9 +409,7 @@ def _process_sync_exchange(
         auth_source_complete = bool(authoritative_group_ids)
     config_source_complete = bool(config_source_complete)
     auth_source_complete = bool(auth_source_complete)
-    if game_auth_source_complete is None:
-        game_auth_source_complete = bool(authoritative_group_ids or groups or known_group_ids)
-    game_auth_source_complete = bool(game_auth_source_complete)
+    game_auth_source_complete = False
     # A missing/corrupt config source cannot fulfill a web configuration
     # request.  Keep that exchange heartbeat-only.  An auth-only degradation
     # is handled by ``remote_store.apply_bot_exchange`` as a config-only
@@ -860,7 +464,7 @@ def _process_sync_exchange(
                 "game_auth_source_complete": game_auth_source_complete,
                 "sync_scope_complete": bool(sync_scope_complete),
             }
-        exchange_result = remote_store.apply_bot_exchange(
+        changes = remote_store.apply_bot_exchange(
             db,
             client_id,
             groups,
@@ -872,13 +476,7 @@ def _process_sync_exchange(
             sync_scope_complete=sync_scope_complete,
             game_auth_source_complete=game_auth_source_complete,
             local_group_ids=local_group_ids,
-            return_config_notifications=True,
         )
-        if isinstance(exchange_result, tuple):
-            changes, config_notifications = exchange_result
-        else:
-            changes = exchange_result
-            config_notifications = []
         # Resolve the web-account scope before accepting failure reports too;
         # an older Windows process must not mark an unbound snapshot as a web
         # configuration failure after scoped sync has been enabled.
@@ -989,7 +587,6 @@ def _process_sync_exchange(
         refresh_group_ids = [
             group_id for group_id in refresh_group_ids if group_id in bound_group_id_set
         ]
-        portal_game_settings = get_game_websocket_settings(db, portal_settings)
         response = {
             "status": "ok",
             # The Windows execution client has no separate portal URL field
@@ -1016,42 +613,6 @@ def _process_sync_exchange(
                 "messages_enabled": console_settings["messages_enabled"],
             },
             "runner": get_runner_deployment(db),
-            # Linux owns the optional global game fallback.  It is returned
-            # only through this authenticated outbound exchange; Windows
-            # persists it locally and remains the execution-only endpoint.
-            "game_websocket_enabled": bool(
-                portal_game_settings.get("game_websocket_enabled", False)
-            ),
-            "game_websocket_endpoint_path": str(
-                # The legacy /api/game/v1/ws alias remains served for old
-                # workers, but every successful HTTPS sync moves Windows to
-                # this single canonical route.
-                "/api/sync/v1/ws"
-            ),
-            # This token is deliberately distinct from JOKER_WEB_SYNC_TOKEN.
-            # It is encrypted at rest and returned only through this already
-            # authenticated HTTPS exchange to the Windows execution client.
-            "game_websocket_token": str(
-                portal_game_settings.get("game_websocket_token", "") or ""
-            ),
-            "game_executor": dict(portal_game_settings.get("game_executor", {})),
-            # This is the documented im3 Socket.IO bus.  It is returned only
-            # to the authenticated Windows sync client; the group page gets a
-            # redacted status view and never sees the room key.
-            "im3_socketio": {
-                key: value
-                for key, value in get_im3_socketio_settings(
-                    db, portal_settings, include_secrets=True
-                ).items()
-                if key in {"enabled", "server_url", "socketio_path", "bot_type", "key"}
-            },
-            # These are user-entered mini-program/WebSocket cards.  They are
-            # returned only to the authenticated Windows worker so the plugin
-            # can connect with the same credential that the user just proved;
-            # browsers and audit logs receive only the masked status.
-            "user_websocket_keys": remote_store.get_group_websocket_access_keys(
-                db, bound_group_ids, portal_settings, client_id=client_id
-            ),
             # Source-service credentials remain Linux-admin only. This
             # authenticated Windows heartbeat is the sole route that carries
             # music source and card-signer settings to the execution client.
@@ -1066,7 +627,6 @@ def _process_sync_exchange(
             "execution_control": execution_control,
             # Internal post-commit work consumed by the API route. It never
             # reaches Windows or browser clients.
-            "_config_notifications": config_notifications,
         }
         db.commit()
         return response
@@ -1118,26 +678,7 @@ def _process_sync_heartbeat_details(
     try:
         remote_store.touch_client_liveness(db, client_id)
         db.commit()
-        if auth_source_complete:
-            for item in game_auth[:5000]:
-                if not isinstance(item, dict):
-                    continue
-                group_id = str(item.get("group_id", "") or "").strip()
-                if not remote_store.GROUP_ID_RE.fullmatch(group_id):
-                    continue
-                try:
-                    remote_store.apply_game_authorization_heartbeat(
-                        db, client_id, group_id, item.get("auth")
-                    )
-                    db.commit()
-                except Exception:
-                    db.rollback()
-                    logger.warning(
-                        "Windows 游戏授权心跳写入失败 client=%s group=%s",
-                        client_id,
-                        group_id,
-                        exc_info=True,
-                    )
+
     except Exception:
         db.rollback()
         logger.warning(
@@ -1327,12 +868,26 @@ def _process_message_cache_upload(
     }
 
 
+def _archive_group_databases(owner_id: int, group_id: str) -> None:
+    with get_session_factory()() as db:
+        try:
+            ensure_existing_archived(db, owner_id, group_id)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning(
+                "Game database archive backfill deferred group=%s",
+                group_id,
+                exc_info=True,
+            )
+
+
 def _process_group_refresh_request(
     group_id: str,
     user_id: int,
     ip_address: str = "",
     user_agent: str = "",
-) -> dict[str, int | bool]:
+) -> dict[str, Any]:
     """Persist one pull request in a short, isolated database transaction.
 
     The browser route is asynchronous because it has to parse a CSRF form, but
@@ -1348,9 +903,16 @@ def _process_group_refresh_request(
     db = get_session_factory()()
     try:
         snapshot = remote_store.get_snapshot(db, group_id, for_update=True)
-        if snapshot is not None and snapshot.refresh_requested:
+        targets = remote_store.group_sync_client_ids(db, group_id)
+        requested_at = getattr(snapshot, "refresh_requested_at", None)
+        if (
+            snapshot is not None
+            and snapshot.refresh_requested
+            and requested_at
+            and (utcnow() - requested_at).total_seconds() < 15
+        ):
             db.rollback()
-            return {"requested": 0, "already_pending": True}
+            return {"requested": 0, "already_pending": True, "client_ids": targets}
 
         requested = remote_store.request_group_refresh(db, [group_id])
         if requested:
@@ -1366,7 +928,11 @@ def _process_group_refresh_request(
                 )
             )
         db.commit()
-        return {"requested": int(requested), "already_pending": False}
+        return {
+            "requested": int(requested),
+            "already_pending": False,
+            "client_ids": targets,
+        }
     except IntegrityError:
         # Two browser tabs can request the first snapshot at the same time.
         # The unique group key lets one transaction win; turn the losing
@@ -1375,7 +941,11 @@ def _process_group_refresh_request(
         db.rollback()
         existing = remote_store.get_snapshot(db, group_id)
         if existing is not None and bool(existing.refresh_requested):
-            return {"requested": 0, "already_pending": True}
+            return {
+                "requested": 0,
+                "already_pending": True,
+                "client_ids": remote_store.group_sync_client_ids(db, group_id),
+            }
         raise
     except Exception:
         db.rollback()
@@ -1384,9 +954,7 @@ def _process_group_refresh_request(
         db.close()
 
 
-def _process_group_config_pull_request(
-    group_id: str, client_id: str
-) -> dict[str, Any]:
+def _process_group_config_pull_request(group_id: str, client_id: str) -> dict[str, Any]:
     db = get_session_factory()()
     try:
         result = remote_store.request_group_config_pull(db, group_id, client_id)
@@ -1413,7 +981,9 @@ def _static_asset_version() -> str:
     """
 
     digest = hashlib.sha256()
-    for asset_name in ("app.css", "app.js"):
+    for asset_name in (
+        "app.css", "app.js", "ai-settings.js", "bunker-calculator.js", "ai-sources.js", "form-validation.js", "workspace.css", "workspace.js", "workspace-icons.svg",
+    ):
         asset_path = BASE_DIR / "static" / asset_name
         digest.update(asset_name.encode("ascii"))
         try:
@@ -1427,6 +997,19 @@ def _static_asset_version() -> str:
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.globals["display_value"] = display_value
+try:
+    from ai_connections import resolve_connection
+    from ai_knowledge import SCUM_REFERENCES, custom_references
+    from ai_personas import PERSONA_PRESETS, validate_persona_settings
+    from ai_providers import API_PRESETS, api_identity, validate_model_name
+except ImportError:
+    from ..ai_connections import resolve_connection
+    from ..ai_knowledge import SCUM_REFERENCES, custom_references
+    from ..ai_personas import PERSONA_PRESETS, validate_persona_settings
+    from ..ai_providers import API_PRESETS, api_identity, validate_model_name
+templates.env.globals["ai_api_presets"] = API_PRESETS
+templates.env.globals["ai_persona_presets"] = PERSONA_PRESETS
+templates.env.globals["ai_game_references"] = SCUM_REFERENCES
 
 
 _CONSOLE_DISPLAY_TIMEZONE = timezone(timedelta(hours=8))
@@ -1521,8 +1104,8 @@ class SyncAuthenticationError(PermissionError):
     """Raised when a machine-to-machine portal request has no valid token."""
 
 
-class GameWebSocketAuthenticationError(PermissionError):
-    """Raised when a game-operation request has no valid entry token."""
+class SyncQueueBusy(RuntimeError):
+    """A bounded sync queue could not admit another database writer."""
 
 
 # The identity is persisted by the Windows plugin and is used to scope
@@ -1856,6 +1439,7 @@ def _group_edit_status(
                 get_execution_client_last_seen(
                     db, getattr(snapshot, "client_id", "")
                 ),
+                client_states=remote_store.list_sync_client_states(db, [str(group_id)]).get(str(group_id), []),
             )
         except Exception:
             try:
@@ -1926,42 +1510,6 @@ def _owned_group_or_redirect(
     return access
 
 
-def _queue_web_config_push(
-    request: Request,
-    group_id: str,
-    revision: int,
-    client_ids: set[str],
-) -> None:
-    """Wake online Windows workers after the new revision is committed."""
-
-    if not client_ids:
-        return
-    hub = getattr(request.app.state, "portal_control_ws", None)
-    notify = getattr(hub, "notify_config_changed", None)
-    if not callable(notify):
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(notify(client_ids, group_id, revision))
-
-    def _report_notification_failure(completed: asyncio.Task) -> None:
-        if completed.cancelled():
-            return
-        try:
-            completed.result()
-        except Exception:
-            logger.debug(
-                "网页配置实时通知失败 group=%s revision=%s",
-                group_id,
-                revision,
-                exc_info=True,
-            )
-
-    task.add_done_callback(_report_notification_failure)
-
-
 def _snapshot_and_log(
     request: Request,
     db: Session,
@@ -1972,7 +1520,6 @@ def _snapshot_and_log(
     changes: dict | None = None,
 ) -> None:
     logged_changes = dict(changes) if isinstance(changes, dict) else {}
-    config_push: tuple[int, set[str]] | None = None
     if not remote_data_mode():
         config = group_config_module().get_group_config(group_id)
         upsert_snapshot(db, group_id, config, user.id)
@@ -2002,15 +1549,8 @@ def _snapshot_and_log(
                 "saved_at": str(updated_at or ""),
                 "state": "pending",
             }
-            if revision > applied_revision:
-                config_push = (
-                    revision,
-                    remote_store.group_sync_client_ids(db, group_id),
-                )
     add_audit_log(db, user, group_id, action, summary, request, logged_changes)
     db.commit()
-    if config_push is not None:
-        _queue_web_config_push(request, group_id, *config_push)
 
 
 def _request_group_page_refresh_once(
@@ -2277,26 +1817,7 @@ def create_app() -> FastAPI:
             )
         finally:
             session_db.close()
-        websocket_db = get_session_factory()()
-        try:
-            websocket_settings = get_game_websocket_settings(websocket_db, settings)
-            im3_socketio_settings = get_im3_socketio_settings(
-                websocket_db, settings, include_secrets=False
-            )
-        finally:
-            websocket_db.close()
-        app.state.game_websocket_settings = websocket_settings
-        app.state.im3_socketio_settings = im3_socketio_settings
-        app.state.game_ws.max_clients = websocket_settings["max_clients"]
-        app.state.game_ws.call_timeout = websocket_settings["call_timeout"]
-        try:
-            yield
-        finally:
-            # Do not leave pending game calls/futures attached to a worker
-            # when Uvicorn is reloaded or the service is stopped gracefully.
-            await app.state.portal_control_ws.close()
-            await app.state.game_ws.close()
-            await app.state.scum_query.close()
+        yield
 
     app = FastAPI(
         title=settings.portal_name,
@@ -2305,57 +1826,13 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
-    # Optional low-latency command channel for Windows game operations.  The
-    # existing HTTPS sync loop remains authoritative for configuration; this
-    # in-memory hub only tracks currently connected workers and is recreated
-    # on process restart.
-    app.state.game_ws = GameWebSocketHub()
-    # The configuration control channel uses the same outbound-only network
-    # direction as HTTPS sync: Windows connects to Linux, and Linux only
-    # wakes an already connected worker after a web save.
-    app.state.portal_control_ws = PortalControlHub()
-    # SCUM provider traffic is executed from Linux. Windows only uses the
-    # authenticated sync endpoint below, which avoids its unreliable route to
-    # the external server APIs and keeps one short-lived query cache here.
-    app.state.scum_query = LinuxScumQueryService()
-    # Descriptive alias for integrations that do not use the short state key.
-    app.state.game_websocket_hub = app.state.game_ws
-    app.state.game_websocket_settings = {
-        "enabled": True,
-        "game_websocket_enabled": False,
-        "max_clients": app.state.game_ws.max_clients,
-        "call_timeout": app.state.game_ws.call_timeout,
-        "portal_url": "",
-        "endpoint_path": "/api/sync/v1/ws",
-        "game_websocket_token": "",
-        "game_websocket_token_configured": False,
-        "portal_sync_token_configured": bool(settings.sync_token),
-        # The portal sync token is never a fallback game credential.
-        "sync_token": "",
-        "token_configured": False,
-        "game_executor": {
-            "enabled": False,
-            "type": "plugin_websocket",
-            "host": "127.0.0.1",
-            "port": 28016,
-            "api_key": "",
-            "websocket_scheme": "ws",
-            "timeout_seconds": 10.0,
-        },
-        "game_executor_api_key_configured": False,
-        "game_executor_display_url": "",
-    }
-    app.state.im3_socketio_settings = {
-        "enabled": False,
-        "server_url": "https://im3.vipscum.cn",
-        "socketio_path": "/socket.io",
-        "bot_type": "bot_main",
-    }
     app.state.session_max_age = settings.session_max_age
     # Keep one lock per group instead of one global queue. Ten unrelated groups
     # can sync in parallel, while writes for the same group remain ordered.
     app.state.sync_group_locks = {}
     app.state.sync_group_locks_guard = asyncio.Lock()
+    app.state.sync_write_slots = asyncio.Semaphore(max(1, min(4, settings.database_pool_size // 2)))
+    app.state.update_upload_lock = asyncio.Lock()
     # Runtime panels are informational and can be refreshed in short batches.
     # Do not let several Windows heartbeats rebuild every group panel at once.
     app.state.runtime_summary_last_queued = {}
@@ -2414,6 +1891,8 @@ def create_app() -> FastAPI:
             # fixed multipart envelope around it.  Nginx uses the same 82 MiB
             # request ceiling in the shipped reverse-proxy example.
             size_limit = MAX_UPDATE_REQUEST_BYTES
+        elif request.method == "POST" and request.url.path.startswith("/api/sync/v1/database-snapshots/"):
+            size_limit = 256 * 1024 * 1024
         elif (
             request.method == "POST"
             and request.url.path in {"/user/appearance", "/admin/appearance"}
@@ -2441,6 +1920,19 @@ def create_app() -> FastAPI:
             response = admin_redirect
         elif content_length > size_limit:
             response = JSONResponse({"detail": "请求内容过大"}, status_code=413)
+        elif request.url.path == "/admin/update" and request.method == "POST":
+            if (
+                app.state.update_upload_lock.locked()
+                or get_update_status().get("state") in {"queued", "installing"}
+            ):
+                response = JSONResponse(
+                    {"detail": "已有更新任务，请等待完成后再上传。"},
+                    status_code=409,
+                    headers={"Retry-After": "5"},
+                )
+            else:
+                async with app.state.update_upload_lock:
+                    response = await call_next(request)
         else:
             response = await call_next(request)
         location = response.headers.get("location", "")
@@ -2538,16 +2030,11 @@ def create_app() -> FastAPI:
             status_code=401,
         )
 
-    @app.exception_handler(GameWebSocketAuthenticationError)
-    async def game_websocket_authentication_error_handler(
-        _request: Request, _exc: GameWebSocketAuthenticationError
-    ):
+    @app.exception_handler(SyncQueueBusy)
+    async def sync_queue_busy_handler(_request: Request, _exc: SyncQueueBusy):
         return JSONResponse(
-            {
-                "detail": "游戏 WebSocket 入口令牌无效，请核对后台生成的入口令牌。",
-                "code": "game_websocket_token_invalid",
-            },
-            status_code=401,
+            {"detail": "网页同步排队繁忙，稍后重试。", "code": "sync_storage_busy"},
+            status_code=503, headers={"Retry-After": "5"},
         )
 
     @app.exception_handler(SQLAlchemyError)
@@ -2646,11 +2133,15 @@ def create_app() -> FastAPI:
             ]
 
         acquired: list[asyncio.Lock] = []
-        queue_deadline = asyncio.get_running_loop().time() + 30.0
+        queue_deadline = asyncio.get_running_loop().time() + 5.0
+        slot_acquired = False
 
         def defer_lock_release(task: asyncio.Task) -> None:
+            nonlocal slot_acquired
             held_locks = tuple(acquired)
             acquired.clear()
+            release_slot = slot_acquired
+            slot_acquired = False
 
             async def release_after_completion() -> None:
                 try:
@@ -2661,6 +2152,8 @@ def create_app() -> FastAPI:
                     for lock in reversed(held_locks):
                         if lock.locked():
                             lock.release()
+                    if release_slot:
+                        app.state.sync_write_slots.release()
 
             asyncio.create_task(release_after_completion())
 
@@ -2670,9 +2163,20 @@ def create_app() -> FastAPI:
             for lock in locks:
                 remaining = queue_deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    raise asyncio.TimeoutError
-                await asyncio.wait_for(lock.acquire(), timeout=remaining)
+                    raise SyncQueueBusy
+                try:
+                    await asyncio.wait_for(lock.acquire(), timeout=remaining)
+                except asyncio.TimeoutError as exc:
+                    raise SyncQueueBusy from exc
                 acquired.append(lock)
+            remaining = queue_deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise SyncQueueBusy
+            try:
+                await asyncio.wait_for(app.state.sync_write_slots.acquire(), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                raise SyncQueueBusy from exc
+            slot_acquired = True
             task = asyncio.create_task(run_in_threadpool(operation, *args))
             if timeout is None:
                 try:
@@ -2694,6 +2198,8 @@ def create_app() -> FastAPI:
             for lock in reversed(acquired):
                 if lock.locked():
                     lock.release()
+            if slot_acquired:
+                app.state.sync_write_slots.release()
 
     def _require_sync_token(request: Request) -> None:
         supplied = request.headers.get("authorization", "")
@@ -2701,192 +2207,6 @@ def create_app() -> FastAPI:
         expected = f"Bearer {configured_token}"
         if not configured_token or not hmac.compare_digest(supplied, expected):
             raise SyncAuthenticationError("sync token invalid")
-
-    def _require_game_websocket_token(request: Request) -> None:
-        supplied = request.headers.get("authorization", "")
-        configured_token = str(
-            getattr(request.app.state, "game_websocket_settings", {}).get(
-                "game_websocket_token", ""
-            )
-            or ""
-        ).strip()
-        expected = f"Bearer {configured_token}"
-        if not configured_token or not hmac.compare_digest(supplied, expected):
-            raise GameWebSocketAuthenticationError("game websocket token invalid")
-
-    @app.websocket("/api/game/v1/ws")
-    @app.websocket("/api/sync/v1/ws")
-    async def game_websocket(websocket: WebSocket):
-        """Serve the optional authenticated Windows game-operation channel.
-
-        The route intentionally has no cookie/session fallback: a browser
-        session must never be able to impersonate a Windows execution client.
-        Clients authenticate with the dedicated game entry token and identify
-        themselves in the bounded ``hello`` frame. HTTP configuration sync
-        continues to use JOKER_WEB_SYNC_TOKEN.
-        """
-
-        # Local mode has no remote Windows scope or game entry token and
-        # must not accidentally expose a command socket just because an
-        # operator left a portal token in the environment.
-        if settings.data_mode != "remote" or not game_websocket_runtime_enabled(
-            app.state.game_websocket_settings
-        ):
-            await websocket.close(code=GAME_WS_CLOSE_FORBIDDEN)
-            return
-
-        game_token = str(
-            app.state.game_websocket_settings.get("game_websocket_token", "")
-            or ""
-        ).strip()
-        if not game_token:
-            await websocket.close(code=GAME_WS_CLOSE_FORBIDDEN)
-            return
-
-        await serve_game_websocket(
-            websocket,
-            app.state.game_ws,
-            expected_token=game_token,
-        )
-
-    @app.websocket("/api/sync/v1/control-ws")
-    async def portal_control_websocket(websocket: WebSocket):
-        """Wake connected Windows workers after a Linux web configuration save."""
-
-        if settings.data_mode != "remote" or not str(settings.sync_token or "").strip():
-            await websocket.close(code=CONTROL_WS_CLOSE_FORBIDDEN)
-            return
-        await serve_portal_control_websocket(
-            websocket,
-            app.state.portal_control_ws,
-            expected_token=settings.sync_token,
-        )
-
-    @app.get("/api/sync/v1/ws/status")
-    async def game_websocket_status(request: Request):
-        """Return non-sensitive connected-worker state for sync diagnostics."""
-
-        _require_game_websocket_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse(
-                {"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"},
-                status_code=409,
-            )
-        if not game_websocket_runtime_enabled(app.state.game_websocket_settings):
-            return JSONResponse(
-                {"detail": "游戏 WebSocket 已由后台停用", "code": "websocket_disabled"},
-                status_code=409,
-            )
-        return {
-            "status": "ok",
-            "protocol": "joker-game-v1",
-            "settings": {
-                "enabled": True,
-                "max_clients": app.state.game_websocket_settings["max_clients"],
-                "call_timeout": app.state.game_websocket_settings["call_timeout"],
-                "endpoint_path": app.state.game_websocket_settings.get(
-                    "endpoint_path", "/api/sync/v1/ws"
-                ),
-            },
-            "connections": await app.state.game_ws.status(),
-        }
-
-    @app.post("/api/sync/v1/game/call")
-    async def game_call(request: Request, db: Session = Depends(get_db)):
-        """Route one authenticated game operation through the WebSocket.
-
-        This endpoint is intended for trusted backend integrations, not the
-        customer browser.  The Windows worker remains the only process that
-        touches QQ/game APIs or the external SCUM database.
-        """
-
-        _require_game_websocket_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse(
-                {"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"},
-                status_code=409,
-            )
-        if not game_websocket_runtime_enabled(app.state.game_websocket_settings):
-            return JSONResponse(
-                {"detail": "游戏 WebSocket 已由后台停用", "code": "websocket_disabled"},
-                status_code=409,
-            )
-        if not str(
-            app.state.game_websocket_settings.get("game_websocket_token", "")
-            or ""
-        ).strip():
-            return JSONResponse(
-                {"detail": "网页未配置游戏 WebSocket 入口令牌", "code": "game_websocket_token_missing"},
-                status_code=409,
-            )
-        try:
-            payload = await request.json()
-        except (UnicodeDecodeError, ValueError):
-            return JSONResponse({"detail": "游戏操作格式无效", "code": "invalid_json"}, status_code=400)
-        if not isinstance(payload, dict):
-            return JSONResponse({"detail": "游戏操作格式无效", "code": "invalid_payload"}, status_code=400)
-        client_id = payload.get("client_id")
-        # ``action`` was used by an early integration draft; accepting it as
-        # a read-only alias keeps backend callers upgradeable without making
-        # the wire frame ambiguous.
-        operation = payload.get("operation", payload.get("action"))
-        timeout = payload.get("timeout")
-        if not isinstance(client_id, str) or not isinstance(operation, str):
-            return JSONResponse({"detail": "客户端和操作不能为空", "code": "invalid_request"}, status_code=400)
-        call_payload = payload.get("payload")
-        if not isinstance(call_payload, dict):
-            return JSONResponse(
-                {"detail": "游戏操作必须包含群号", "code": "invalid_payload"},
-                status_code=400,
-            )
-        try:
-            group_id = validate_group_id(str(call_payload.get("group_id", "")))
-        except ValueError:
-            return JSONResponse(
-                {"detail": "游戏操作必须包含有效群号", "code": "invalid_scope"},
-                status_code=400,
-            )
-        license_info = remote_store.get_game_authorization_for_client(
-            db, client_id, group_id
-        )
-        if license_info.get("state") != "active":
-            code = str(license_info.get("code", "game_license_required"))
-            detail = (
-                "该群尚未完成游戏/WebSocket授权心跳"
-                if code == "game_license_required"
-                else "该群游戏/WebSocket授权已过期，请联系主人续期"
-            )
-            return JSONResponse({"detail": detail, "code": code}, status_code=403)
-        if isinstance(timeout, bool):
-            return JSONResponse({"detail": "超时时间格式无效", "code": "invalid_timeout"}, status_code=400)
-        try:
-            timeout_value = None if timeout is None else float(timeout)
-        except (TypeError, ValueError, OverflowError):
-            return JSONResponse({"detail": "超时时间格式无效", "code": "invalid_timeout"}, status_code=400)
-        if timeout_value is not None and (
-            not math.isfinite(timeout_value) or timeout_value < 0.1 or timeout_value > 120
-        ):
-            return JSONResponse({"detail": "超时时间范围无效", "code": "invalid_timeout"}, status_code=400)
-        try:
-            result = await app.state.game_ws.call(
-                client_id,
-                operation,
-                call_payload,
-                timeout=timeout_value,
-            )
-        except GameWebSocketError as exc:
-            if exc.code in {"invalid_client", "invalid_operation", "invalid_payload", "invalid_timeout", "payload_too_large"}:
-                status_code = 400
-            elif exc.code in {"unsupported_operation", "busy"}:
-                status_code = 409
-            elif exc.code == "request_timeout":
-                status_code = 504
-            elif exc.code == "client_offline":
-                status_code = 503
-            else:
-                status_code = 502
-            return JSONResponse({"detail": exc.detail, "code": exc.code}, status_code=status_code)
-        return {"status": "ok", "result": result}
 
     def _card_pepper_mismatch_response(request: Request) -> JSONResponse | None:
         """Fail closed when Windows and portal use different card salts.
@@ -2908,100 +2228,6 @@ def create_app() -> FastAPI:
             status_code=409,
         )
 
-    @app.post("/api/sync/v1/scum/query/{group_id}")
-    async def sync_scum_query(
-        group_id: str,
-        request: Request,
-    ):
-        """Execute a read-only SCUM query for an authenticated Windows bot.
-
-        SCUM search/detail is read-only and does not expose any group-scoped
-        portal data.  A newly installed Windows client may legitimately query
-        before its first configuration heartbeat has created a group snapshot,
-        so requiring ``GroupAccess`` or a snapshot here incorrectly blocks a
-        valid card-authorized group.  The bearer token, Card Pepper proof and
-        stable client ID remain mandatory.
-        """
-
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return Response(status_code=404)
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        try:
-            payload = await request.json()
-        except (UnicodeDecodeError, ValueError):
-            return JSONResponse(
-                {"detail": "SCUM 查询请求格式无效", "code": "invalid_json"},
-                status_code=400,
-            )
-        if not isinstance(payload, dict):
-            return JSONResponse(
-                {"detail": "SCUM 查询请求格式无效", "code": "invalid_payload"},
-                status_code=400,
-            )
-        client_id, client_id_error = _extract_sync_client_id(request, payload)
-        if client_id_error is not None:
-            return Response(status_code=404)
-        try:
-            normalized_group = validate_group_id(str(group_id))
-        except (TypeError, ValueError):
-            return Response(status_code=404)
-        if not client_id:
-            return Response(status_code=404)
-
-        operation = str(payload.get("operation", "") or "").strip().lower()
-        if operation not in {"search", "detail"}:
-            return JSONResponse(
-                {"detail": "不支持的 SCUM 查询类型", "code": "unsupported_operation"},
-                status_code=400,
-            )
-        argument = payload.get("argument", "")
-        if isinstance(argument, (dict, list, tuple, set)):
-            return JSONResponse(
-                {"detail": "SCUM 查询参数格式无效", "code": "invalid_argument"},
-                status_code=400,
-            )
-        argument = str(argument or "").strip()
-        limits = {"search": 128, "detail": 64}
-        if operation in limits and not argument:
-            return JSONResponse(
-                {"detail": "SCUM 查询参数不能为空", "code": "missing_argument"},
-                status_code=400,
-            )
-        if len(argument) > limits.get(operation, 16):
-            return JSONResponse(
-                {"detail": "SCUM 查询参数过长", "code": "invalid_argument"},
-                status_code=400,
-            )
-        try:
-            result = await app.state.scum_query.query(operation, argument)
-        except ValueError as exc:
-            return JSONResponse(
-                {"detail": "不支持的 SCUM 查询类型", "code": str(exc)},
-                status_code=400,
-            )
-        except Exception as exc:
-            logger.exception("Linux SCUM query failed group=%s operation=%s", normalized_group, operation)
-            detail = str(exc).replace("\r", " ").replace("\n", " ").strip()[:240]
-            return JSONResponse(
-                {
-                    "detail": (
-                        f"Linux 查询 SCUM 服务失败：{detail}"
-                        if detail
-                        else "Linux 查询 SCUM 服务失败，请检查网页服务器网络和依赖"
-                    ),
-                    "code": "scum_query_failed",
-                },
-                status_code=502,
-            )
-        return {
-            "success": True,
-            "backend": "linux",
-            "operation": operation,
-            "result": str(result or ""),
-        }
 
     @app.get("/api/sync/v1/reply-assets/{asset_id}")
     def sync_reply_asset(asset_id: int, request: Request, db: Session = Depends(get_db)):
@@ -3050,741 +2276,11 @@ def create_app() -> FastAPI:
             },
         )
 
-    @app.get("/api/sync/v1/database-snapshots/{group_id}/{profile_id}")
-    def sync_database_snapshot(
-        group_id: str,
-        profile_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Return one portal-retained FTP SQLite snapshot to its Windows bot.
 
-        FTP credentials never cross this boundary.  The request is scoped by
-        the stable Windows client identity bound to the group's config
-        snapshot and by the account that owns the group/profile row.  Unknown
-        or malformed scopes intentionally look like a missing resource.
-        """
 
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return Response(status_code=404)
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        client_id, client_id_error = _extract_sync_client_id(request)
-        if client_id_error is not None:
-            return Response(status_code=404)
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            normalized_profile = normalize_integration_profile_id(profile_id)
-        except (TypeError, ValueError, PortalError):
-            return Response(status_code=404)
-        if not client_id:
-            return Response(status_code=404)
 
-        # A group is tenant-owned by exactly one GroupAccess row.  Requiring
-        # the snapshot owner to match that row prevents a client that knows a
-        # valid group/client pair from reading another account's BLOB.
-        access = db.scalar(
-            select(GroupAccess).where(GroupAccess.group_id == normalized_group)
-        )
-        config_snapshot = remote_store.get_snapshot(db, normalized_group)
-        if (
-            access is None
-            or config_snapshot is None
-            or not config_snapshot.client_id
-            or not hmac.compare_digest(str(config_snapshot.client_id), client_id)
-        ):
-            return Response(status_code=404)
-        # Database access is intentionally independent from the expiry of the
-        # group-management license. The durable GroupAccess row plus the
-        # bound Windows client still scope this private resource, while the
-        # expiry only controls ordinary group-management commands. This lets
-        # a configured FTP/SQLite sign-in database continue serving rewards
-        # during the renewal window instead of failing before the DB query.
-        database_snapshot = db.scalar(
-            select(PortalDatabaseSnapshot).where(
-                PortalDatabaseSnapshot.owner_user_id == access.user_id,
-                PortalDatabaseSnapshot.group_id == normalized_group,
-                PortalDatabaseSnapshot.profile_id == normalized_profile,
-            )
-        )
-        if database_snapshot is None:
-            # A profile can be projected to Windows before its first snapshot
-            # is persisted. Bootstrap it from the already-bound FTP source so
-            # the client does not enter an endless missing-snapshot retry loop.
-            try:
-                integration_view = get_integration_config_view(
-                    db,
-                    access.user_id,
-                    group_id=normalized_group,
-                    profile_id=normalized_profile,
-                )
-                database_view = integration_view.get("database", {})
-                sqlite_path = (
-                    str(database_view.get("sqlite_path", "") or "").strip()
-                    if isinstance(database_view, dict)
-                    else ""
-                )
-                if (
-                    not isinstance(database_view, dict)
-                    or not database_view.get("enabled")
-                    or str(database_view.get("engine", "")).strip().lower() != "sqlite"
-                    or not sqlite_path
-                ):
-                    raise PortalError("当前服务器尚未绑定 SQLite 数据库文件")
-                ftp_config = get_saved_ftp_connection_config(
-                    db,
-                    settings,
-                    access.user_id,
-                    group_id=normalized_group,
-                    profile_id=normalized_profile,
-                )
-                _, snapshot_bytes = fetch_validated_ftp_database(
-                    ftp_config,
-                    sqlite_path,
-                    group_id=normalized_group,
-                    profile_id=normalized_profile,
-                )
-                save_database_snapshot(
-                    db,
-                    access.user_id,
-                    normalized_group,
-                    normalized_profile,
-                    snapshot_bytes,
-                )
-                db.commit()
-                database_snapshot = db.scalar(
-                    select(PortalDatabaseSnapshot).where(
-                        PortalDatabaseSnapshot.owner_user_id == access.user_id,
-                        PortalDatabaseSnapshot.group_id == normalized_group,
-                        PortalDatabaseSnapshot.profile_id == normalized_profile,
-                    )
-                )
-            except PortalError as exc:
-                db.rollback()
-                logger.warning(
-                    "Database snapshot bootstrap failed group=%s profile=%s reason=%s",
-                    normalized_group,
-                    normalized_profile,
-                    str(exc)[:160],
-                )
-                return JSONResponse(
-                    {"detail": f"数据库快照尚未建立：{exc}", "code": "database_snapshot_missing"},
-                    status_code=409,
-                )
-            except Exception:
-                db.rollback()
-                logger.exception(
-                    "Database snapshot bootstrap crashed group=%s profile=%s",
-                    normalized_group,
-                    normalized_profile,
-                )
-                return JSONResponse(
-                    {"detail": "数据库快照初始化失败，请检查 FTP 数据库配置", "code": "database_snapshot_missing"},
-                    status_code=409,
-                )
-            if database_snapshot is None:
-                return JSONResponse(
-                    {"detail": "数据库快照初始化后仍不可用", "code": "database_snapshot_missing"},
-                    status_code=409,
-                )
-        try:
-            body = bytes(database_snapshot.database_data)
-            size_bytes = int(database_snapshot.size_bytes or 0)
-            revision = int(database_snapshot.revision or 0)
-        except (TypeError, ValueError, OverflowError):
-            return JSONResponse(
-                {
-                    "detail": "服务器数据库快照记录无效，请重新下载并保存数据库",
-                    "code": "database_snapshot_invalid",
-                },
-                status_code=409,
-            )
-        if (
-            revision <= 0
-            or revision > 2**31 - 1
-            or size_bytes < 0
-            or size_bytes != len(body)
-            or size_bytes > 256 * 1024 * 1024
-            or body[:16] != b"SQLite format 3\x00"
-            or not re.fullmatch(r"[0-9a-f]{64}", str(database_snapshot.sha256 or ""))
-            or hashlib.sha256(body).hexdigest() != str(database_snapshot.sha256).lower()
-        ):
-            # A partial/corrupt BLOB must never be handed to Windows.  Treat
-            # it as unavailable so the client retains its previous file.
-            logger.error(
-                "Invalid database snapshot row group_id=%s profile_id=%s",
-                normalized_group,
-                normalized_profile,
-            )
-            return JSONResponse(
-                {
-                    "detail": "服务器数据库快照校验失败，请重新下载并保存数据库",
-                    "code": "database_snapshot_invalid",
-                },
-                status_code=409,
-            )
-        etag = f'"{str(database_snapshot.sha256).lower()}"'
-        if request.headers.get("if-none-match", "").strip() in {
-            etag,
-            str(database_snapshot.sha256).lower(),
-        }:
-            return Response(
-                status_code=304,
-                headers={
-                    "Cache-Control": "private, no-store",
-                    "ETag": etag,
-                    "X-Database-Snapshot-Revision": str(revision),
-                    "X-Snapshot-Revision": str(revision),
-                },
-            )
-        return Response(
-            content=body,
-            media_type="application/vnd.sqlite3",
-            headers={
-                "Cache-Control": "private, no-store",
-                "ETag": etag,
-                "X-Database-Snapshot-Revision": str(revision),
-                "X-Snapshot-Revision": str(revision),
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
 
-    @app.get("/api/sync/v1/database-members/{group_id}/{profile_id}/{steam_id}")
-    async def validate_database_steam_id_from_windows(
-        group_id: str,
-        profile_id: str,
-        steam_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Validate one SteamID against the latest Linux FTP database."""
 
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse({"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"}, status_code=409)
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        client_id, client_id_error = _extract_sync_client_id(request)
-        if client_id_error is not None:
-            return Response(status_code=404)
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            normalized_profile = normalize_integration_profile_id(profile_id)
-        except (TypeError, ValueError, PortalError):
-            return Response(status_code=404)
-        if not re.fullmatch(r"[0-9]{17}", str(steam_id or "").strip()) or not client_id:
-            return JSONResponse({"detail": "SteamID 无效", "code": "invalid_steam_id"}, status_code=400)
-        access = db.scalar(select(GroupAccess).where(GroupAccess.group_id == normalized_group))
-        if access is None:
-            return JSONResponse({"detail": "当前群未绑定网页账号", "code": "group_not_bound"}, status_code=404)
-        config_snapshot = remote_store.get_snapshot(db, normalized_group)
-        # SteamID 入群验证 is read-only.  A just-saved server/database
-        # binding may be valid before the asynchronous Windows config snapshot
-        # exists, so requiring that snapshot here made the endpoint return 404
-        # without ever querying the FTP database.  Preserve the strict binding
-        # check whenever a client identity is available in a snapshot; only the
-        # brief bootstrap window is allowed through for this read-only lookup.
-        if (
-            config_snapshot is not None
-            and config_snapshot.client_id
-            and not hmac.compare_digest(str(config_snapshot.client_id), client_id)
-        ):
-            return JSONResponse({"detail": "同步客户端与当前群不匹配", "code": "sync_client_mismatch"}, status_code=404)
-        try:
-            result = await run_in_threadpool(
-                validate_ftp_database_steam_id,
-                db,
-                settings,
-                access.user_id,
-                normalized_group,
-                normalized_profile,
-                str(steam_id).strip(),
-            )
-            if not isinstance(result, dict):
-                return JSONResponse({"detail": "服务器数据库校验失败", "code": "query_error"}, status_code=502)
-            # A valid lookup with no matching user is still a successful
-            # protocol response; keep ``not_found`` in the JSON so Windows
-            # can show the correct binding failure instead of treating it as
-            # a transport/database outage.
-            return JSONResponse(result)
-        except PortalError as exc:
-            return JSONResponse({"detail": str(exc), "code": "db_unavailable"}, status_code=502)
-        except Exception:
-            logger.exception("SteamID database validation failed group=%s profile=%s", normalized_group, normalized_profile)
-            return JSONResponse({"detail": "服务器数据库校验失败，请稍后重试", "code": "query_error"}, status_code=502)
-
-    @app.post("/api/sync/v1/database-members/{group_id}/{profile_id}/{steam_id}/rename")
-    async def rename_database_member_from_windows(
-        group_id: str,
-        profile_id: str,
-        steam_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Rename an already validated player in the live Linux database."""
-
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse({"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"}, status_code=409)
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        client_id, client_id_error = _extract_sync_client_id(request)
-        if client_id_error is not None:
-            return client_id_error
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            normalized_profile = normalize_integration_profile_id(profile_id)
-        except (TypeError, ValueError, PortalError):
-            return JSONResponse({"detail": "数据库操作范围无效", "code": "invalid_database_snapshot_scope"}, status_code=400)
-        if not re.fullmatch(r"[0-9]{17}", str(steam_id or "").strip()) or not client_id:
-            return JSONResponse({"detail": "SteamID 无效", "code": "invalid_steam_id"}, status_code=400)
-        try:
-            payload = await request.json()
-        except (UnicodeDecodeError, ValueError):
-            return JSONResponse({"detail": "改名参数无效", "code": "invalid_rename"}, status_code=400)
-        player_name = str(payload.get("player_name", "") if isinstance(payload, dict) else "").strip()[:255]
-        if not player_name:
-            return JSONResponse({"detail": "玩家名称不能为空", "code": "invalid_rename"}, status_code=400)
-        access = db.scalar(select(GroupAccess).where(GroupAccess.group_id == normalized_group))
-        config_snapshot = remote_store.get_snapshot(db, normalized_group)
-        if access is None or config_snapshot is None or not config_snapshot.client_id or not hmac.compare_digest(str(config_snapshot.client_id), client_id):
-            return Response(status_code=404)
-        try:
-            result = await run_in_threadpool(
-                rename_ftp_database_member,
-                db, settings, access.user_id, normalized_group, normalized_profile,
-                steam_id=str(steam_id).strip(), player_name=player_name,
-            )
-            if not isinstance(result, dict):
-                return JSONResponse({"detail": "服务器数据库改名失败", "code": "database_mutation_failed"}, status_code=502)
-            if result.get("success") is True:
-                db.commit()
-                return JSONResponse(result)
-            db.rollback()
-            return JSONResponse(result, status_code=409 if result.get("code") == "database_mutation_conflict" else 502)
-        except PortalError as exc:
-            db.rollback()
-            return JSONResponse({"detail": str(exc), "code": "database_mutation_failed"}, status_code=502)
-        except Exception:
-            db.rollback()
-            logger.exception("Database member rename failed group=%s profile=%s", normalized_group, normalized_profile)
-            return JSONResponse({"detail": "服务器数据库改名失败，请稍后重试", "code": "database_mutation_failed"}, status_code=502)
-
-    @app.post("/api/sync/v1/database-mutations/{group_id}/{profile_id}")
-    async def mutate_database_from_windows(
-        group_id: str,
-        profile_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Apply one database reward on Linux without receiving a full DB file."""
-
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse(
-                {"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"},
-                status_code=409,
-            )
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        client_id, client_id_error = _extract_sync_client_id(request)
-        if client_id_error is not None:
-            return client_id_error
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            normalized_profile = normalize_integration_profile_id(profile_id)
-        except (TypeError, ValueError, PortalError):
-            return JSONResponse(
-                {"detail": "数据库操作范围无效", "code": "invalid_database_snapshot_scope"},
-                status_code=400,
-            )
-        try:
-            payload = await request.json()
-        except (UnicodeDecodeError, ValueError):
-            return JSONResponse(
-                {"detail": "数据库操作参数无效", "code": "invalid_database_mutation"},
-                status_code=400,
-            )
-        if not isinstance(payload, dict):
-            return JSONResponse(
-                {"detail": "数据库操作参数无效", "code": "invalid_database_mutation"},
-                status_code=400,
-            )
-        steam_id = str(payload.get("steam_id", "") or "").strip()
-        if not re.fullmatch(r"[0-9]{17}", steam_id):
-            return JSONResponse(
-                {"detail": "SteamID 必须是 17 位数字", "code": "invalid_steam_id"},
-                status_code=400,
-            )
-        try:
-            reward = int(payload.get("reward", 0))
-        except (TypeError, ValueError, OverflowError):
-            reward = -1
-        if reward < 0 or reward > 1_000_000_000:
-            return JSONResponse(
-                {"detail": "奖励数值无效", "code": "invalid_amount"},
-                status_code=400,
-            )
-        access = db.scalar(
-            select(GroupAccess).where(GroupAccess.group_id == normalized_group)
-        )
-        if access is None:
-            return JSONResponse(
-                {"detail": "当前群未绑定网页账号", "code": "group_not_bound"},
-                status_code=404,
-            )
-        # Do not make a live sign-in write depend on a separate, asynchronous
-        # Windows configuration snapshot.  Immediately after saving an FTP
-        # database that snapshot may be absent or stale even though the group,
-        # profile and authenticated sync request are all valid.  The mutation
-        # remains protected by the sync token, validated client identifier,
-        # profile scope and the FTP SHA-256 compare-and-swap in the service.
-        config_snapshot = remote_store.get_snapshot(db, normalized_group)
-        if (
-            config_snapshot is not None
-            and config_snapshot.client_id
-            and not hmac.compare_digest(str(config_snapshot.client_id), client_id)
-        ):
-            logger.warning(
-                "Allowing database mutation during stale Windows snapshot group=%s profile=%s",
-                normalized_group,
-                normalized_profile,
-            )
-        try:
-            result = await run_in_threadpool(
-                _mutate_database_signin_in_worker,
-                settings,
-                access.user_id,
-                normalized_group,
-                normalized_profile,
-                steam_id=steam_id,
-                reward=reward,
-                player_name=str(payload.get("player_name", "") or "")[:128],
-                sign_date=str(payload.get("sign_date", "") or "")[:32],
-                currency_column=str(payload.get("currency_column", "amount") or "amount")[:32],
-                period_mode=str(payload.get("period_mode", "daily") or "daily")[:16],
-                reward_config=payload.get("reward_config") if isinstance(payload.get("reward_config"), dict) else {},
-            )
-            if result.get("success") is True:
-                return JSONResponse(result)
-            status_code = 409 if result.get("code") == "database_mutation_conflict" else 502
-            return JSONResponse(result, status_code=status_code)
-        except PortalError as exc:
-            return JSONResponse(
-                {"detail": str(exc), "code": "database_mutation_failed"},
-                status_code=502,
-            )
-        except Exception:
-            logger.exception(
-                "Database mutation failed group=%s profile=%s",
-                normalized_group,
-                normalized_profile,
-            )
-            return JSONResponse(
-                {"detail": "服务器数据库事务失败，请稍后重试", "code": "database_mutation_failed"},
-                status_code=502,
-            )
-
-    @app.post("/api/sync/v1/database-mutations/{group_id}/{profile_id}/reset")
-    async def reset_database_signin_from_windows(
-        group_id: str,
-        profile_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Remove one authoritative server sign-in row without a Windows upload."""
-
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse({"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"}, status_code=409)
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        client_id, client_id_error = _extract_sync_client_id(request)
-        if client_id_error is not None:
-            return client_id_error
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            normalized_profile = normalize_integration_profile_id(profile_id)
-        except (TypeError, ValueError, PortalError):
-            return JSONResponse({"detail": "数据库操作范围无效", "code": "invalid_database_snapshot_scope"}, status_code=400)
-        try:
-            payload = await request.json()
-        except (UnicodeDecodeError, ValueError):
-            return JSONResponse({"detail": "数据库操作参数无效", "code": "invalid_database_mutation"}, status_code=400)
-        if not isinstance(payload, dict):
-            return JSONResponse({"detail": "数据库操作参数无效", "code": "invalid_database_mutation"}, status_code=400)
-        steam_id = str(payload.get("steam_id", "") or "").strip()
-        sign_date = str(payload.get("sign_date", "") or "").strip()
-        if not re.fullmatch(r"[0-9]{17}", steam_id) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", sign_date[:10]):
-            return JSONResponse({"detail": "SteamID 或签到日期无效", "code": "invalid_database_mutation"}, status_code=400)
-        reward = payload.get("reward")
-        if reward is not None:
-            try:
-                reward = int(reward)
-            except (TypeError, ValueError, OverflowError):
-                return JSONResponse({"detail": "奖励数值无效", "code": "invalid_amount"}, status_code=400)
-            if reward < 0 or reward > 1_000_000_000:
-                return JSONResponse({"detail": "奖励数值无效", "code": "invalid_amount"}, status_code=400)
-        access = db.scalar(select(GroupAccess).where(GroupAccess.group_id == normalized_group))
-        if access is None:
-            return JSONResponse({"detail": "当前群未绑定网页账号", "code": "group_not_bound"}, status_code=404)
-        config_snapshot = remote_store.get_snapshot(db, normalized_group)
-        if (
-            config_snapshot is not None
-            and config_snapshot.client_id
-            and not hmac.compare_digest(str(config_snapshot.client_id), client_id)
-        ):
-            logger.warning(
-                "Allowing database reset during stale Windows snapshot group=%s profile=%s",
-                normalized_group,
-                normalized_profile,
-            )
-        try:
-            result = await run_in_threadpool(
-                _reset_database_signin_in_worker,
-                settings,
-                access.user_id,
-                normalized_group,
-                normalized_profile,
-                steam_id=steam_id,
-                sign_date=sign_date[:10],
-                reward=reward,
-                remove_reward=bool(payload.get("remove_reward", True)),
-                currency_column=str(payload.get("currency_column", "amount") or "amount")[:32],
-            )
-            if result.get("success") is True:
-                return JSONResponse(result)
-            return JSONResponse(result, status_code=409 if result.get("code") == "database_mutation_conflict" else 502)
-        except Exception:
-            logger.exception("Database sign-in reset failed group=%s profile=%s", normalized_group, normalized_profile)
-            return JSONResponse({"detail": "服务器数据库重置失败，请稍后重试", "code": "database_mutation_failed"}, status_code=502)
-
-    @app.post("/api/sync/v1/database-snapshots/{group_id}/{profile_id}")
-    async def upload_database_snapshot_from_windows(
-        group_id: str,
-        profile_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Persist a changed Windows snapshot and write it back to FTP.
-
-        The Windows worker never receives FTP credentials.  It sends the
-        already-committed local SQLite bytes with the revision/hash it used;
-        the portal checks that version, updates the configured FTP file, then
-        publishes the new snapshot metadata for future Windows pulls.
-        """
-
-        _require_sync_token(request)
-        if settings.data_mode != "remote":
-            return JSONResponse(
-                {"detail": "网页未启用远程同步模式", "code": "remote_mode_disabled"},
-                status_code=409,
-            )
-        pepper_mismatch = _card_pepper_mismatch_response(request)
-        if pepper_mismatch is not None:
-            return pepper_mismatch
-        client_id, client_id_error = _extract_sync_client_id(request)
-        if client_id_error is not None:
-            return client_id_error
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            normalized_profile = normalize_integration_profile_id(profile_id)
-            expected_revision = int(
-                request.headers.get("x-database-snapshot-revision", "0") or "0"
-            )
-        except (TypeError, ValueError, OverflowError, PortalError):
-            return JSONResponse(
-                {"detail": "数据库快照版本或范围无效", "code": "invalid_database_snapshot"},
-                status_code=400,
-            )
-        expected_sha256 = str(
-            request.headers.get("x-database-snapshot-sha256", "") or ""
-        ).strip().lower()
-        base_sha256 = str(
-            request.headers.get("x-database-snapshot-base-sha256", "") or ""
-        ).strip().lower()
-        if (
-            not client_id
-            or expected_revision <= 0
-            or expected_revision > 2**31 - 1
-            or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
-            or not re.fullmatch(r"[0-9a-f]{64}", base_sha256)
-        ):
-            return JSONResponse(
-                {"detail": "数据库快照版本信息不完整", "code": "invalid_database_snapshot"},
-                status_code=400,
-            )
-        try:
-            declared_size = int(request.headers.get("content-length", "0") or "0")
-        except (TypeError, ValueError, OverflowError):
-            declared_size = 0
-        if declared_size > 256 * 1024 * 1024:
-            return JSONResponse(
-                {"detail": "SQLite 数据库文件超过 256 MB", "code": "database_snapshot_too_large"},
-                status_code=413,
-            )
-        body = await request.body()
-        if (
-            not body
-            or len(body) > 256 * 1024 * 1024
-            or body[:16] != b"SQLite format 3\x00"
-        ):
-            return JSONResponse(
-                {"detail": "SQLite 数据库快照格式无效", "code": "invalid_database_snapshot_body"},
-                status_code=400,
-            )
-        body_sha256 = hashlib.sha256(body).hexdigest()
-        if body_sha256 != expected_sha256:
-            return JSONResponse(
-                {"detail": "数据库快照校验失败", "code": "database_snapshot_hash_mismatch"},
-                status_code=400,
-            )
-
-        access = db.scalar(
-            select(GroupAccess).where(GroupAccess.group_id == normalized_group)
-        )
-        config_snapshot = remote_store.get_snapshot(
-            db, normalized_group, for_update=True
-        )
-        if (
-            access is None
-            or config_snapshot is None
-            or config_snapshot.client_id != client_id
-        ):
-            return Response(status_code=404)
-        # Keep snapshot writes available for an already-bound database even
-        # when the separate group-management license has expired. Revision,
-        # base-hash, client binding and FTP validation below remain the write
-        # authorization and concurrency guards.
-        database_snapshot = db.scalar(
-            select(PortalDatabaseSnapshot).where(
-                PortalDatabaseSnapshot.owner_user_id == access.user_id,
-                PortalDatabaseSnapshot.group_id == normalized_group,
-                PortalDatabaseSnapshot.profile_id == normalized_profile,
-            ).with_for_update()
-        )
-        if database_snapshot is None:
-            return JSONResponse(
-                {"detail": "数据库快照不存在，请先重新下载服务器数据库", "code": "database_snapshot_missing"},
-                status_code=404,
-            )
-        current_hash = str(database_snapshot.sha256 or "").strip().lower()
-        try:
-            current_revision = int(database_snapshot.revision or 0)
-        except (TypeError, ValueError, OverflowError):
-            current_revision = 0
-        if current_revision != expected_revision or current_hash != base_sha256:
-            return JSONResponse(
-                {"detail": "FTP 数据库已有新版本，请先重新下载服务器数据库", "code": "database_snapshot_conflict"},
-                status_code=409,
-            )
-
-        try:
-            integration_view = get_integration_config_view(
-                db,
-                access.user_id,
-                group_id=normalized_group,
-                profile_id=normalized_profile,
-            )
-            database_view = integration_view.get("database", {})
-            if (
-                not isinstance(database_view, dict)
-                or not database_view.get("enabled")
-                or str(database_view.get("engine", "")).strip().lower() != "sqlite"
-                or not str(database_view.get("sqlite_path", "") or "").strip()
-            ):
-                return JSONResponse(
-                    {"detail": "当前数据库配置没有启用 SQLite 数据库", "code": "database_ftp_not_configured"},
-                    status_code=409,
-                )
-            ftp_config = get_saved_ftp_connection_config(
-                db,
-                settings,
-                access.user_id,
-                group_id=normalized_group,
-                profile_id=normalized_profile,
-            )
-            await run_in_threadpool(
-                upload_validated_ftp_database,
-                ftp_config,
-                str(database_view.get("sqlite_path", "")),
-                body,
-                expected_sha256=base_sha256,
-            )
-            saved = save_database_snapshot(
-                db,
-                access.user_id,
-                normalized_group,
-                normalized_profile,
-                body,
-            )
-            # Keep the portal's current Windows projection aligned with the
-            # new BLOB without creating a new editable configuration revision.
-            projection = get_windows_database_profile_projection(
-                db, access.user_id, normalized_group
-            )
-            config_value = deepcopy(config_snapshot.config_json)
-            features = config_value.get("features")
-            features = deepcopy(features) if isinstance(features, dict) else {}
-            stats = features.get("stats")
-            stats = deepcopy(stats) if isinstance(stats, dict) else {}
-            stats.update(
-                {
-                    "database_profile": str(projection.get("database_profile", "") or ""),
-                    "database_path": str(projection.get("database_path", "") or ""),
-                    "database_profiles": deepcopy(projection.get("database_profiles", [])),
-                }
-            )
-            features["stats"] = stats
-            config_value["features"] = features
-            config_snapshot.config_json = remote_store._secure_projection(
-                config_value, config_snapshot.config_json
-            )
-            db.commit()
-            logger.debug(
-                "Windows database reward uploaded group=%s profile=%s revision=%s",
-                normalized_group,
-                normalized_profile,
-                saved.get("revision", 0),
-            )
-            return JSONResponse(
-                {
-                    "success": True,
-                    "code": "database_snapshot_uploaded",
-                    "revision": int(saved.get("revision", 0) or 0),
-                    "sha256": str(saved.get("sha256", "") or ""),
-                    "size_bytes": len(body),
-                }
-            )
-        except PortalError as exc:
-            db.rollback()
-            logger.warning(
-                "Windows database reward upload failed group=%s profile=%s reason=%s",
-                normalized_group,
-                normalized_profile,
-                str(exc)[:120],
-            )
-            return JSONResponse(
-                {"detail": str(exc), "code": "database_snapshot_upload_failed"},
-                status_code=502,
-            )
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Windows database reward upload crashed group=%s profile=%s",
-                normalized_group,
-                normalized_profile,
-            )
-            return JSONResponse(
-                {"detail": "数据库变更已在 Windows 本地执行，但上传服务器数据库失败，请检查 FTP 权限", "code": "database_snapshot_upload_failed"},
-                status_code=502,
-            )
 
     @app.get("/user/groups/{group_id}/reply-assets/{asset_id}")
     @app.get("/admin/groups/{group_id}/reply-assets/{asset_id}")
@@ -4071,28 +2567,6 @@ def create_app() -> FastAPI:
         # orders. Browser requests never use this gate.
         exchange_lock_keys = {"__execution_exchange__"}
 
-        def queue_config_notifications(sync_result: object) -> None:
-            if not isinstance(sync_result, dict):
-                return
-            raw_notifications = sync_result.pop("_config_notifications", [])
-            if not isinstance(raw_notifications, list):
-                return
-            for item in raw_notifications:
-                if not isinstance(item, dict):
-                    continue
-                group_id = str(item.get("group_id", "")).strip()
-                try:
-                    revision = int(item.get("revision", 0))
-                except (TypeError, ValueError, OverflowError):
-                    revision = 0
-                client_ids = {
-                    str(value).strip()
-                    for value in item.get("client_ids", [])
-                    if str(value).strip()
-                }
-                if remote_store.GROUP_ID_RE.fullmatch(group_id) and revision > 0:
-                    _queue_web_config_push(request, group_id, revision, client_ids)
-
         def queue_runtime_summaries(sync_result: object) -> None:
             if not (config_source_complete and runtime_summaries):
                 return
@@ -4145,7 +2619,6 @@ def create_app() -> FastAPI:
                 timeout=settings.sync_exchange_timeout_seconds,
                 lock_keys=exchange_lock_keys,
             )
-            queue_config_notifications(result)
             queue_runtime_summaries(result)
             game_auth_rows = [
                 {
@@ -4178,6 +2651,8 @@ def create_app() -> FastAPI:
                     deepcopy(result),
                 )
             return result
+        except SyncQueueBusy:
+            raise
         except asyncio.TimeoutError:
             logger.warning(
                 "Windows 同步事务超时 client=%s timeout=%ss",
@@ -4222,7 +2697,6 @@ def create_app() -> FastAPI:
                     )
                     if isinstance(fallback, dict):
                         fallback["runtime_deferred"] = True
-                        queue_config_notifications(fallback)
                         queue_runtime_summaries(fallback)
                         return fallback
                 except Exception:
@@ -4664,27 +3138,6 @@ def create_app() -> FastAPI:
 
         user.last_login_at = utcnow()
         add_audit_log(db, user, None, "login", "账号登录", request)
-        refresh_requested = 0
-        if settings.data_mode == "remote" and not user.is_admin:
-            # The Windows bot is the execution endpoint and keeps the source
-            # projection.  A browser login must not try to connect to it;
-            # instead persist a pull-only refresh request for its next normal
-            # outbound heartbeat.
-            group_ids = list(
-                db.scalars(
-                    select(GroupAccess.group_id).where(GroupAccess.user_id == user.id)
-                )
-            )
-            refresh_requested = remote_store.request_group_refresh(db, group_ids)
-            if refresh_requested:
-                add_audit_log(
-                    db,
-                    user,
-                    None,
-                    "portal_refresh_requested",
-                    f"登录后请求 Windows 补传 {refresh_requested} 个分群配置",
-                    request,
-                )
         db.commit()
         request.session.clear()
         request.session["user_id"] = user.id
@@ -4693,12 +3146,6 @@ def create_app() -> FastAPI:
             request.session.clear()
             _flash(request, "管理员入口仅限管理员账号使用", "error")
             return _redirect("/admin/login")
-        if refresh_requested:
-            _flash(
-                request,
-                "已请求 Windows 机器人补传当前分群配置；机器人联网后会在下一轮同步自动完成。",
-                "info",
-            )
         if claimed_access is not None:
             _flash(
                 request,
@@ -4978,6 +3425,35 @@ def create_app() -> FastAPI:
             ),
         )
 
+    @app.get("/user/sync-status")
+    def dashboard_sync_status(request: Request, db: Session = Depends(get_db)):
+        user = _require_customer(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        group_ids = [str(value) for value in db.scalars(select(GroupAccess.group_id).where(
+            GroupAccess.user_id == user.id,
+        ).order_by(GroupAccess.group_id))]
+        snapshots = remote_store.list_sync_snapshots(db, group_ids)
+        states = remote_store.list_sync_client_states(db, group_ids)
+        liveness = get_execution_client_liveness_map(db)
+        groups = []
+        summary = {"online": 0, "offline": 0, "pending": 0, "refresh": 0, "errors": 0, "attention": 0}
+        for group_id in group_ids:
+            snapshot = snapshots.get(group_id)
+            sync = _safe_sync_state(
+                snapshot, settings.offline_after_seconds,
+                liveness.get(str(getattr(snapshot, "client_id", "") or "")),
+                client_states=states.get(group_id, []), client_liveness=liveness,
+            )
+            error = sync.get("status") in {"error", "unavailable", "protected", "partial"} or bool(sync.get("refresh_stalled"))
+            summary["online" if sync.get("online") else "offline"] += 1
+            summary["pending"] += bool(sync.get("pending"))
+            summary["refresh"] += bool(sync.get("refresh_requested"))
+            summary["errors"] += error
+            summary["attention"] += bool(error or sync.get("pending") or sync.get("refresh_requested") or not sync.get("online"))
+            groups.append({"group_id": group_id, "sync": {key: sync.get(key) for key in SYNC_STATUS_PUBLIC_FIELDS}})
+        return JSONResponse({"groups": groups, "summary": summary, "server_time": utcnow().isoformat(timespec="seconds")}, headers={"Cache-Control": "private, no-store"})
+
     @app.post("/user/sync-refresh")
     async def request_all_user_group_sync_refresh(
         request: Request, db: Session = Depends(get_db)
@@ -5231,318 +3707,6 @@ def create_app() -> FastAPI:
             return _redirect(_group_path(user, group_id))
         return _redirect("/user")
 
-    @app.post("/user/groups/{group_id}/game-license")
-    async def verify_user_game_license(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Verify a user game card without exposing backend WebSocket secrets."""
-
-        user = _require_customer(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, False)
-        if isinstance(access, RedirectResponse):
-            return access
-        form = await _validated_form(request)
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            raw_game_card = re.sub(r"\s+", "", str(form.get("game_card", "")))
-            try:
-                card = normalize_game_card(raw_game_card)
-            except ValueError:
-                if re.fullmatch(r"[0-9a-fA-F]{32,128}", raw_game_card):
-                    raise PortalError(
-                        "这是小程序网站 WebSocket 卡密，不是 JG 游戏心跳卡。请在下方第二步验证网站卡密。"
-                    ) from None
-                raise
-            fingerprint = game_card_fingerprint(card, settings.card_pepper)
-            status = remote_store.get_game_authorization_status(db, normalized_group)
-            if settings.data_mode == "remote":
-                row = db.scalar(
-                    select(GameAuthorization).where(
-                        GameAuthorization.group_id == normalized_group
-                    )
-                )
-                if row is None or not hmac.compare_digest(
-                    str(row.card_fingerprint or ""), fingerprint
-                ):
-                    raise PortalError("游戏卡密与当前群不匹配，请联系主人核对群号。")
-                if status.get("state") != "active":
-                    raise PortalError("游戏卡密已过期，或 Windows 尚未上传有效心跳。")
-                expire = int(status.get("expire", 0) or 0)
-            else:
-                from ..auth.game_manager import get_game_authorization_info
-
-                info = get_game_authorization_info(normalized_group)
-                stored_card = str(info.get("key", "") or "").strip().upper()
-                if not stored_card or not hmac.compare_digest(
-                    game_card_fingerprint(stored_card, settings.card_pepper),
-                    fingerprint,
-                ):
-                    raise PortalError("游戏卡密与当前群不匹配，请联系主人核对群号。")
-                if str(info.get("state", "missing")) != "active":
-                    raise PortalError("游戏卡密已过期，请联系主人续期。")
-                expire = int(info.get("expire", 0) or 0)
-
-            verified = request.session.get("game_license_verified", {})
-            if not isinstance(verified, dict):
-                verified = {}
-            verified[normalized_group] = {
-                "fingerprint": fingerprint,
-                "expire": expire,
-                "verified_at": int(datetime.now(timezone.utc).timestamp()),
-            }
-            request.session["game_license_verified"] = verified
-            add_audit_log(
-                db,
-                user,
-                normalized_group,
-                "game_license_verify",
-                "验证用户游戏卡密",
-                request,
-                {"card_fingerprint": fingerprint, "state": "active"},
-            )
-            db.commit()
-            link_message = ""
-            if settings.data_mode == "remote":
-                try:
-                    executor_settings = get_game_websocket_settings(db, settings)
-                    client_id = str(status.get("client_id", "") or "").strip()
-                    if (
-                        executor_settings.get("game_websocket_enabled")
-                        and isinstance(executor_settings.get("game_executor"), dict)
-                        and executor_settings["game_executor"].get("enabled")
-                        and client_id
-                    ):
-                        result = await app.state.game_ws.call(
-                            client_id,
-                            "test_game_connection",
-                            {"group_id": normalized_group},
-                            timeout=app.state.game_ws.call_timeout,
-                        )
-                        if isinstance(result, dict) and result.get("success"):
-                            link_message = " Windows 已确认插件 WebSocket /ping 连通。"
-                        else:
-                            detail = (
-                                str(result.get("message", "未收到 Windows 确认"))[:120]
-                                if isinstance(result, dict)
-                                else "未收到 Windows 确认"
-                            )
-                            link_message = f" 但插件 WebSocket 尚未确认：{detail}。"
-                    else:
-                        link_message = " 等待 Windows 拉取后台链接后即可检测通联。"
-                except GameWebSocketError as exc:
-                    link_message = f" 但插件 WebSocket 尚未确认：{exc.detail[:120]}。"
-                except Exception:
-                    logger.warning(
-                        "Unable to test verified game websocket group_id=%s",
-                        normalized_group,
-                        exc_info=True,
-                    )
-                    link_message = " 但插件 WebSocket 检测暂时不可用，请稍后重试。"
-            _flash(
-                request,
-                "游戏卡密验证成功。后台 WebSocket 连接参数由管理员维护，Windows 端执行实际游戏操作。"
-                + link_message,
-                "success",
-            )
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        return _redirect(_group_path(user, str(group_id), "#integration-status"))
-
-    @app.post("/user/groups/{group_id}/game-websocket-test")
-    async def test_user_game_websocket(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Let a verified customer recheck the backend-selected game WebSocket."""
-
-        user = _require_customer(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, False)
-        if isinstance(access, RedirectResponse):
-            return access
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            verified = request.session.get("game_license_verified", {})
-            verified_item = verified.get(normalized_group) if isinstance(verified, dict) else None
-            if not isinstance(verified_item, dict):
-                raise PortalError("请先输入主人生成的 JG... 游戏卡密，验证成功后再检测 WebSocket。")
-            if settings.data_mode != "remote":
-                _flash(request, "当前网页为本地模式，游戏插件 WebSocket 由 Windows 本地直接检测。", "warning")
-                return _redirect(_group_path(user, normalized_group, "#integration-status"))
-            status = remote_store.get_game_authorization_status(db, normalized_group)
-            if status.get("state") != "active":
-                raise PortalError("游戏心跳已失效，请重新验证 JG... 游戏卡密或联系主人续期。")
-            client_id = str(status.get("client_id", "") or "").strip()
-            if not client_id:
-                raise PortalError("Windows 尚未上传有效游戏心跳，请先启动 Windows 插件并等待同步。")
-            result = await app.state.game_ws.call(
-                client_id,
-                "test_game_connection",
-                {"group_id": normalized_group},
-                timeout=app.state.game_ws.call_timeout,
-            )
-            if isinstance(result, dict) and result.get("success"):
-                _flash(request, "用户端检测成功：Windows 已确认游戏插件 WebSocket /ping 连通。", "success")
-            else:
-                code = str(result.get("code", "game_connection_test_failed")) if isinstance(result, dict) else "game_connection_test_failed"
-                message = str(result.get("message", "未收到 Windows 确认")) if isinstance(result, dict) else "未收到 Windows 确认"
-                _flash(request, f"用户端检测失败（{code}）：{message[:180]}", "error")
-        except GameWebSocketError as exc:
-            _flash(request, f"用户端检测未完成：{exc.detail[:180]}", "error")
-        except (ValueError, PortalError) as exc:
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to test user game websocket group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "用户端检测失败，请查看 Windows CMD 和网页同步状态。", "error")
-        return _redirect(_group_path(user, str(group_id), "#integration-status"))
-
-    @app.post("/user/groups/{group_id}/websocket-license")
-    async def verify_user_websocket_license(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Verify the user's mini-program/WebSocket card against the linked site."""
-
-        user = _require_customer(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, False)
-        if isinstance(access, RedirectResponse):
-            return access
-        form = await _validated_form(request)
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            if settings.data_mode != "remote":
-                raise PortalError("当前网页未启用远程同步，用户网站卡无法下发到 Windows。请先启用远程同步。")
-            site = get_im3_socketio_settings(db, settings, include_secrets=False)
-            if not bool(site.get("enabled")):
-                raise PortalError("后台尚未启用小程序 WebSocket，请联系管理员。")
-            websocket_key = re.sub(r"\s+", "", str(form.get("websocket_key", "")))
-            if not websocket_key or len(websocket_key) > 512:
-                raise PortalError("小程序 WebSocket 卡密不能为空且不能超过 512 个字符。")
-            if any(ord(char) < 0x20 or ord(char) == 0x7F for char in websocket_key):
-                raise PortalError("小程序 WebSocket 卡密包含无效字符。")
-            result = await run_in_threadpool(
-                test_im3_socketio_connection,
-                {
-                    **site,
-                    "key": websocket_key,
-                    "require_card_authorization": True,
-                },
-            )
-            if not isinstance(result, dict) or result.get("success") is not True:
-                code = str(result.get("code", "websocket_card_rejected")) if isinstance(result, dict) else "websocket_card_rejected"
-                message = str(result.get("message", "网站未确认 join_room")) if isinstance(result, dict) else "网站未确认 join_room"
-                raise PortalError(f"小程序 WebSocket 卡密验证失败（{code}）：{message[:180]}")
-            websocket_status = remote_store.save_group_websocket_access_key(
-                db,
-                normalized_group,
-                websocket_key,
-                settings,
-            )
-            verified = request.session.get("websocket_license_verified", {})
-            if not isinstance(verified, dict):
-                verified = {}
-            verified[normalized_group] = {
-                "verified_at": int(datetime.now(timezone.utc).timestamp()),
-                "card_mask": websocket_status.get("card_mask", ""),
-            }
-            request.session["websocket_license_verified"] = verified
-            add_audit_log(
-                db,
-                user,
-                normalized_group,
-                "websocket_license_verify",
-                "连接用户小程序 WebSocket 卡密",
-                request,
-                {
-                    "card_mask": websocket_status.get("card_mask", ""),
-                    "site": str(site.get("server_url", ""))[:128],
-                    "bot_type": str(site.get("bot_type", ""))[:64],
-                },
-            )
-            db.commit()
-            _flash(
-                request,
-                "小程序 WebSocket 卡密已由 im3 网站明确授权，已加密保存；Windows 下一次同步会使用该卡密连接网站。",
-                "success",
-            )
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to verify user websocket license group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "小程序 WebSocket 卡密验证失败，请检查后台网站配置和连接日志。", "error")
-        return _redirect(_group_path(user, str(group_id), "#integration-status"))
-
-    @app.post("/user/groups/{group_id}/websocket-license-test")
-    async def test_user_websocket_license(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Recheck the encrypted user website card without asking for it again."""
-
-        user = _require_customer(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, False)
-        if isinstance(access, RedirectResponse):
-            return access
-        try:
-            normalized_group = validate_group_id(str(group_id))
-            websocket_key = remote_store.get_group_websocket_access_key(
-                db, normalized_group, settings
-            )
-            if not websocket_key:
-                raise PortalError("本群还没有保存小程序 WebSocket 卡密，请先输入并验证。")
-            if settings.data_mode != "remote":
-                raise PortalError("当前网页未启用远程同步，用户网站卡无法下发到 Windows。请先启用远程同步。")
-            site = get_im3_socketio_settings(db, settings, include_secrets=False)
-            if not bool(site.get("enabled")):
-                raise PortalError("后台尚未启用小程序 WebSocket，请联系管理员。")
-            result = await run_in_threadpool(
-                test_im3_socketio_connection,
-                {
-                    **site,
-                    "key": websocket_key,
-                    "require_card_authorization": True,
-                },
-            )
-            if isinstance(result, dict) and result.get("success") is True:
-                remote_store.mark_group_websocket_access_verified(
-                    db, normalized_group
-                )
-                db.commit()
-                _flash(request, "小程序 WebSocket 卡密重新检测成功，网站已明确返回授权回执。", "success")
-            else:
-                code = str(result.get("code", "websocket_card_rejected")) if isinstance(result, dict) else "websocket_card_rejected"
-                message = str(result.get("message", "网站未确认 join_room")) if isinstance(result, dict) else "网站未确认 join_room"
-                remote_store.mark_group_websocket_access_failed(db, normalized_group)
-                db.commit()
-                raise PortalError(f"小程序 WebSocket 重新检测失败（{code}）：{message[:180]}")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to retest user websocket license group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "小程序 WebSocket 重新检测失败，请查看后台和 Windows 连接日志。", "error")
-        return _redirect(_group_path(user, str(group_id), "#integration-status"))
 
     @app.post("/user/account/password")
     @app.post("/admin/account/password")
@@ -6029,7 +4193,9 @@ def create_app() -> FastAPI:
         user = _require_admin(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        users = list(db.scalars(select(User).order_by(User.created_at.desc())))
+        users = list(db.scalars(
+            select(User).options(selectinload(User.groups)).order_by(User.created_at.desc())
+        ))
         return templates.TemplateResponse(
             request=request,
             name="admin_users.html",
@@ -6353,206 +4519,6 @@ def create_app() -> FastAPI:
         )
         return _redirect("/admin/deployment")
 
-    @app.get("/admin/websocket", response_class=HTMLResponse)
-    async def admin_websocket_settings(request: Request, db: Session = Depends(get_db)):
-        user = _require_admin(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        # The lifecycle loader stores the latest portal-only configuration on
-        # app.state.  The old route referenced the lifecycle function's local
-        # variable, so opening the page raised NameError and rendered no form.
-        current_websocket_settings = getattr(
-            app.state,
-            "game_websocket_settings",
-            {},
-        )
-        im3_settings = get_im3_socketio_settings(db, settings, include_secrets=False)
-        return templates.TemplateResponse(
-            request=request,
-            name="admin_websocket.html",
-            context=_template_context(
-                request,
-                user,
-                websocket_settings=current_websocket_settings,
-                websocket_endpoint=_websocket_endpoint_url(
-                    request,
-                    current_websocket_settings,
-                ),
-                status={"connections": await app.state.game_ws.status()},
-                im3_settings=im3_settings,
-            ),
-        )
-
-    @app.post("/admin/websocket")
-    async def admin_save_websocket_settings(
-        request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_admin(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        form = await _validated_form(request)
-        operation = str(form.get("operation", "") or "").strip().lower()
-        current_websocket_settings = getattr(
-            app.state, "game_websocket_settings", {}
-        )
-        # The public origin belongs to the reverse proxy request, not an old
-        # form field. Re-derive it on every save so a stale internal address
-        # cannot keep producing Windows handshake failures after a domain or
-        # CDN change.
-        automatic_portal_url = _public_request_origin(request)
-        # The internal route is intentionally not user-configurable. Keeping
-        # one path removes a class of Windows/web mismatches after upgrades.
-        automatic_endpoint_path = "/api/sync/v1/ws"
-        if operation == "test_im3":
-            try:
-                # The test button is part of the same form. Persist the values
-                # first so a freshly entered website/path/type is what gets
-                # tested instead of the previous database row.
-                im3_settings = save_im3_socketio_settings(
-                    db,
-                    enabled=_form_checkbox(form, "im3_enabled"),
-                    server_url=form.get("im3_server_url", "https://im3.vipscum.cn"),
-                    socketio_path=form.get("im3_socketio_path", "/socket.io"),
-                    bot_type=form.get("im3_bot_type", "bot_main"),
-                    settings=settings,
-                    operator_id=user.id,
-                )
-                db.commit()
-                app.state.im3_socketio_settings = im3_settings
-                result = await run_in_threadpool(
-                    test_im3_socketio_connection,
-                    {**im3_settings, "probe_only": True},
-                )
-                prefix = "im3 配置已保存；"
-                _flash(request, prefix + str(result.get("message", "im3 检测完成")), "success" if result.get("success") else "error")
-            except (ValueError, PortalError) as exc:
-                db.rollback()
-                _flash(request, str(exc), "error")
-            return _redirect("/admin/websocket")
-        if operation in {"test_portal", "test_executor"}:
-            try:
-                websocket_settings = save_game_websocket_settings(
-                    db,
-                    enabled=_form_checkbox(form, "enabled"),
-                    game_websocket_enabled=_form_checkbox(form, "game_websocket_enabled"),
-                    max_clients=form.get("max_clients"),
-                    call_timeout=form.get("call_timeout"),
-                    portal_url=automatic_portal_url,
-                    endpoint_path=automatic_endpoint_path,
-                    game_websocket_token=None,
-                    game_executor_enabled=_form_checkbox(form, "game_executor_enabled"),
-                    game_executor_timeout_seconds=form.get("game_executor_timeout_seconds"),
-                    game_executor_websocket_url=form.get("game_executor_websocket_url"),
-                    settings=settings,
-                    operator_id=user.id,
-                    auto_generate_game_websocket_token=True,
-                )
-                db.commit()
-                app.state.game_websocket_settings = websocket_settings
-                if operation == "test_portal":
-                    websocket_result = await probe_game_websocket_connection(
-                        websocket_settings,
-                        timeout_seconds=websocket_settings.get("call_timeout", 20.0),
-                    )
-                else:
-                    websocket_result = await _test_admin_game_executor(
-                        app, websocket_settings
-                    )
-                _flash(
-                    request,
-                    (
-                        "网页游戏入口已保存；"
-                        if operation == "test_portal"
-                        else "实际游戏插件检测："
-                    )
-                    + str(websocket_result.get("message", "检测完成")),
-                    "success" if websocket_result.get("success") else "error",
-                )
-            except (ValueError, PortalError) as exc:
-                db.rollback()
-                _flash(request, str(exc), "error")
-            except Exception:
-                db.rollback()
-                logger.exception("后台 WebSocket 检测失败 operation=%s", operation)
-                _flash(request, "WebSocket 检测失败，请查看网页服务日志。", "error")
-            return _redirect("/admin/websocket")
-        try:
-            websocket_settings = save_game_websocket_settings(
-                db,
-                enabled=_form_checkbox(form, "enabled"),
-                game_websocket_enabled=_form_checkbox(form, "game_websocket_enabled"),
-                max_clients=form.get("max_clients"),
-                call_timeout=form.get("call_timeout"),
-                portal_url=automatic_portal_url,
-                endpoint_path=automatic_endpoint_path,
-                game_websocket_token=None,
-                game_executor_enabled=_form_checkbox(form, "game_executor_enabled"),
-                game_executor_timeout_seconds=(
-                    form.get("game_executor_timeout_seconds")
-                    if "game_executor_timeout_seconds" in form
-                    else None
-                ),
-                game_executor_websocket_url=(
-                    form.get("game_executor_websocket_url")
-                    if "game_executor_websocket_url" in form
-                    else None
-                ),
-                settings=settings,
-                operator_id=user.id,
-                auto_generate_game_websocket_token=True,
-            )
-            app.state.game_websocket_settings = websocket_settings
-            app.state.game_ws.max_clients = websocket_settings["max_clients"]
-            app.state.game_ws.call_timeout = websocket_settings["call_timeout"]
-            im3_settings = save_im3_socketio_settings(
-                db,
-                enabled=_form_checkbox(form, "im3_enabled"),
-                server_url=form.get("im3_server_url", "https://im3.vipscum.cn"),
-                socketio_path=form.get("im3_socketio_path", "/socket.io"),
-                bot_type=form.get("im3_bot_type", "bot_main"),
-                settings=settings,
-                operator_id=user.id,
-            )
-            app.state.im3_socketio_settings = im3_settings
-            audit_executor = dict(websocket_settings.get("game_executor", {}))
-            audit_executor.pop("api_key", None)
-            add_audit_log(
-                db,
-                user,
-                None,
-                "admin_websocket_settings",
-                "更新游戏 WebSocket 设置",
-                request,
-                {
-                    **{
-                        key: value
-                        for key, value in websocket_settings.items()
-                        if key
-                        not in {
-                            "sync_token",
-                            "token_configured",
-                            "game_websocket_token",
-                            "game_websocket_token_configured",
-                            "portal_sync_token_configured",
-                            "game_executor",
-                            "im3_socketio",
-                        }
-                    },
-                    "game_executor": audit_executor,
-                    "im3_socketio": {
-                        "enabled": im3_settings.get("enabled", False),
-                        "server_url": im3_settings.get("server_url", ""),
-                        "bot_type": im3_settings.get("bot_type", "bot_main"),
-                    },
-                },
-            )
-            db.commit()
-            _flash(request, "游戏 WebSocket 设置已保存", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        return _redirect("/admin/websocket")
-
     @app.get("/admin/music-sources", response_class=HTMLResponse)
     def admin_music_sources(request: Request, db: Session = Depends(get_db)):
         user = _require_admin(request, db)
@@ -6739,6 +4705,18 @@ def create_app() -> FastAPI:
             ),
         )
 
+    @app.get("/admin/update/confirm", response_class=HTMLResponse)
+    def confirm_online_update(request: Request, db: Session = Depends(get_db)):
+        user = _require_admin(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        if get_update_status().get("state") in {"queued", "installing"}:
+            return _redirect("/admin/update")
+        ticket = uuid4().hex
+        request.session["online_update_confirmation"] = ticket
+        return templates.TemplateResponse(request=request, name="admin_update_confirm.html",
+            context=_template_context(request, user, confirmation=ticket))
+
     @app.get("/admin/update-log", response_class=HTMLResponse)
     def admin_update_log(request: Request, db: Session = Depends(get_db)):
         """Render shipped release notes for authenticated administrators."""
@@ -6789,19 +4767,24 @@ def create_app() -> FastAPI:
         queue_scheduled = False
         queued_status: dict[str, str] | None = None
         try:
-            upload = form.get("update_package")
-            if upload is None or not hasattr(upload, "read"):
-                raise UpdateError("请选择要上传的 Joker 网页部署 ZIP 包")
-            staged = await stage_update_package(
-                upload,
-                str(form.get("update_authorization", "")),
-            )
+            code = str(form.get("update_authorization", ""))
+            if form.get("source") == "online":
+                ticket = request.session.pop("online_update_confirmation", "")
+                if not ticket or ticket != form.get("confirmation"):
+                    raise UpdateError("请重新点击在线更新并确认")
+                installed = get_installed_release_info()
+                staged = await stage_online_update(code, str(installed.get("version", "")))
+            else:
+                upload = form.get("update_package")
+                if upload is None or not hasattr(upload, "read"):
+                    raise UpdateError("请选择要上传的 Joker 网页部署 ZIP 包")
+                staged = await stage_update_package(upload, code)
             add_audit_log(
                 db,
                 user,
                 None,
                 "portal_update_staged",
-                "通过后台上传网页更新包，等待服务器验证和排队",
+                "后台已接收网页更新包，等待服务器验证和排队",
                 request,
                 {
                     "filename": staged["filename"],
@@ -7040,68 +5023,11 @@ def create_app() -> FastAPI:
             _flash(request, str(exc), "error")
         return _redirect("/admin/email")
 
-    @app.get("/admin/integrations", response_class=HTMLResponse)
-    def admin_integrations(request: Request, db: Session = Depends(get_db)):
-        user = _require_admin(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        # FTP and the business database are customer-owned integrations.  The
-        # old public setting remains readable by migration code, but must not
-        # be edited or tested from the administrator area because it is not
-        # used by any customer's business workflow.
-        _flash(request, "FTP 与业务数据库由每个分群在“服务器与数据库”中单独配置。", "info")
-        return _redirect("/admin/users")
 
-    @app.post("/admin/integrations")
-    async def admin_save_integrations(
-        request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_admin(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        _flash(request, "请进入对应分群的“服务器与数据库”配置 FTP 与业务数据库，管理员不保存公共连接。", "info")
-        return _redirect("/admin/users")
 
-    @app.post("/admin/integrations/test")
-    async def admin_test_integrations(
-        request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_admin(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        _flash(request, "请进入对应用户账号测试其 FTP 或业务数据库连接。", "info")
-        return _redirect("/admin/users")
 
-    def _legacy_integrations_redirect(request: Request) -> RedirectResponse:
-        """Retire the account-wide FTP editor without breaking old bookmarks."""
 
-        _flash(
-            request,
-            "FTP 与数据库必须在对应的分群中设置。请进入目标群后打开“服务器与数据库”。",
-            "info",
-        )
-        return _redirect("/user")
 
-    @app.get("/user/integrations", response_class=HTMLResponse)
-    async def user_integrations(request: Request, db: Session = Depends(get_db)):
-        user = _require_customer(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        return _legacy_integrations_redirect(request)
-
-    @app.post("/user/integrations")
-    @app.post("/user/integrations/browse")
-    @app.post("/user/integrations/select-database")
-    @app.post("/user/integrations/auto-select-database")
-    @app.post("/user/integrations/test")
-    async def user_legacy_integrations_action(
-        request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_customer(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        await _validated_form(request)
-        return _legacy_integrations_redirect(request)
 
     # Group-scoped external integrations.  Credentials remain in the
     # account-isolated portal setting; only the selected profile's public
@@ -7109,1194 +5035,21 @@ def create_app() -> FastAPI:
     # may maintain the owner account's scoped profile from the admin group
     # page, which keeps the feature reachable without moving secrets into a
     # shared administrator setting.
-    def _integration_owner_id(user: User, access: object, db: Session, group_id: str) -> int:
-        if not user.is_admin:
-            return int(user.id)
-        owner_id = getattr(access, "user_id", None)
-        try:
-            normalized = int(owner_id)
-        except (TypeError, ValueError, OverflowError):
-            normalized = 0
-        if normalized > 0:
-            return normalized
-        owner_access = db.scalar(
-            select(GroupAccess).where(GroupAccess.group_id == str(group_id))
-        )
-        try:
-            normalized = int(getattr(owner_access, "user_id", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            normalized = 0
-        if normalized <= 0:
-            raise PortalError("该群没有可用的配置所属账号")
-        return normalized
 
-    def _integration_group_prefix(user: User, group_id: str) -> str:
-        prefix = "/admin/groups" if user.is_admin else "/user/groups"
-        return f"{prefix}/{quote(group_id, safe='')}"
 
-    @app.get("/user/groups/{group_id}/integrations", response_class=HTMLResponse)
-    @app.get("/admin/groups/{group_id}/integrations", response_class=HTMLResponse)
-    async def group_integrations(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        try:
-            if migrate_legacy_group_ftp_connections(
-                db, owner_id, group_id, user.id
-            ):
-                db.commit()
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        profiles = list_integration_profiles(db, owner_id, group_id=group_id)
-        ftp_connections = list_ftp_connections(db, owner_id, group_id)
-        requested_profile_raw = str(
-            request.query_params.get("profile_id", "") or ""
-        ).strip()
-        creating_profile = str(request.query_params.get("new", "")) == "1"
-        if creating_profile and not requested_profile_raw:
-            requested_profile_raw = "server-" + uuid4().hex[:10]
-        try:
-            requested_profile = (
-                normalize_integration_profile_id(requested_profile_raw)
-                if requested_profile_raw
-                else ""
-            )
-        except PortalError:
-            _flash(request, "服务器配置编号格式不正确，已切换到当前使用服务器。", "warning")
-            requested_profile = ""
-        active_profile = get_active_integration_profile(db, owner_id, group_id)
-        profile_id = requested_profile or active_profile or "default"
-        # A valid, explicitly requested ID may be a brand-new profile.  Keep
-        # it so the form renders an empty editor and the subsequent POST can
-        # create it; only an omitted/invalid request should fall back to the
-        # currently active stored profile.
-        available_profile_ids = {
-            str(item.get("profile_id", "") or "").strip()
-            for item in profiles
-            if isinstance(item, dict) and str(item.get("profile_id", "") or "").strip()
-        }
-        if not requested_profile and available_profile_ids and profile_id not in available_profile_ids:
-            _flash(request, "服务器不存在，已切换到当前使用服务器。", "warning")
-            profile_id = (
-                "default"
-                if "default" in available_profile_ids
-                else sorted(available_profile_ids)[0]
-            )
-        requested_ftp_raw = str(request.query_params.get("ftp_id", "") or "").strip()
-        creating_ftp = str(request.query_params.get("new_ftp", "")) == "1"
-        if creating_ftp and not requested_ftp_raw:
-            requested_ftp_raw = "ftp-" + uuid4().hex[:10]
-        try:
-            requested_ftp = (
-                normalize_integration_profile_id(requested_ftp_raw)
-                if requested_ftp_raw
-                else ""
-            )
-        except PortalError:
-            _flash(request, "FTP 连接 ID 格式不正确，已切换到可用连接。", "warning")
-            requested_ftp = ""
-        ftp_connection_id = requested_ftp or next(
-            (
-                str(item.get("ftp_connection_id", "") or "")
-                for item in ftp_connections
-                if str(item.get("ftp_connection_id", "") or "")
-            ),
-            "ftp-" + uuid4().hex[:10],
-        )
-        browse_requested = str(request.query_params.get("browse", "")) == "1"
-        browse_path = str(request.query_params.get("ftp_path", "")).strip()[:1024]
-        ftp_browser = None
-        if browse_requested:
-            try:
-                ftp_browser = await run_in_threadpool(
-                    _run_saved_ftp_browse,
-                    browse_path or None,
-                    owner_id,
-                    settings,
-                    group_id,
-                    profile_id,
-                )
-            except (ValueError, PortalError) as exc:
-                _flash(request, str(exc), "error")
-        try:
-            game_server_values = get_feature_values(
-                group_id, "game_servers", db
-            )
-        except (PortalError, ValueError):
-            # The server/database page must remain available when an older
-            # group has a malformed optional game connection row.  The editor
-            # will replace it on the next successful save.
-            game_server_values = {}
-        raw_game_profiles = game_server_values.get("profiles", [])
-        raw_game_profiles = (
-            raw_game_profiles if isinstance(raw_game_profiles, list) else []
-        )
-        game_by_integration: dict[str, dict] = {}
-        for raw_game_profile in raw_game_profiles:
-            if not isinstance(raw_game_profile, dict):
-                continue
-            game_profile = deepcopy(raw_game_profile)
-            game_profile_id = str(game_profile.get("id", "") or "").strip()
-            integration_id = str(
-                game_profile.get("integration_profile_id", "") or game_profile_id
-            ).strip()
-            if integration_id and integration_id not in game_by_integration:
-                game_by_integration[integration_id] = game_profile
-        decorated_profiles: list[dict] = []
-        for raw_profile in profiles:
-            profile = deepcopy(raw_profile)
-            profile_id_value = str(profile.get("profile_id", "") or "").strip()
-            profile["game"] = deepcopy(game_by_integration.get(profile_id_value, {}))
-            decorated_profiles.append(profile)
-        current_game_profile = deepcopy(game_by_integration.get(profile_id, {}))
-        current_ftp_connection_id = str(
-            get_integration_config_view(
-                db, owner_id, group_id=group_id, profile_id=profile_id
-            ).get("ftp_connection_id", "")
-            or ""
-        ).strip()
-        if not current_ftp_connection_id:
-            # The connection identifier remains an internal implementation
-            # detail.  A fresh random value avoids collisions for two long
-            # server profile IDs while each later edit reuses this same row.
-            current_ftp_connection_id = "ftp-" + uuid4().hex[:12]
-        return templates.TemplateResponse(
-            request=request,
-                name="group_integrations.html",
-            context=_template_context(
-                request,
-                user,
-                group_id=group_id,
-                integration_group_mode=True,
-                integration_group_id=group_id,
-                integration_profiles=decorated_profiles,
-                integration_profile_id=profile_id,
-                integration_creating_profile=creating_profile,
-                ftp_connections=ftp_connections,
-                ftp_connection_id=ftp_connection_id,
-                ftp_connection_creating=creating_ftp,
-                ftp_connection=get_ftp_connection_view(
-                    db, owner_id, group_id, ftp_connection_id
-                ),
-        integration_config=get_integration_config_view(
-                    db,
-                    owner_id,
-                    group_id=group_id,
-                    profile_id=profile_id,
-                ),
-                unified_ftp_connection_id=current_ftp_connection_id,
-                game_server_profile=current_game_profile,
-                game_server_enabled=bool(game_server_values.get("enabled", False)),
-                integration_prefix=_integration_group_prefix(user, group_id),
-                integration_title=f"群 {group_id} · 服务器与数据库",
-                integration_description="当前群可配置多台 SCUM 服务器；每台服务器独立保存 FTP 与数据库选择，SteamID 验证只读查询，签到只写入当前使用服务器的数据库。",
-                integration_scope_label=(
-                    f"管理员维护群 {group_id} · 所属账号 {owner_id}"
-                    if user.is_admin
-                    else f"仅群 {group_id} · 当前账号"
-                ),
-                integration_back_url=_group_path(user, group_id),
-                integration_back_label="返回群配置",
-                ftp_browser=ftp_browser,
-                ftp_browser_requested=browse_requested,
-                ftp_browser_path=browse_path,
-            ),
-        )
 
-    @app.post("/user/groups/{group_id}/integrations/server")
-    @app.post("/admin/groups/{group_id}/integrations/server")
-    async def save_unified_group_server(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Save one game server together with its private FTP binding.
 
-        The storage remains backward compatible: legacy shared FTP records
-        stay readable, while new edits bind the selected server to exactly one
-        connection.  Windows still receives only the database snapshot and
-        game connection descriptor, never the FTP credential.
-        """
 
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        original_profile_id = str(
-            form.get("original_profile_id", profile_id) or profile_id
-        ).strip()
-        requested_connection_id = str(
-            form.get("ftp_connection_id", "") or ""
-        ).strip()
-        requested_game_profile_id = str(
-            form.get("game_profile_id", "") or ""
-        ).strip()
-        activate = str(form.get("activate_profile", "")).lower() in {
-            "on", "1", "true"
-        }
-        game_enabled = _form_checkbox(form, "game_enabled")
-        redirect_browse = False
-        try:
-            profile_id = normalize_integration_profile_id(profile_id)
-            original_profile_id = (
-                normalize_integration_profile_id(original_profile_id)
-                if original_profile_id
-                else ""
-            )
-            if original_profile_id and original_profile_id != profile_id:
-                rename_integration_profile(
-                    db,
-                    owner_id,
-                    group_id,
-                    original_profile_id,
-                    profile_id,
-                    user.id,
-                )
-                # Keep an existing game row attached to the renamed
-                # integration archive.  The WebSocket secret stays encrypted
-                # inside the existing row; the blank URL tells the service to
-                # retain it while only changing the public association.
-                renamed_game_values = get_feature_values(group_id, "game_servers", db)
-                renamed_game_profiles = renamed_game_values.get("profiles", [])
-                renamed_game = next(
-                    (
-                        item
-                        for item in renamed_game_profiles
-                        if isinstance(item, dict)
-                        and str(item.get("integration_profile_id", "") or "").strip()
-                        == original_profile_id
-                    ),
-                    None,
-                )
-                if renamed_game is not None:
-                    apply_game_server_profile_action(
-                        group_id,
-                        "save",
-                        profile_id=str(renamed_game.get("id", "") or original_profile_id),
-                        name=str(renamed_game.get("name", "") or profile_id),
-                        host=str(renamed_game.get("host", "") or ""),
-                        port=renamed_game.get("port", 28016),
-                        executor_type=str(renamed_game.get("type", "plugin_websocket") or "plugin_websocket"),
-                        timeout_seconds=renamed_game.get("timeout_seconds", 10),
-                        profile_enabled=renamed_game.get("enabled", True),
-                        integration_profile_id=profile_id,
-                        db=db,
-                        updated_by=user.id,
-                    )
-            current = get_integration_config_view(
-                db, owner_id, group_id=group_id, profile_id=profile_id
-            )
-            selected_database_profile = str(
-                form.get("database_profile_id", profile_id) or profile_id
-            ).strip()
-            if (
-                original_profile_id
-                and original_profile_id != profile_id
-                and selected_database_profile == original_profile_id
-            ):
-                selected_database_profile = profile_id
-            selected_database_profile = normalize_integration_profile_id(
-                selected_database_profile
-            )
-            # Reusing another server's database also reuses its saved FTP
-            # connection.  Do not overwrite that connection with the current
-            # form's credentials; the current server still keeps its own
-            # editable metadata while the database source is explicit.
-            selected_database_view = None
-            if selected_database_profile != profile_id:
-                selected_database_view = get_integration_config_view(
-                    db,
-                    owner_id,
-                    group_id=group_id,
-                    profile_id=selected_database_profile,
-                )
-                selected_connection_id = str(
-                    selected_database_view.get("ftp_connection_id", "") or ""
-                ).strip()
-                if not selected_connection_id:
-                    raise PortalError("选择的服务器数据库没有可用 FTP 连接")
-                requested_connection_id = selected_connection_id
-            connection_id = str(
-                (selected_database_view or {}).get("ftp_connection_id", "")
-                if selected_database_view is not None
-                else current.get("ftp_connection_id", "") or requested_connection_id
-            ).strip()
-            if not connection_id:
-                connection_id = "ftp-" + uuid4().hex[:12]
-            connection_id = normalize_integration_profile_id(connection_id)
 
-            ftp_form = dict(form)
-            ftp_form["ftp_connection_name"] = (
-                str(form.get("profile_name", "") or "").strip() or profile_id
-            )[:72] + " FTP"
-            if selected_database_view is None or connection_id != str(
-                selected_database_view.get("ftp_connection_id", "") or ""
-            ).strip():
-                save_ftp_connection(
-                    db,
-                    settings,
-                    ftp_form,
-                    user.id,
-                    owner_id=owner_id,
-                    group_id=group_id,
-                    ftp_connection_id=connection_id,
-                )
-                # The server/database binding below validates against the
-                # persisted group FTP map. Flush the new connection first so
-                # a first-time "server + FTP + database" save never reads
-                # the pre-save payload and reports a false missing-FTP error.
-                db.flush()
 
-            binding_form = dict(form)
-            binding_form["ftp_connection_id"] = connection_id
-            binding_form["database_profile_id"] = selected_database_profile
-            # A shared database belongs to its source server.  Ignore a local
-            # path posted by this form so saving metadata on the current server
-            # can never overwrite or retarget the shared database.
-            if selected_database_profile != profile_id:
-                binding_form.pop("database_path", None)
-            config = save_server_database_binding(
-                db,
-                binding_form,
-                user.id,
-                owner_id=owner_id,
-                group_id=group_id,
-                profile_id=profile_id,
-                activate=activate,
-            )
-            db.flush()
 
-            current_game_values = get_feature_values(group_id, "game_servers", db)
-            current_game_profiles = current_game_values.get("profiles", [])
-            current_game_profiles = (
-                current_game_profiles
-                if isinstance(current_game_profiles, list)
-                else []
-            )
-            game_profile_id = requested_game_profile_id or profile_id
-            existing_game = next(
-                (
-                    item
-                    for item in current_game_profiles
-                    if isinstance(item, dict)
-                    and str(item.get("id", "") or "").strip() == game_profile_id
-                ),
-                None,
-            )
-            if existing_game is not None:
-                existing_game_integration_id = str(
-                    existing_game.get("integration_profile_id", "") or ""
-                ).strip()
-                if existing_game_integration_id:
-                    if existing_game_integration_id != profile_id:
-                        existing_game = None
-                elif game_profile_id != profile_id:
-                    # An unlinked legacy row is safe to reuse only when its
-                    # game ID is the same as this server bundle ID.
-                    existing_game = None
-            # Reject a stale hidden game ID: FTP/database and game settings
-            # must stay attached to the same server bundle in this group.
-            if existing_game is None:
-                existing_game = next(
-                    (
-                        item
-                        for item in current_game_profiles
-                        if isinstance(item, dict)
-                        and str(item.get("integration_profile_id", "") or "").strip()
-                        == profile_id
-                    ),
-                    None,
-                )
-                game_profile_id = (
-                    str(existing_game.get("id", "") or "").strip()
-                    if existing_game is not None
-                    else profile_id
-                )
-            if not user.is_admin and existing_game is not None:
-                stored_enabled = existing_game.get("enabled", True)
-                if isinstance(stored_enabled, str):
-                    stored_enabled = stored_enabled.strip().lower() not in {
-                        "", "0", "false", "off", "no"
-                    }
-                game_enabled = bool(stored_enabled)
-            # The actual plugin URL/API key belongs to the administrator's
-            # server profile. Customers only verify the corresponding game
-            # card and must never overwrite this backend connection.
-            websocket_url = (
-                str(form.get("websocket_url", "") or "").strip()
-                if user.is_admin
-                else ""
-            )
-            has_game_input = bool(websocket_url)
-            if not user.is_admin and game_enabled and existing_game is None:
-                raise PortalError("请联系管理员先配置本服务器的游戏连接，用户只需验证对应游戏卡密")
-            game_timeout = str(
-                form.get(
-                    "timeout_seconds",
-                    existing_game.get("timeout_seconds", 10)
-                    if existing_game is not None
-                    else 10,
-                )
-                or 10
-            ).strip()
-            # A database-only server is valid.  Creating a game connection,
-            # however, still requires the complete documented WebSocket URL.
-            if game_enabled or existing_game is not None or has_game_input:
-                apply_game_server_profile_action(
-                    group_id,
-                    "save",
-                    profile_id=game_profile_id,
-                    name=str(form.get("profile_name", "") or "").strip(),
-                    websocket_url=websocket_url,
-                    timeout_seconds=game_timeout,
-                    profile_enabled=game_enabled,
-                    integration_profile_id=profile_id,
-                    db=db,
-                    updated_by=user.id,
-                )
-                if activate and game_enabled:
-                    apply_game_server_profile_action(
-                        group_id,
-                        "activate",
-                        profile_id=game_profile_id,
-                        db=db,
-                        updated_by=user.id,
-                    )
 
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            _snapshot_and_log(
-                request,
-                db,
-                user,
-                group_id,
-                "group_server_save",
-                f"保存群 {group_id} 游戏服务器 {profile_id}",
-                {
-                    "profile_id": profile_id,
-                    "ftp_connection_id": connection_id,
-                    "game_profile_id": game_profile_id,
-                    "game_enabled": game_enabled,
-                    "database_selected": bool(
-                        config.get("database", {}).get("sqlite_path", "")
-                    ),
-                },
-            )
-            test_after_save = str(form.get("test_after_save", "") or "").strip().lower()
-            server_name = str(form.get("profile_name", "") or "").strip() or profile_id
-            database_name = str(
-                config.get("database", {}).get("display_name", "")
-                or config.get("database", {}).get("database", "")
-                or config.get("database", {}).get("sqlite_path", "")
-                or "未命名数据库"
-            ).strip()
-            if test_after_save in {"ftp", "database"}:
-                test_label = "数据库" if test_after_save == "database" else "FTP"
-                try:
-                    # The validation worker owns a separate session.  Commit
-                    # the server binding first so a brand-new FTP/database
-                    # configuration is immediately visible to that worker.
-                    # The binding stays saved even when the external check
-                    # fails, which lets the user correct it without retyping.
-                    db.commit()
-                    if test_after_save == "database":
-                        database_path = str(
-                            config.get("database", {}).get("sqlite_path", "")
-                            or ""
-                        ).strip()
-                        if not database_path:
-                            raise PortalError("请先填写远程 SQLite 数据库文件路径")
-                        validated = await run_in_threadpool(
-                            _run_validate_saved_ftp_database,
-                            owner_id,
-                            database_path,
-                            settings,
-                            group_id,
-                            profile_id,
-                            include_snapshot=True,
-                        )
-                        if not isinstance(validated, tuple) or len(validated) != 2:
-                            raise PortalError("FTP 数据库快照下载失败，请稍后重试")
-                        resolved_path, snapshot_bytes = validated
-                        snapshot_result = save_database_snapshot(
-                            db, owner_id, group_id, profile_id, snapshot_bytes
-                        )
-                        _sync_group_integration_profile(
-                            db, group_id, owner_id, user.id
-                        )
-                        db.commit()
-                        test_result = (
-                            f"服务器「{server_name}」的数据库「{database_name}」"
-                            f"连接成功，测试成功（{resolved_path}；"
-                            f"Windows 快照版本 {snapshot_result['revision']}）"
-                        )
-                    else:
-                        test_result = await run_in_threadpool(
-                            _run_saved_integration_test,
-                            "ftp",
-                            owner_id,
-                            settings,
-                            group_id,
-                            profile_id,
-                        )
-                    _flash(request, test_result, "success")
-                    redirect_browse = test_after_save == "ftp"
-                except (ValueError, PortalError) as exc:
-                    # The save is already committed. Keep that fact visible so
-                    # the user can correct the FTP details without losing the
-                    # server/profile binding just created.
-                    _flash(
-                        request,
-                        f"服务器「{server_name}」已保存，但 {test_label} 检测失败：{exc}",
-                        "error",
-                    )
-            else:
-                _flash(
-                    request,
-                    f"服务器「{server_name}」与数据库「{database_name}」已保存。"
-                    "SteamID 验证会只读查询，签到会实际写入这台服务器的数据库。",
-                    "success",
-                )
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to save unified game server group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "游戏服务器保存失败，请稍后重试。", "error")
-        target = f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}"
-        if redirect_browse:
-            target += "&browse=1"
-        return _redirect(target)
 
-    @app.post("/user/groups/{group_id}/integrations/server/delete")
-    @app.post("/admin/groups/{group_id}/integrations/server/delete")
-    async def delete_unified_group_server(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Remove one server bundle without touching a sibling server."""
 
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        try:
-            profile_id = normalize_integration_profile_id(profile_id)
-            current = get_integration_config_view(
-                db, owner_id, group_id=group_id, profile_id=profile_id
-            )
-            connection_id = str(current.get("ftp_connection_id", "") or "").strip()
-            current_game_values = get_feature_values(group_id, "game_servers", db)
-            current_game_profiles = current_game_values.get("profiles", [])
-            current_game_profiles = (
-                current_game_profiles
-                if isinstance(current_game_profiles, list)
-                else []
-            )
-            linked_game_profile = next(
-                (
-                    item
-                    for item in current_game_profiles
-                    if isinstance(item, dict)
-                    and (
-                        str(item.get("integration_profile_id", "") or "").strip()
-                        == profile_id
-                        or (
-                            not str(item.get("integration_profile_id", "") or "").strip()
-                            and str(item.get("id", "") or "").strip() == profile_id
-                        )
-                    )
-                ),
-                None,
-            )
-            game_profile_id = (
-                str(linked_game_profile.get("id", "") or "").strip()
-                if linked_game_profile
-                else ""
-            )
-            if game_profile_id:
-                apply_game_server_profile_action(
-                    group_id,
-                    "delete",
-                    profile_id=game_profile_id,
-                    db=db,
-                    updated_by=user.id,
-                )
-            delete_integration_profile(db, owner_id, group_id, profile_id, user.id)
-            if connection_id:
-                # A legacy connection may deliberately serve another profile.
-                # Delete only when it became unused after this bundle removal.
-                connection = get_ftp_connection_view(
-                    db, owner_id, group_id, connection_id
-                )
-                if int(connection.get("bound_count", 0) or 0) == 0:
-                    delete_ftp_connection(
-                        db, owner_id, group_id, connection_id, user.id
-                    )
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            _snapshot_and_log(
-                request,
-                db,
-                user,
-                group_id,
-                "group_server_delete",
-                f"删除群 {group_id} 游戏服务器 {profile_id}",
-                {"profile_id": profile_id, "game_profile_id": game_profile_id},
-            )
-            _flash(request, "游戏服务器及其未被其他服务器使用的 FTP 连接已删除。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to delete unified game server group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "删除游戏服务器失败，请稍后重试。", "error")
-        return _redirect(f"{prefix}/integrations")
 
-    @app.post("/user/groups/{group_id}/integrations/server/status")
-    @app.post("/admin/groups/{group_id}/integrations/server/status")
-    async def set_unified_group_server_status(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        enabled = _form_checkbox(form, "enabled")
-        try:
-            profile_id = normalize_integration_profile_id(profile_id)
-            set_integration_profile_enabled(
-                db, owner_id, group_id, profile_id, enabled, user.id
-            )
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            _snapshot_and_log(
-                request,
-                db,
-                user,
-                group_id,
-                "group_server_enable" if enabled else "group_server_pause",
-                f"{'启用' if enabled else '暂停'}群 {group_id} 游戏服务器 {profile_id}",
-                {"profile_id": profile_id, "enabled": enabled},
-            )
-            db.commit()
-            _flash(request, "服务器已启用。" if enabled else "服务器已暂停。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to change unified game server status group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "服务器状态保存失败，请稍后重试。", "error")
-        return _redirect(f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}")
 
-    @app.post("/user/groups/{group_id}/integrations")
-    @app.post("/admin/groups/{group_id}/integrations")
-    async def save_group_integrations(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "default") or "default").strip()
-        activate = str(form.get("activate_profile", "")) in {"on", "1", "true"}
-        try:
-            config = save_server_database_binding(
-                db,
-                form,
-                user.id,
-                owner_id=owner_id,
-                group_id=group_id,
-                profile_id=profile_id,
-                activate=activate,
-            )
-            # The profile row and the Windows-safe projection share this
-            # request transaction so a failed projection cannot advertise a
-            # database that Windows will not be able to validate.
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            add_audit_log(
-                db,
-                user,
-                group_id,
-                "group_integrations_config",
-                f"更新群 {group_id} 服务器 {profile_id}",
-                request,
-                {"profile_id": profile_id, "config": config},
-            )
-            db.commit()
-            _flash(request, "服务器已保存；FTP 连接与数据库选择保持独立。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        target = f"{_integration_group_prefix(user, group_id)}/integrations?profile_id={quote(profile_id, safe='')}"
-        return _redirect(target)
 
-    @app.post("/user/groups/{group_id}/integrations/ftp-connections")
-    @app.post("/admin/groups/{group_id}/integrations/ftp-connections")
-    async def save_group_ftp_connection(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        connection_id = str(form.get("ftp_connection_id", "") or "").strip()
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        try:
-            connection = save_ftp_connection(
-                db,
-                settings,
-                form,
-                user.id,
-                owner_id=owner_id,
-                group_id=group_id,
-                ftp_connection_id=connection_id,
-            )
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            invalidated = list(connection.get("invalidated_profile_ids", []) or [])
-            add_audit_log(
-                db,
-                user,
-                group_id,
-                "group_ftp_connection_save",
-                f"保存群 {group_id} FTP 连接 {connection_id}",
-                request,
-                {"ftp_connection_id": connection_id, "invalidated_profiles": invalidated},
-            )
-            db.commit()
-            suffix = (
-                "；已使引用它的数据库快照失效"
-                if invalidated
-                else ""
-            )
-            _flash(request, f"FTP 连接 {connection_id} 已独立保存{suffix}。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        target = f"{prefix}/integrations?ftp_id={quote(connection_id, safe='')}"
-        if profile_id:
-            target += f"&profile_id={quote(profile_id, safe='')}"
-        return _redirect(target)
 
-    @app.post("/user/groups/{group_id}/integrations/ftp-connections/delete")
-    @app.post("/admin/groups/{group_id}/integrations/ftp-connections/delete")
-    async def delete_group_ftp_connection(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        connection_id = str(form.get("ftp_connection_id", "") or "").strip()
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        detach_bound_profiles = _form_checkbox(form, "detach_bound_profiles")
-        try:
-            detached_profiles = delete_ftp_connection(
-                db,
-                owner_id,
-                group_id,
-                connection_id,
-                user.id,
-                detach_bound_profiles=detach_bound_profiles,
-            )
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            add_audit_log(
-                db,
-                user,
-                group_id,
-                "group_ftp_connection_delete",
-                f"删除群 {group_id} FTP 连接 {connection_id}",
-                request,
-                {"ftp_connection_id": connection_id},
-            )
-            db.commit()
-            if detached_profiles:
-                _flash(
-                    request,
-                    f"FTP 连接 {connection_id} 已删除；已解除服务器 "
-                    f"{'、'.join(detached_profiles[:5])} 的数据库绑定。",
-                    "success",
-                )
-            else:
-                _flash(request, f"FTP 连接 {connection_id} 已删除。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        target = f"{prefix}/integrations"
-        if profile_id:
-            target += f"?profile_id={quote(profile_id, safe='')}"
-        return _redirect(target)
-
-    @app.post("/user/groups/{group_id}/integrations/browse")
-    @app.post("/admin/groups/{group_id}/integrations/browse")
-    async def browse_group_integrations(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "default") or "default").strip()
-        path = str(form.get("ftp_path", "")).strip()[:1024]
-        target = f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}&browse=1"
-        if path:
-            target += "&ftp_path=" + quote(path, safe="")
-        return _redirect(target)
-
-    @app.post("/user/groups/{group_id}/integrations/select-database")
-    @app.post("/admin/groups/{group_id}/integrations/select-database")
-    async def select_group_ftp_database(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "default") or "default").strip()
-        path = str(form.get("database_path", "")).strip()[:1024]
-        browse_path = str(form.get("ftp_path", "")).strip()[:1024]
-        source = str(form.get("selection_source", "manual")).strip().lower()
-        try:
-            selected = save_ftp_database_selection(
-                db,
-                owner_id,
-                path,
-                owner_id,
-                source=source,
-                group_id=group_id,
-                profile_id=profile_id,
-            )
-            selected_database = selected.get("database") or {}
-            selected_name = str(selected.get("profile_name") or profile_id).strip()
-            selected_database_name = str(
-                selected_database.get("display_name", "")
-                or selected_database.get("database", "")
-                or path
-            ).strip()
-            add_audit_log(
-                db,
-                user,
-                group_id,
-                "group_database_select",
-                f"群 {group_id} 选择服务器数据库",
-                request,
-                {
-                    "profile_id": profile_id,
-                    "engine": selected["database"]["engine"],
-                    "sqlite_path": selected_database.get("sqlite_path", ""),
-                    "selection_source": selected_database.get("selection_source", "ftp"),
-                },
-            )
-            db.commit()
-            # The selected database is already committed and usable by the
-            # Linux-side SteamID/sign-in paths.  Publishing its safe Windows
-            # projection must never turn a successful database choice into a
-            # failed web action when the client is temporarily offline.
-            try:
-                _sync_group_integration_profile(db, group_id, owner_id, user.id)
-                db.commit()
-            except Exception:
-                db.rollback()
-                logger.warning(
-                    "Database selection saved but Windows projection is pending group_id=%s profile_id=%s",
-                    group_id,
-                    profile_id,
-                    exc_info=True,
-                )
-            _flash(
-                request,
-                f"服务器「{selected_name}」已选择数据库「{selected_database_name}」。"
-                "SteamID 验证和签到现在使用此数据库；Windows 会在下一次心跳同步当前设置。",
-                "success",
-            )
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception as exc:
-            db.rollback()
-            logger.exception(
-                "Unable to select FTP database group_id=%s profile_id=%s request_id=%s",
-                group_id,
-                profile_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(
-                request,
-                f"数据库选择处理失败（{type(exc).__name__}），本次保存已撤销；"
-                "请在网页后台日志中查看 FTP 数据库选择错误。",
-                "error",
-            )
-        target = f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}&browse=1"
-        if browse_path:
-            target += "&ftp_path=" + quote(browse_path, safe="")
-        return _redirect(target)
-
-    @app.post("/user/groups/{group_id}/integrations/auto-select-database")
-    @app.post("/admin/groups/{group_id}/integrations/auto-select-database")
-    async def auto_select_group_ftp_database(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "default") or "default").strip()
-        try:
-            path = await run_in_threadpool(
-                _run_auto_select_ftp_database,
-                owner_id,
-                settings,
-                group_id,
-                profile_id,
-            )
-            if not path:
-                raise PortalError("FTP 中未找到 beijixiong.db，请浏览目录后手动选择数据库文件")
-            selected = save_ftp_database_selection(
-                db,
-                owner_id,
-                path,
-                user.id,
-                source="auto",
-                group_id=group_id,
-                profile_id=profile_id,
-            )
-            selected_database = selected.get("database") or {}
-            selected_name = str(selected.get("profile_name") or profile_id).strip()
-            selected_database_name = str(
-                selected_database.get("display_name", "")
-                or selected_database.get("database", "")
-                or path
-            ).strip()
-            add_audit_log(
-                db,
-                user,
-                group_id,
-                "group_database_auto_select",
-                f"群 {group_id} 自动选择服务器数据库",
-                request,
-                {
-                    "profile_id": profile_id,
-                    "sqlite_path": selected_database.get("sqlite_path", ""),
-                    "selection_source": selected_database.get("selection_source", "auto"),
-                },
-            )
-            db.commit()
-            try:
-                _sync_group_integration_profile(db, group_id, owner_id, user.id)
-                db.commit()
-            except Exception:
-                db.rollback()
-                logger.warning(
-                    "Automatic database selection saved but Windows projection is pending group_id=%s profile_id=%s",
-                    group_id,
-                    profile_id,
-                    exc_info=True,
-                )
-            _flash(
-                request,
-                f"服务器「{selected_name}」已选择数据库「{selected_database_name}」。"
-                "SteamID 验证和签到现在使用此数据库；Windows 会在下一次心跳同步当前设置。",
-                "success",
-            )
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception as exc:
-            db.rollback()
-            logger.exception(
-                "Unable to auto-select FTP database group_id=%s profile_id=%s request_id=%s",
-                group_id,
-                profile_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(
-                request,
-                f"数据库自动选择处理失败（{type(exc).__name__}），本次保存已撤销；"
-                "请在网页后台日志中查看 FTP 数据库选择错误。",
-                "error",
-            )
-        return _redirect(
-            f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}&browse=1"
-        )
-
-    @app.post("/user/groups/{group_id}/integrations/test")
-    @app.post("/admin/groups/{group_id}/integrations/test")
-    async def test_group_integrations(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "default") or "default").strip()
-        target = str(form.get("target", "both")).strip().lower()[:16]
-        try:
-            result = await run_in_threadpool(
-                _run_saved_integration_test,
-                target,
-                owner_id,
-                settings,
-                group_id,
-                profile_id,
-            )
-            add_audit_log(
-                db,
-                user,
-                group_id,
-                "group_integrations_test",
-                f"测试群 {group_id} 服务器 {profile_id} 的 {target} 连接",
-                request,
-                {"profile_id": profile_id, "target": target, "success": True},
-            )
-            db.commit()
-            _flash(request, result, "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        return _redirect(
-            f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}"
-        )
-
-    @app.post("/user/groups/{group_id}/integration-profiles/activate")
-    @app.post("/admin/groups/{group_id}/integration-profiles/activate")
-    async def activate_group_integration_profile(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        try:
-            set_active_integration_profile(db, owner_id, group_id, profile_id, user.id)
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            db.commit()
-            current_view = get_integration_config_view(
-                db, owner_id, group_id=group_id, profile_id=profile_id
-            )
-            current_name = str(current_view.get("profile_name") or profile_id).strip()
-            _flash(request, f"已将服务器「{current_name}」设为当前使用服务器。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        return _redirect(f"{prefix}/integrations?profile_id={quote(profile_id, safe='')}")
-
-    @app.post("/user/groups/{group_id}/integration-profiles/delete")
-    @app.post("/admin/groups/{group_id}/integration-profiles/delete")
-    async def delete_group_integration_profile(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        group_id = validate_group_id(str(group_id))
-        owner_id = _integration_owner_id(user, access, db, group_id)
-        prefix = _integration_group_prefix(user, group_id)
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "") or "").strip()
-        try:
-            deleted = delete_integration_profile(db, owner_id, group_id, profile_id, user.id)
-            db.flush()
-            _sync_group_integration_profile(db, group_id, owner_id, user.id)
-            db.commit()
-            _flash(request, "服务器已删除。", "success")
-        except (ValueError, PortalError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        return _redirect(f"{prefix}/integrations")
 
     @app.post("/admin/licenses/generate")
     async def admin_generate_licenses(
@@ -8579,6 +5332,7 @@ def create_app() -> FastAPI:
                     "values": get_global_feature_values(spec.key, config),
                 }
                 for spec in FEATURE_BY_KEY.values()
+                if any(not field.group_only for field in spec.fields)
             ]
         except ValueError as exc:
             _flash(request, str(exc), "error")
@@ -8910,208 +5664,6 @@ def create_app() -> FastAPI:
             )
             can_edit = False
             edit_block_reason = "分群状态暂时无法确认，请刷新页面后重试。"
-        try:
-            game_status = get_group_game_status(group_id, db)
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to load game heartbeat group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            game_status = {
-                "state": "unknown",
-                "active": False,
-                "expire": 0,
-                "expire_text": "暂时无法读取",
-                "card_mask": "",
-                "client_id": "",
-                "last_heartbeat_text": "暂时无法读取 Windows 心跳",
-                "message": "游戏心跳状态暂时无法读取，请稍后刷新。",
-            }
-        if not isinstance(game_status, dict):
-            game_status = {
-                "state": "unknown",
-                "active": False,
-                "expire": 0,
-                "expire_text": "暂时无法读取",
-                "card_mask": "",
-                "client_id": "",
-                "last_heartbeat_text": "暂时无法读取 Windows 心跳",
-                "message": "游戏心跳状态暂时无法读取，请稍后刷新。",
-            }
-        try:
-            websocket_access_status = remote_store.get_group_websocket_access_status(
-                db, group_id
-            )
-            websocket_site_settings = get_im3_socketio_settings(
-                db, settings, include_secrets=False
-            )
-        except Exception:
-            db.rollback()
-            logger.warning(
-                "Unable to load user websocket status group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-                exc_info=True,
-            )
-            websocket_access_status = {
-                "state": "missing",
-                "configured": False,
-                "card_mask": "",
-            }
-            websocket_site_settings = {
-                "enabled": False,
-                "server_url": "",
-                "socketio_path": "/socket.io",
-                "bot_type": "bot_main",
-            }
-        if not isinstance(websocket_site_settings, dict):
-            websocket_site_settings = {
-                "enabled": False,
-                "server_url": "",
-                "socketio_path": "/socket.io",
-                "bot_type": "bot_main",
-            }
-        game_license_verified = False
-        verified_games = request.session.get("game_license_verified", {})
-        if isinstance(verified_games, dict):
-            verified_item = verified_games.get(str(group_id))
-            if isinstance(verified_item, dict):
-                try:
-                    verified_expire = int(verified_item.get("expire", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    verified_expire = 0
-                game_license_verified = bool(
-                    verified_expire == -1
-                    or (
-                        verified_expire > int(datetime.now(timezone.utc).timestamp())
-                        and game_status.get("active")
-                    )
-                )
-        if not isinstance(websocket_access_status, dict):
-            websocket_access_status = {
-                "state": "missing",
-                "configured": False,
-                "card_mask": "",
-            }
-        websocket_license_verified = bool(
-            websocket_access_status.get("state") == "verified"
-            and websocket_access_status.get("configured")
-        )
-        try:
-            game_websocket_config = get_game_websocket_settings(db, settings)
-        except Exception:
-            db.rollback()
-            logger.warning(
-                "Unable to load game websocket settings for group page group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-                exc_info=True,
-            )
-            game_websocket_config = {
-                "enabled": False,
-                "game_websocket_enabled": False,
-                "game_websocket_token_configured": False,
-                "token_configured": False,
-                "portal_url": "",
-                "endpoint_path": "/api/sync/v1/ws",
-            }
-        if not isinstance(game_websocket_config, dict):
-            game_websocket_config = {}
-        game_websocket_config_ready = bool(
-            game_websocket_runtime_enabled(game_websocket_config)
-            and game_websocket_config.get("game_websocket_token_configured")
-        )
-        feature_rows_for_game = view.get("features", [])
-        if not isinstance(feature_rows_for_game, list):
-            feature_rows_for_game = []
-        game_server_feature = next(
-            (
-                item.get("values", {})
-                for item in feature_rows_for_game
-                if isinstance(item, dict)
-                and getattr(item.get("spec"), "key", "") == "game_servers"
-            ),
-            {},
-        )
-        if not isinstance(game_server_feature, dict):
-            game_server_feature = {}
-        game_server_profiles = game_server_feature.get("profiles", [])
-        group_executor_available = bool(
-            game_server_feature.get("enabled")
-            and isinstance(game_server_profiles, list)
-            and any(
-                isinstance(profile, dict) and profile.get("enabled", True)
-                for profile in game_server_profiles
-            )
-        )
-        global_executor = game_websocket_config.get("game_executor", {})
-        global_executor_available = bool(
-            isinstance(global_executor, dict) and global_executor.get("enabled")
-        )
-        try:
-            game_transport = game_websocket_user_view(
-                game_websocket_config,
-                group_authorized=(
-                    True
-                    if game_status.get("state") == "local"
-                    else bool(game_status.get("active"))
-                ),
-                executor_available=bool(
-                    group_executor_available or global_executor_available
-                ),
-                local_mode=game_status.get("state") == "local",
-            )
-        except Exception:
-            logger.warning(
-                "Unable to build game transport view group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-                exc_info=True,
-            )
-            game_transport = game_websocket_user_view(
-                {},
-                group_authorized=False,
-                executor_available=False,
-                local_mode=False,
-            )
-        game_websocket_ready = bool(game_transport["callable"])
-        public_game_websocket_config = {
-            "enabled": bool(game_websocket_config.get("enabled")),
-            "game_websocket_enabled": bool(
-                game_websocket_config.get("game_websocket_enabled")
-            ),
-            "token_configured": bool(
-                game_websocket_config.get("game_websocket_token_configured")
-            ),
-            "endpoint_path": str(
-                game_websocket_config.get("endpoint_path", "/api/sync/v1/ws")
-            ),
-        }
-        # The game-server editor only needs safe profile summaries.  Resolve
-        # the tenant owner for admin views so an administrator can maintain a
-        # customer's server-to-FTP/database link without receiving secrets.
-        integration_profiles = []
-        try:
-            integration_owner_id = int(user.id)
-            if user.is_admin:
-                owner_access = db.scalar(
-                    select(GroupAccess).where(GroupAccess.group_id == str(group_id))
-                )
-                if owner_access is not None:
-                    integration_owner_id = int(owner_access.user_id)
-            integration_profiles = list_integration_profiles(
-                db, integration_owner_id, group_id=group_id
-            )
-        except Exception:
-            db.rollback()
-            logger.warning(
-                "Unable to load integration profile choices group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-                exc_info=True,
-            )
         return templates.TemplateResponse(
             request=request,
             name="group.html",
@@ -9135,21 +5687,6 @@ def create_app() -> FastAPI:
                 console_filter_error=console_filter_error,
                 console_keywords=console_settings["keywords"] or DEFAULT_CONSOLE_KEYWORDS,
                 clone_sources=clone_sources,
-                game_status=game_status,
-                game_license_verified=game_license_verified,
-                game_websocket_config=public_game_websocket_config,
-                game_websocket_config_ready=game_websocket_config_ready,
-                game_websocket_ready=game_websocket_ready,
-                game_transport=game_transport,
-                websocket_access_status=websocket_access_status,
-                websocket_site_settings={
-                    "enabled": bool(websocket_site_settings.get("enabled")),
-                    "server_url": str(websocket_site_settings.get("server_url", ""))[:128],
-                    "socketio_path": str(websocket_site_settings.get("socketio_path", "/socket.io")),
-                    "bot_type": str(websocket_site_settings.get("bot_type", "bot_main")),
-                },
-                websocket_license_verified=websocket_license_verified,
-                integration_profiles=integration_profiles,
                 **view,
             ),
         )
@@ -9254,16 +5791,20 @@ def create_app() -> FastAPI:
                 getattr(request.state, "request_id", ""),
                 exc_info=True,
             )
+            if "application/json" in request.headers.get("accept", ""):
+                return JSONResponse({"detail": "数据库繁忙，请稍后重试。"}, status_code=503, headers={"Retry-After": "5"})
             _flash(
                 request,
                 "当前同步请求暂时遇到数据库锁或连接繁忙，请稍后点击刷新状态后重试。",
                 "warning",
             )
             return _redirect(_group_path(user, group_id, "#sync-flow-title"))
+        if "application/json" in request.headers.get("accept", ""):
+            return JSONResponse({"status": "ok", "message": "已登记上传请求，等待 Windows 下次同步", "status_url": _group_path(user, group_id, "/sync-status")})
         if bool(result.get("already_pending")):
             _flash(
                 request,
-                "本群已经在等待 Windows 补传配置，无需重复请求。",
+                "已重新通知在线 Windows 上传配置。",
                 "info",
             )
         else:
@@ -9309,7 +5850,9 @@ def create_app() -> FastAPI:
                 db, getattr(snapshot, "client_id", "")
             )
             sync = _safe_sync_state(
-                snapshot, offline_after_seconds, client_last_seen_at
+                snapshot, offline_after_seconds, client_last_seen_at,
+                client_states=remote_store.list_sync_client_states(db, [str(group_id)]).get(str(group_id), []),
+                client_liveness=get_execution_client_liveness_map(db),
             )
         else:
             sync = {
@@ -9332,23 +5875,7 @@ def create_app() -> FastAPI:
         # ``sync_state`` also contains a datetime object for internal callers;
         # expose only the stable template fields so this endpoint remains JSON
         # serializable across old and new portal schemas.
-        public_keys = (
-            "online",
-            "pending",
-            "status",
-            "connection_state",
-            "badge",
-            "text",
-            "display_text",
-            "detail",
-            "revision",
-            "applied_revision",
-            "last_seen_text",
-            "saved_at",
-            "saved_by",
-            "refresh_requested",
-        )
-        public_sync = {key: sync.get(key) for key in public_keys}
+        public_sync = {key: sync.get(key) for key in SYNC_STATUS_PUBLIC_FIELDS}
         return JSONResponse(
             {
                 "group_id": str(group_id),
@@ -9610,175 +6137,7 @@ def create_app() -> FastAPI:
             _flash(request, "分群开关机操作失败，请检查网页数据库和 Windows 同步日志。", "error")
         return _redirect(_group_path(user, group_id))
 
-    @app.post("/user/groups/{group_id}/features/scum/reset")
-    @app.post("/admin/groups/{group_id}/features/scum/reset")
-    async def reset_scum_commands(
-        group_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Clear this group's SCUM command overrides and restore defaults."""
 
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        await _validated_form(request)
-        try:
-            values = get_feature_values(group_id, "scum", db)
-            values.update(
-                {
-                    "keyword_command": "查询",
-                    "online_command": "查询在线",
-                }
-            )
-            apply_feature_values(group_id, "scum", values, db, user.id)
-            _snapshot_and_log(
-                request,
-                db,
-                user,
-                group_id,
-                "feature_reset",
-                "清除 SCUM 自定义覆盖并恢复默认",
-                {
-                    "feature": "scum",
-                    "deleted_fields": [
-                        "keyword_command",
-                        "online_command",
-                    ],
-                },
-            )
-            _flash(request, "已清除本群 SCUM 自定义覆盖，恢复为默认指令", "success")
-        except (PortalError, ValueError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to reset SCUM commands group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "删除 SCUM 自定义指令失败，请稍后重试", "error")
-        return _redirect(_group_path(user, group_id, "#feature-scum"))
-
-    @app.post("/user/groups/{group_id}/features/game/reset")
-    @app.post("/admin/groups/{group_id}/features/game/reset")
-    async def reset_game_defaults(
-        group_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Restore starter game commands without deleting bindings or servers."""
-
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        await _validated_form(request)
-        try:
-            reset_game_configuration(group_id, db, user.id)
-            _snapshot_and_log(
-                request,
-                db,
-                user,
-                group_id,
-                "feature_reset",
-                "恢复默认游戏配置",
-                {
-                    "feature": "game",
-                    "reset": ["game_commands", "stats_game_policy"],
-                    "preserved": ["steam_bindings", "signin_records", "game_servers"],
-                },
-            )
-            _flash(request, "已恢复默认游戏配置，Windows 下次同步后生效", "success")
-        except (PortalError, ValueError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to reset game configuration group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "恢复默认游戏配置失败，请稍后重试", "error")
-        return _redirect(_group_path(user, group_id, "#feature-game_commands"))
-
-    @app.post("/user/groups/{group_id}/game-server-profile")
-    @app.post("/admin/groups/{group_id}/game-server-profile")
-    async def update_game_server_profile(
-        group_id: str,
-        request: Request,
-        db: Session = Depends(get_db),
-    ):
-        """Add, edit, remove or select one group's game server connection."""
-
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
-        form = await _validated_form(request)
-        operation = str(form.get("operation", "save") or "save").strip().lower()
-        try:
-            apply_game_server_profile_action(
-                group_id,
-                operation,
-                profile_id=str(form.get("profile_id", "") or "").strip(),
-                name=str(form.get("name", "") or "").strip(),
-                host=str(form.get("host", "") or "").strip(),
-                port=str(form.get("port", "") or "").strip(),
-                executor_type=str(form.get("type", "plugin_websocket") or "plugin_websocket").strip(),
-                websocket_url=str(form.get("websocket_url", "") or "").strip(),
-                api_key=str(form.get("api_key", "") or ""),
-                timeout_seconds=str(form.get("timeout_seconds", "") or "").strip(),
-                profile_enabled=_form_checkbox(form, "profile_enabled", True),
-                integration_profile_id=str(
-                    form.get("integration_profile_id", "") or ""
-                ).strip(),
-                enabled=_form_checkbox(form, "enabled"),
-                active_profile_id=str(form.get("active_profile_id", "") or "").strip(),
-                db=db,
-                updated_by=user.id,
-            )
-            labels = {
-                "save": "游戏服务器已保存",
-                "delete": "游戏服务器已删除",
-                "activate": "当前游戏服务器已切换",
-                "settings": "游戏服务器设置已保存",
-            }
-            _snapshot_and_log(
-                request,
-                db,
-                user,
-                group_id,
-                "feature_update",
-                labels.get(operation, "游戏服务器设置已保存"),
-                {
-                    "feature": "game_servers",
-                    "operation": operation,
-                    "profile_id": str(form.get("profile_id", "") or "")[:48],
-                },
-            )
-            _flash(request, labels.get(operation, "游戏服务器设置已保存"), "success")
-        except (PortalError, ValueError) as exc:
-            db.rollback()
-            _flash(request, str(exc), "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to update game server profile group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "游戏服务器设置保存失败，请稍后重试。", "error")
-        return _redirect(_group_path(user, group_id, "#feature-game_servers"))
 
     @app.post("/user/groups/{group_id}/commands")
     @app.post("/admin/groups/{group_id}/commands")
@@ -9912,6 +6271,8 @@ def create_app() -> FastAPI:
         spec = FEATURE_BY_KEY.get(feature_key)
         if spec is None:
             raise PortalError("未知功能模块")
+        wants_json = request.headers.get("accept", "").startswith("application/json")
+        validation_field = ""
         try:
             # Entertainment is rendered as several independent panels.  Each
             # panel submits only its own controls; merge those controls with
@@ -9941,18 +6302,104 @@ def create_app() -> FastAPI:
                     present = field.key in submitted
                     raw = form.getlist(field.key) if field.kind == "multichoice" else form.get(field.key)
                     if present:
+                        validation_field = field.key
                         values[field.key] = parse_field_value(field, raw, field.key in form)
+                        validation_field = ""
                     else:
                         values[field.key] = current.get(field.key, field.default)
             else:
-                values = {
-                    field.key: parse_field_value(
-                        field,
-                        form.getlist(field.key) if field.kind == "multichoice" else form.get(field.key),
-                        field.key in form,
-                    )
-                    for field in spec.fields
-                }
+                ai_added_fields = {"personas", "default_persona", "keep_alive_minutes", "connections", "default_connection", "video_sources"}
+                if feature_key == "ai_reply" and "ai_speed_controls" not in form:
+                    ai_added_fields.add("fast_reply")
+                if feature_key == "ai_reply" and "ai_chat_controls" not in form:
+                    ai_added_fields.update({"chat_enabled", "reply_probability", "group_cooldown", "chat_max_chars"})
+                if feature_key == "ai_reply" and "ai_variety_controls" not in form:
+                    ai_added_fields.add("avoid_repetition")
+                if feature_key == "ai_reply" and "ai_game_controls" not in form:
+                    ai_added_fields.update({"game_knowledge_enabled", "guide_max_chars", "knowledge_notes"})
+                ai_previous = (
+                    get_feature_values(group_id, feature_key, db=db)
+                    if feature_key == "ai_reply" and any(key not in form for key in ai_added_fields)
+                    else {}
+                )
+                bunker_previous = (
+                    get_feature_values(group_id, feature_key, db=db)
+                    if feature_key == "bunker_calculator" and "bunker_image_controls" not in form else {}
+                )
+                binding_previous = (
+                    get_feature_values(group_id, feature_key, db=db)
+                    if feature_key == "stats" and "bind_command" not in form
+                    else {}
+                )
+                values = {}
+                for field in spec.fields:
+                    # Profiles are edited independently, including for older open tabs.
+                    if feature_key == "stats" and field.key == "signin_profiles":
+                        continue
+                    if binding_previous and field.key in {
+                        "bind_command",
+                        "allow_group_steam_binding",
+                        "recall_group_steam_binding_message",
+                        "group_steam_binding_recall_seconds",
+                    }:
+                        values[field.key] = binding_previous[field.key]
+                        continue
+                    if bunker_previous and field.key != "enabled" and field.key not in form:
+                        values[field.key] = bunker_previous.get(field.key, field.default)
+                        continue
+                    # An older browser tab must preserve newly added settings.
+                    if ai_previous and field.key in ai_added_fields and field.key not in form:
+                        values[field.key] = ai_previous.get(field.key, field.default)
+                        continue
+                    raw = form.getlist(field.key) if field.kind == "multichoice" else form.get(field.key)
+                    validation_field = field.key
+                    values[field.key] = parse_field_value(field, raw, field.key in form)
+                    validation_field = ""
+            if feature_key == "ai_reply":
+                validation_field = "knowledge_notes"
+                custom_references(values.get("knowledge_notes", ""))
+                validation_field = "base_url"
+                values["base_url"] = api_identity(values)[1]
+                validation_field = "personas"
+                values = validate_persona_settings(values)
+                if values.get("enabled"):
+                    validation_field = "model"
+                    effective = resolve_connection(values)
+                    validate_model_name(effective.get("model"), effective.get("api_type", "ollama"))
+                validation_field = ""
+            if feature_key == "bunker_calculator":
+                validation_field = "base_url"
+                values["base_url"] = api_identity(values)[1]
+                if values.get("image_enabled", True):
+                    validation_field = "model"
+                    values["model"] = validate_model_name(values.get("model"), values.get("api_type", "ollama"))
+                validation_field = ""
+            if feature_key == "rcon" and form.get("test_connection") == "1":
+                from .ai_secrets import store_ai_settings
+                from .sync_projection import project_group_config
+                try:
+                    from scum.rcon import Channel, RconError
+                except ImportError:
+                    from ..scum.rcon import Channel, RconError
+                config = (remote_store.get_config(db, group_id) if remote_data_mode()
+                          else group_config_module().get_group_config(group_id))
+                previous = project_group_config(config)["features"].get("rcon", {})
+                probe = store_ai_settings(values, previous, encrypt=False)
+                if not all(probe.get(key) for key in ("rcon_ip", "rcon_port", "api_key")):
+                    raise PortalError("请填写服务器 IP、端口和 API Key。地址或协议变更后需重新填写密钥。")
+                probe["enabled"] = True
+                try:
+                    clock = await Channel(probe).request("/game-time")
+                    value = str(clock.get("timeText", ""))
+                    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+                        raise PortalError("游戏时间响应格式异常")
+                except RconError as exc:
+                    errors = {"unauthorized": "密钥验证失败，请核对端口和 API Key",
+                              "server_not_bound": "服务器尚未绑定",
+                              "server_not_ready": "服务器尚未就绪",
+                              "game_time_unavailable": "游戏时间暂不可用"}
+                    raise PortalError(errors.get(str(exc), "通联失败，请检查服务器地址、协议及网络")) from None
+                return JSONResponse({"status": "ok", "detail": f"通联成功 · 游戏时间 {value} · 当前测试未保存设置"})
             apply_feature_values(group_id, feature_key, values, db, user.id)
             _snapshot_and_log(
                 request,
@@ -9961,14 +6408,18 @@ def create_app() -> FastAPI:
                 group_id,
                 "feature_update",
                 f"更新{spec.label}配置",
-                {feature_key: values},
+                {feature_key: {"enabled": values.get("enabled")} if feature_key == "gift_stock" else redact_ai_settings(values) if feature_key in {"ai_reply", "bunker_calculator", "rcon"} else values},
             )
             _flash(request, f"{spec.label}配置已保存", "success")
         except PortalError as exc:
             db.rollback()
+            if wants_json:
+                return JSONResponse({"status": "error", "detail": str(exc), "field": validation_field}, status_code=400)
             _flash(request, str(exc), "error")
         except ValueError as exc:
             db.rollback()
+            if wants_json:
+                return JSONResponse({"status": "error", "detail": str(exc), "field": validation_field}, status_code=422)
             _flash(request, str(exc), "error")
         except Exception:
             db.rollback()
@@ -9978,13 +6429,55 @@ def create_app() -> FastAPI:
                 feature_key,
                 getattr(request.state, "request_id", ""),
             )
-            _flash(request, "分群配置保存失败，请稍后重试；Windows 会在下一次同步时继续处理。", "error")
+            if wants_json:
+                return JSONResponse({"status": "error", "detail": "分群配置未保存，请稍后重试。"}, status_code=503)
+            _flash(request, "分群配置未保存，请稍后重试。", "error")
         redirect_section = (
             f"#entertainment-{quote(section)}"
             if partial_entertainment and section != "overview"
             else f"#feature-{quote(feature_key)}"
         )
+        if wants_json:
+            return JSONResponse({"status": "ok", "redirect": _group_path(user, group_id, redirect_section)})
         return _redirect(_group_path(user, group_id, redirect_section))
+
+    @app.post("/user/groups/{group_id}/bunker-calculator/calculate")
+    @app.post("/admin/groups/{group_id}/bunker-calculator/calculate")
+    async def calculate_bunker(group_id: str, request: Request, db: Session = Depends(get_db)):
+        user = _require_user(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        access = _owned_group_or_redirect(request, db, user, group_id, False)
+        if isinstance(access, RedirectResponse):
+            return access
+        form = await _validated_form(request)
+        try:
+            try:
+                from bunker_calculator import solve_panel
+            except ImportError:
+                from ..bunker_calculator import solve_panel
+            rows = json.loads(str(form.get("rows", "[]")))
+            return JSONResponse(solve_panel(form.get("initial", ""), form.get("target_a", ""), form.get("target_b", ""), rows))
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.post("/user/groups/{group_id}/ai-sources/inspect")
+    @app.post("/admin/groups/{group_id}/ai-sources/inspect")
+    async def inspect_ai_video(group_id: str, request: Request, db: Session = Depends(get_db)):
+        user = _require_user(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        access = _owned_group_or_redirect(request, db, user, group_id, True)
+        if isinstance(access, RedirectResponse):
+            return access
+        form = await _validated_form(request)
+        from .ai_source_import import inspect_source
+        db.rollback()
+        try:
+            result = await asyncio.wait_for(inspect_source(form.get("url", "")), timeout=15)
+            return JSONResponse(result)
+        except (ValueError, TimeoutError) as exc:
+            return JSONResponse({"detail": str(exc) or "读取超时，请手动填写视频要点。"}, status_code=422)
 
     @app.post("/user/groups/{group_id}/member-action")
     @app.post("/admin/groups/{group_id}/member-action")
@@ -10109,59 +6602,6 @@ def create_app() -> FastAPI:
         return_section = str(form.get("return_section", "")).strip().lower()
         redirect_anchor = "#blacklist-data" if return_section == "blacklist-data" else "#member-management"
         return _redirect(_group_path(user, group_id, redirect_anchor))
-
-    @app.post("/user/groups/{group_id}/game-server-test")
-    @app.post("/admin/groups/{group_id}/game-server-test")
-    async def test_group_game_server(
-        group_id: str, request: Request, db: Session = Depends(get_db)
-    ):
-        """Ask the Windows worker owning this group to test the selected transport."""
-        user = _require_user(request, db)
-        if isinstance(user, RedirectResponse):
-            return user
-        access = _owned_group_or_redirect(request, db, user, group_id, False)
-        if isinstance(access, RedirectResponse):
-            return access
-        form = await _validated_form(request)
-        profile_id = str(form.get("profile_id", "") or "").strip()[:48]
-        return_to_integrations = str(form.get("return_to", "")).strip() == "integrations"
-        result_redirect = (
-            f"{_integration_group_prefix(user, group_id)}/integrations?profile_id={quote(profile_id, safe='')}"
-            if return_to_integrations
-            else _group_path(user, group_id, "#feature-game_servers")
-        )
-        if settings.data_mode != "remote":
-            _flash(request, "当前网页不是远程模式，无法通过 Linux WebSocket 检测 Windows 游戏连接。", "warning")
-            return _redirect(result_redirect)
-        snapshot = remote_store.get_snapshot(db, group_id)
-        client_id = str(getattr(snapshot, "client_id", "") or "").strip()
-        if not client_id:
-            _flash(request, "该群暂时没有在线 Windows 执行端，请先启动 Windows 插件并等待同步。", "warning")
-            return _redirect(result_redirect)
-        try:
-            result = await app.state.game_ws.call(
-                client_id,
-                "test_game_connection",
-                {"group_id": str(group_id), "profile_id": profile_id},
-                timeout=app.state.game_ws.call_timeout,
-            )
-            if isinstance(result, dict) and result.get("success"):
-                _flash(request, f"Windows 已确认插件 WebSocket 连接成功：{result.get('profile_id', profile_id or '全局配置')}", "success")
-            else:
-                code = str(result.get("code", "game_connection_test_failed")) if isinstance(result, dict) else "game_connection_test_failed"
-                message = str(result.get("message", "Windows 游戏连接检测失败")) if isinstance(result, dict) else "Windows 游戏连接检测失败"
-                _flash(request, f"游戏连接检测失败（{code}）：{message[:180]}", "error")
-        except GameWebSocketError as exc:
-            _flash(request, f"Windows 游戏连接检测未完成：{exc.detail[:180]}", "error")
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to test game server group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            _flash(request, "Windows 游戏连接检测失败，请查看 Windows CMD 和网页同步状态。", "error")
-        return _redirect(result_redirect)
 
     @app.post("/user/groups/{group_id}/signin-profiles")
     @app.post("/admin/groups/{group_id}/signin-profiles")

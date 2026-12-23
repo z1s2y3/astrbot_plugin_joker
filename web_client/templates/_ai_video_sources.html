@@ -1,0 +1,20 @@
+<section data-ai-sources data-inspect-url="{{ group_prefix }}/{{ group_id }}/ai-sources/inspect">
+  <div class="feature-title"><h4>视频资料</h4><button class="button secondary small" type="button" data-ai-source-add>添加视频资料</button></div>
+  <p class="muted">填写抖音、哔哩哔哩视频完整地址，读取公开信息后核对要点与版本，再启用供 AI 参考。</p>
+  <input type="hidden" name="video_sources" value="{{ ai_values.get('video_sources', []) | tojson | forceescape }}" data-ai-sources-value data-validation-label="视频资料">
+  <div class="ai-saved-list" data-ai-source-list></div>
+  <template data-ai-source-template>
+    <details class="ai-saved-card"><summary><span><strong data-source-title></strong><small data-source-meta></small></span><span class="ai-edit-label">编辑</span></summary>
+      <div class="ai-card-editor">
+        <div class="ai-preset-row"><label>视频网址<input type="url" data-source-field="url" maxlength="500" required placeholder="https://www.bilibili.com/video/BV…/"></label><button class="button secondary small" type="button" data-ai-source-inspect>读取公开信息</button></div>
+        <div role="status" class="muted" data-source-status></div>
+        <label>标题<input data-source-field="title" maxlength="150" required></label>
+        <div class="ai-reply-options"><label>适用游戏版本<input data-source-field="game_version" maxlength="80" placeholder="例如 1.3.6，本服魔改"></label><label>视频发布日期<input type="date" data-source-field="published_on"></label></div>
+        <label>匹配词<input data-source-field="topics" maxlength="120" required placeholder="废弃地堡|地堡路线"></label>
+        <label>已核对的字幕或要点<textarea data-source-field="notes" rows="6" maxlength="6000" placeholder="填写能支持回答的具体内容；仅有标题和链接不启用。"></textarea></label>
+        <label class="switch-row"><span>已核对，供本群 AI 参考</span><input type="checkbox" data-source-field="enabled"></label>
+        <button class="button secondary small" type="button" data-ai-source-delete>删除资料</button>
+      </div>
+    </details>
+  </template>
+</section>

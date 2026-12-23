@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.475",
+    [string]$Version = "1.11.519",
     [string]$ArchiveSuffix = "all-in-one",
     [switch]$PreservePreviousReleases
 )
@@ -46,6 +46,10 @@ Archive: Joker_Baota_Remote_v$Version-$ArchiveSuffix.zip
 Checksum: $sidecarFilename
 
 First install:
+  Open setup.html to enter the domain, MySQL credentials and administrator
+  account, then download joker-install.env and follow the displayed commands.
+  The database and user must already exist in MySQL / Baota.
+  Alternatively, run the interactive installer and enter the same details:
   Extract the ZIP into a separate directory and run:
   bash install.sh
 
@@ -80,15 +84,7 @@ separate /www1 volume exists, and falls back to /www/wwwroot/joker-install on
 older single-volume hosts. Stale incoming uploads and processing tasks are
 cleaned before an upgrade; the live portal and database are preserved.
 
-This package updates the Linux web portal. SCUM commands reach the Linux
-portal through the dedicated HTTPS relay URL configured in the Windows plugin;
-the Linux portal then calls the BattleMetrics relay using the private
-SCUM_RELAY_KEY in web_client/.env. This package does not install a separate
-public SCUM service or open port 8766.
-Windows AstrBot and the Joker plugin remain on the Windows computer and must
-be updated separately. The Linux portal uses the authenticated relay for
-SCUM keyword searches and server-ID details only. Keyword and online command
-names remain editable per group in the portal.
+This package updates the Linux web portal. Update the Windows plugin separately.
 "@
 [System.IO.File]::WriteAllText($guidePath, $guideText, [System.Text.UTF8Encoding]::new($false))
 $deployGuides = @(Get-Item -LiteralPath $guidePath)
@@ -113,7 +109,7 @@ for ($guideIndex = 0; $guideIndex -lt $deployGuides.Count; $guideIndex++) {
 # shared module used by both Windows and Linux.  Omitting it produces a
 # misleading successful FTP connection followed by ``query_error`` during
 # SteamID validation.
-$rootFiles = @("feature_catalog.py", "PROJECT_STRUCTURE.md", "runtime_compat.py", "CHANGELOG.md")
+$rootFiles = @("feature_catalog.py", "ai_providers.py", "ai_personas.py", "ai_knowledge.py", "ai_connections.py", "ai_sources.py", "bunker_calculator.py", "bunker_vision.py", "bunker_image.py", "bunker_digits.py", "bunker_photo.py", "PROJECT_STRUCTURE.md", "runtime_compat.py", "CHANGELOG.md")
 $sourceDirectories = @("web_client", "scum")
 $nestedSourceDirectories = @("deploy\linux")
 $unneededPortalFiles = @(
@@ -405,6 +401,12 @@ foreach ($relativePath in $unneededPortalFiles) {
     }
 }
 
+# 1.11.508 verifies these filenames before it can install its replacement.
+foreach ($template in @("admin_integrations.html", "group_integrations.html")) {
+    $templatePath = Join-Path $stagingRoot ("web_client/templates/" + $template)
+    [System.IO.File]::WriteAllText($templatePath, "{# Retired page; retained for upgrade compatibility. #}")
+}
+
 Get-ChildItem -LiteralPath $stagingRoot -Directory -Recurse -Filter "__pycache__" |
     Remove-Item -Recurse -Force
 Get-ChildItem -LiteralPath $stagingRoot -File -Recurse | Where-Object {
@@ -434,6 +436,8 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $pluginRoot "deploy\linux\quick_install.sh") `
         -Destination (Join-Path $temporaryRoot "install.sh") -Force
+    Copy-Item -LiteralPath (Join-Path $pluginRoot "deploy\linux\setup.html") `
+        -Destination (Join-Path $temporaryRoot "setup.html") -Force
 
     # PowerShell preserves the Windows working tree's CRLF endings. Bash on
     # Linux treats the trailing CR in `set -Eeuo pipefail` and every `case`
@@ -496,12 +500,17 @@ try {
             "01_plugin_source/astrbot_plugin_joker/scum/__init__.py",
             "01_plugin_source/astrbot_plugin_joker/scum/database.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/__main__.py",
-            "01_plugin_source/astrbot_plugin_joker/web_client/control_websocket.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/portal_secrets.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/app.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/feature_schema.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/static/workspace.css",
+            "01_plugin_source/astrbot_plugin_joker/web_client/static/workspace.js",
+            "01_plugin_source/astrbot_plugin_joker/web_client/static/workspace-icons.svg",
+            "01_plugin_source/astrbot_plugin_joker/web_client/templates/_workspace.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/scum_provider.py",
-            "01_plugin_source/astrbot_plugin_joker/web_client/scum_query_service.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/release_service.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/models.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/database_archive.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/reply_asset_service.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/theme_service.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/cookie_service.py",
@@ -511,8 +520,6 @@ try {
             "01_plugin_source/astrbot_plugin_joker/web_client/integration_service.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/templates/admin_update.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/templates/admin_update_log.html",
-            "01_plugin_source/astrbot_plugin_joker/web_client/templates/admin_integrations.html",
-            "01_plugin_source/astrbot_plugin_joker/web_client/templates/group_integrations.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/templates/admin_security.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/templates/appearance.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/requirements.txt",
@@ -529,6 +536,7 @@ try {
             "01_plugin_source/astrbot_plugin_joker/deploy/linux/quick_install.sh",
             "01_plugin_source/astrbot_plugin_joker/deploy/linux/setup.html",
             "install.sh",
+            "setup.html",
             "update-manifest.json"
         )
         $entryNames = @($archive.Entries | ForEach-Object {

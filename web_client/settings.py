@@ -95,10 +95,15 @@ class Settings:
     # Keep a slow sync transaction inside the app boundary so the reverse
     # proxy does not turn it into an opaque 502 for the Windows client.
     sync_exchange_timeout_seconds: int = 40
+
     @classmethod
     def from_env(cls) -> "Settings":
         if load_dotenv is not None:
-            load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
+            load_dotenv(
+                Path(__file__).resolve().parent / ".env",
+                override=False,
+                interpolate=False,
+            )
         database_url = os.getenv("JOKER_WEB_DATABASE_URL", "").strip()
         if not database_url:
             mysql_user = quote_plus(os.getenv("JOKER_WEB_MYSQL_USER", "joker_web"))
@@ -148,7 +153,9 @@ class Settings:
                 "characters when JOKER_WEB_DATA_MODE=remote."
             )
         admin_path = normalize_admin_path(os.getenv("JOKER_WEB_ADMIN_PATH", "/admin"))
-        public_origin = normalize_public_origin(os.getenv("JOKER_WEB_PUBLIC_ORIGIN", ""))
+        public_origin = normalize_public_origin(
+            os.getenv("JOKER_WEB_PUBLIC_ORIGIN", "")
+        )
         try:
             offline_after_seconds = int(
                 os.getenv("JOKER_WEB_OFFLINE_AFTER_SECONDS", "180")
@@ -175,9 +182,7 @@ class Settings:
             admin_path=admin_path,
             public_origin=public_origin,
             offline_after_seconds=max(30, min(86_400, offline_after_seconds)),
-            database_pool_size=bounded_int(
-                "JOKER_WEB_DATABASE_POOL_SIZE", 10, 2, 50
-            ),
+            database_pool_size=bounded_int("JOKER_WEB_DATABASE_POOL_SIZE", 10, 2, 50),
             database_max_overflow=bounded_int(
                 "JOKER_WEB_DATABASE_MAX_OVERFLOW", 10, 0, 100
             ),

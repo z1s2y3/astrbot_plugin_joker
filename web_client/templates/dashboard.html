@@ -6,7 +6,7 @@
   <div class="sidebar-label">已绑定群 · {{ groups|length }}</div>
   <nav class="sidebar-nav" aria-label="已绑定群">
     {% for item in display_groups %}
-    {% if item.sync.status == 'unavailable' %}
+    {% if item.sync.refresh_stalled or item.sync.status == 'unavailable' %}
       {% set sync_class = 'is-error' %}{% set sync_label = '本地缺群' %}
     {% elif item.sync.status in ['protected', 'partial'] %}
       {% set sync_class = 'is-error' %}{% set sync_label = '数据保护' %}
@@ -21,9 +21,9 @@
     {% else %}
       {% set sync_class = 'is-offline' %}{% set sync_label = '离线' %}
     {% endif %}
-    <a class="sidebar-link group-shortcut" href="/user/groups/{{ item.access.group_id }}" title="进入 {{ item.group_display_name|default('群 ' ~ item.access.group_id) }} 配置">
+    <a class="sidebar-link group-shortcut" href="/user/groups/{{ item.access.group_id }}" data-dashboard-group="{{ item.access.group_id }}" title="进入 {{ item.group_display_name|default('群 ' ~ item.access.group_id) }} 配置">
       <span class="sidebar-group-id">{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}</span>
-      <span class="sidebar-sync {{ sync_class }}">{{ item.sync.badge|default(sync_label) }}</span>
+      <span class="sidebar-sync {{ sync_class }}" data-dashboard-group-badge>{{ item.sync.badge|default(sync_label) }}</span>
     </a>
     {% endfor %}
   </nav>
@@ -31,45 +31,49 @@
 {% endif %}
 {% endblock %}
 {% block content %}
-{% set sync_summary = namespace(online=0, pending=0, refresh=0, errors=0, offline=0) %}
+{% set sync_summary = namespace(online=0, pending=0, refresh=0, errors=0, offline=0, attention=0) %}
 {% for item in groups %}
   {% if item.sync.online %}{% set sync_summary.online = sync_summary.online + 1 %}{% else %}{% set sync_summary.offline = sync_summary.offline + 1 %}{% endif %}
   {% if item.sync.pending %}{% set sync_summary.pending = sync_summary.pending + 1 %}{% endif %}
   {% if item.sync.refresh_requested %}{% set sync_summary.refresh = sync_summary.refresh + 1 %}{% endif %}
-  {% if item.sync.status in ['error', 'unavailable', 'protected', 'partial'] %}{% set sync_summary.errors = sync_summary.errors + 1 %}{% endif %}
+  {% if item.sync.refresh_stalled or item.sync.status in ['error', 'unavailable', 'protected', 'partial'] %}{% set sync_summary.errors = sync_summary.errors + 1 %}{% endif %}
+  {% if item.sync.refresh_stalled or item.sync.status in ['error', 'unavailable', 'protected', 'partial'] or item.sync.pending or item.sync.refresh_requested or not item.sync.online %}{% set sync_summary.attention = sync_summary.attention + 1 %}{% endif %}
 {% endfor %}
 <section class="hero compact">
   <div>
-    <div class="eyebrow">DASHBOARD</div>
-    <h1>我的群管</h1>
+    <h1>我的群组</h1>
     <p class="muted">账号 {{ current_user.username }}{% if current_user.email %} · {{ current_user.email }}{% endif %}</p>
   </div>
   <div class="hero-stat"><strong>{{ groups|length }}</strong><span>已绑定群</span></div>
 </section>
 
 {% if groups %}
-<section class="panel sync-summary" id="sync-summary" aria-labelledby="sync-summary-title">
+<section class="panel sync-summary" id="sync-summary" aria-labelledby="sync-summary-title" data-dashboard-sync-url="{{ '/user/sync-status' if request.app.state.settings.data_mode == 'remote' else '' }}">
   <div class="section-heading">
     <div>
       <h2 id="sync-summary-title">同步状态</h2>
     </div>
     {% if request.app.state.settings.data_mode == 'remote' %}
+    <div class="row-actions"><button class="button ghost small" type="button" data-dashboard-sync-refresh>刷新状态</button>
     <form method="post" action="/user/sync-refresh" class="inline-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="button ghost small" type="submit">请求同步全部分群</button>
+      <button class="button secondary small" type="submit">获取全部 Windows 配置</button>
     </form>
+    </div>
     {% endif %}
   </div>
   <div class="sync-summary-grid" aria-label="同步状态汇总">
-    <div class="sync-summary-stat is-online"><strong>{{ sync_summary.online }}</strong><span>电脑在线</span></div>
-    <div class="sync-summary-stat is-pending"><strong>{{ sync_summary.pending }}</strong><span>等待应用</span></div>
-    <div class="sync-summary-stat is-refresh"><strong>{{ sync_summary.refresh }}</strong><span>等待补传</span></div>
-    <div class="sync-summary-stat {{ 'is-error' if sync_summary.errors else 'is-offline' }}"><strong>{{ sync_summary.errors if sync_summary.errors else sync_summary.offline }}</strong><span>{{ '需要重试' if sync_summary.errors else '电脑离线' }}</span></div>
+    <div class="sync-summary-stat is-online"><strong data-dashboard-sync-count="online">{{ sync_summary.online }}</strong><span>电脑在线</span></div>
+    <div class="sync-summary-stat is-pending"><strong data-dashboard-sync-count="pending">{{ sync_summary.pending }}</strong><span>等待应用</span></div>
+    <div class="sync-summary-stat is-refresh"><strong data-dashboard-sync-count="refresh">{{ sync_summary.refresh }}</strong><span>获取请求</span></div>
+    <div class="sync-summary-stat {{ 'is-error' if sync_summary.errors else 'is-offline' }}" data-dashboard-sync-issues><strong data-dashboard-sync-count="issues">{{ sync_summary.errors if sync_summary.errors else sync_summary.offline }}</strong><span data-dashboard-sync-issues-label>{{ '需要重试' if sync_summary.errors else '电脑离线' }}</span></div>
   </div>
-  {% if sync_summary.pending or sync_summary.refresh or sync_summary.errors or sync_summary.offline %}
-  <div class="sync-summary-list" aria-label="需要关注的群同步状态">
+  <p class="muted" data-dashboard-sync-feedback role="status" aria-live="polite" hidden></p>
+  <details class="sync-attention" data-dashboard-sync-attention{% if not sync_summary.attention %} hidden{% endif %}{% if sync_summary.errors %} open{% endif %}>
+  <summary>需要关注的群组 · <span data-dashboard-sync-count="attention">{{ sync_summary.attention }}</span></summary>
+  <div class="sync-summary-list" aria-label="需要关注的群同步状态" data-dashboard-sync-attention-list>
     {% for item in groups %}
-      {% if item.sync.status in ['error', 'unavailable', 'protected', 'partial'] or item.sync.pending or item.sync.refresh_requested or not item.sync.online %}
+      {% if item.sync.refresh_stalled or item.sync.status in ['error', 'unavailable', 'protected', 'partial'] or item.sync.pending or item.sync.refresh_requested or not item.sync.online %}
       <a class="sync-summary-row" href="/user/groups/{{ item.access.group_id }}">
         <span class="sync-summary-group">{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}<small>QQ {{ item.access.group_id }}</small></span>
         <span class="sync-summary-text">{{ item.sync.display_text|default(item.sync.text) }}</span>
@@ -78,32 +82,35 @@
       {% endif %}
     {% endfor %}
   </div>
-  {% else %}
-  {% endif %}
+  </details>
 </section>
 {% endif %}
 
 <form method="get" class="list-filter-form group-list-filter" role="search">
-  <label>搜索我的群聊<input type="search" name="group_search" value="{{ group_search }}" maxlength="64" placeholder="输入群号"></label>
+  <label>搜索群组<input type="search" name="group_search" value="{{ group_search }}" maxlength="64" placeholder="群号或群名称"></label>
   <div class="row-actions"><button class="button secondary small" type="submit">搜索</button>{% if group_search %}<a class="button ghost small" href="/user">清除</a>{% endif %}</div>
 </form>
 <p class="list-result-count">{% if group_search %}搜索“{{ group_search }}” · {% endif %}共 {{ group_pagination.total }} 个已绑定群</p>
 <section class="group-grid">
   {% for item in display_groups %}
-  <a class="group-card" href="/user/groups/{{ item.access.group_id }}">
+  <article class="group-card" data-dashboard-group="{{ item.access.group_id }}">
     <div class="card-topline">
       <span class="status-dot {{ 'online' if item.powered_on else 'offline' }}"></span>
-      <span>{{ '✅️ 已开机' if item.powered_on else '❌️ 已关机' }}</span>
+      <span>{{ '已开机' if item.powered_on else '已关机' }}</span>
       <span class="pill {{ 'active' if item.auth.active else 'expired' }}">{{ '授权有效' if item.auth.active else ('授权待验证' if item.auth.state == 'unverified' else '授权过期') }}</span>
-      <span class="pill {{ 'active' if item.sync.online else 'expired' }}">{{ item.sync.badge|default('尚未连通') }}</span>
+      <span class="pill {{ 'active' if item.sync.online else 'expired' }}" data-dashboard-group-badge>{{ item.sync.badge|default('尚未连通') }}</span>
     </div>
-    <h2>{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}</h2>
+    <h2><a href="/user/groups/{{ item.access.group_id }}">{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}</a></h2>
     <p class="muted">QQ 群 {{ item.access.group_id }}</p>
     <p>{{ item.auth.expire_text }}</p>
-    <div class="card-meta"><span>{{ item.enabled_count }} 项功能已开启{% if item.sync.pending %} · 网页已保存{% endif %}</span><span>进入配置 →</span></div>
-  </a>
+    <div class="card-meta"><span>{{ item.enabled_count }} 项功能已开启<span data-dashboard-group-pending{% if not item.sync.pending %} hidden{% endif %}> · 网页已保存</span></span></div>
+    <nav class="group-card-actions" aria-label="{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}的功能">
+      <a href="/user/groups/{{ item.access.group_id }}#group-feature-overview">功能总览</a>
+      <a href="/user/groups/{{ item.access.group_id }}#group-message-history">聊天记录</a>
+    </nav>
+  </article>
   {% else %}
-    <div class="empty-state">暂无已绑定群。先在目标群激活卡密，再登记群聊。</div>
+    <div class="empty-state">{% if group_search %}未找到匹配的群组。<a href="/user">清除搜索</a>{% else %}暂无已登记群组。<a href="#license-claim">登记群聊</a>{% endif %}</div>
   {% endfor %}
 </section>
 {% set pagination = group_pagination %}{% include "_pagination.html" %}

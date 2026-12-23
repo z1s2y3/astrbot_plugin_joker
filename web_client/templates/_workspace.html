@@ -1,0 +1,32 @@
+{% macro icon(name) -%}
+<svg class="ui-icon" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="/static/workspace-icons.svg?v={{ static_asset_version }}#{{ name }}"></use></svg>
+{%- endmacro %}
+
+{% macro nav(href, label, symbol, active=false, anchor='') -%}
+<a class="sidebar-link{% if active %} active{% endif %}" href="{{ href }}"{% if active %} aria-current="page"{% endif %}{% if anchor %} data-dashboard-nav="{{ anchor }}"{% if anchor != 'groups' %} data-dashboard-anchor="{{ anchor }}"{% endif %}{% endif %}>{{ icon(symbol) }}<span>{{ label }}</span></a>
+{%- endmacro %}
+
+{% macro group_link(target, label) -%}
+<a class="sidebar-link" href="#{{ target }}" data-group-section-switch="{{ target }}">{{ label }}</a>
+{%- endmacro %}
+
+{% macro header(home, label, portal_name, current_user, csrf_token) -%}
+<a class="skip-link" href="#main-content">跳到内容</a>
+<header class="topbar">
+  <div class="workspace-brand">
+    {% if current_user %}<button class="icon-button navigation-toggle" type="button" data-navigation-toggle aria-controls="workspace-sidebar" aria-expanded="false" aria-label="打开导航" title="打开导航">{{ icon('menu') }}</button>{% endif %}
+    <a class="brand" href="{{ home }}"><span>J</span><strong>{{ portal_name }}</strong></a>
+    <span class="workspace-role">{{ label }}</span>
+  </div>
+  {% if current_user %}
+  <nav class="session-actions" aria-label="账户操作">
+    <span class="draft-indicator" data-draft-indicator role="status" hidden>未保存</span>
+    <span class="account">{{ current_user.username }}</span>
+    <form method="post" action="{{ home }}/logout" class="inline-form" data-no-draft>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="icon-button" type="submit" aria-label="退出登录" title="退出登录">{{ icon('log-out') }}</button>
+    </form>
+  </nav>
+  {% endif %}
+</header>
+{%- endmacro %}

@@ -83,7 +83,7 @@ class PortalSessionMiddleware(SessionMiddleware):
         return max(300, min(2_592_000, value))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] not in ("http", "websocket"):
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 

@@ -509,7 +509,7 @@ def _get_expire_int(info: dict) -> int:
     raw = info.get("expire", 0)
     try:
         return int(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 
@@ -981,10 +981,22 @@ def get_group_auth_state(group_id: str, now: int | None = None) -> str:
 
 def get_group_auth_info(group_id: str) -> dict:
     data = load_auth_data()
-    info = data.get("groups", {}).get(str(group_id), {})
-    if info:
-        info["expire"] = _get_expire_int(info)
-    return info
+    groups = data.get("groups")
+    info = groups.get(str(group_id)) if isinstance(groups, dict) else None
+    return {**info, "expire": _get_expire_int(info)} if isinstance(info, dict) else {}
+
+
+def record_auth_expiry_reminder(group_id: str, expire: int, user_id: str) -> None:
+    with _auth_lock:
+        data = load_auth_data()
+        groups = data.get("groups")
+        info = groups.get(str(group_id)) if isinstance(groups, dict) else None
+        if not isinstance(info, dict) or _get_expire_int(info) != expire:
+            return
+        if str(info.get("user_id") or "").strip() != user_id:
+            return
+        info["expiry_reminder"] = [expire, user_id]
+        _atomic_write_json(get_auth_file(), data)
 
 
 def apply_portal_group_authorization(group_id: str, auth_info: object) -> bool:
@@ -1056,6 +1068,9 @@ def apply_portal_group_authorization(group_id: str, auth_info: object) -> bool:
                 "card_mask": card_mask,
                 "portal_state": state,
             }
+            reminder = existing.get("expiry_reminder")
+            if reminder == [expire, groups[normalized_group_id]["user_id"].strip()]:
+                groups[normalized_group_id]["expiry_reminder"] = reminder
         save_auth_data(data)
         reloaded = load_auth_data()
         saved = reloaded.get("groups", {}).get(normalized_group_id)
@@ -1227,45 +1242,16 @@ def get_auth_statistics() -> dict:
 
 # ==================== 绑定管理 ====================
 
-def load_bindings() -> dict:
-    bindings_file = get_bindings_file()
+def clear_retired_server_bindings() -> None:
     with _auth_lock:
         try:
-            if os.path.exists(bindings_file):
-                with open(bindings_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception as e:
-            logger.error(f"加载绑定数据失败: {e}")
-    return {}
+            os.remove(get_bindings_file())
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("旧游戏服务器绑定文件将在下次启动时清理")
 
-def save_bindings(bindings: dict):
-    bindings_file = get_bindings_file()
-    with _auth_lock:
-        try:
-            _atomic_write_json(bindings_file, bindings)
-        except Exception as e:
-            logger.error(f"保存绑定数据失败: {e}")
 
-def bind_server(group_id: str, server_id: str) -> bool:
-    with _auth_lock:
-        bindings = load_bindings()
-        bindings[str(group_id)] = server_id
-        save_bindings(bindings)
-    return True
-
-def unbind_server(group_id: str) -> bool:
-    with _auth_lock:
-        bindings = load_bindings()
-        group_id = str(group_id)
-        if group_id not in bindings:
-            return False
-        del bindings[group_id]
-        save_bindings(bindings)
-    return True
-
-def get_group_binding(group_id: str) -> str:
-    bindings = load_bindings()
-    return bindings.get(str(group_id), "")
 
 # ==================== 设置管理 ====================
 

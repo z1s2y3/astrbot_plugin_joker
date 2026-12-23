@@ -17,8 +17,6 @@ GAME_COMMANDS_DATA_KEY = "game_commands"
 # the two built-in examples. Custom SCUM verbs are valid as well.
 ALLOWED_GAME_COMMANDS = frozenset({"changecurrencybalance", "spawnzombie"})
 
-# Safe starter templates. Plugin WebSocket credentials stay in the server
-# settings and are never fabricated by this default set.
 DEFAULT_GAME_COMMANDS = (
     {
         "id": "currency",

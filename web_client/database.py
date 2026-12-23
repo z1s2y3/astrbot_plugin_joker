@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Generator
 
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -71,6 +71,36 @@ def init_database() -> None:
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
     _migrate_database(engine)
+    _remove_game_server_settings(engine)
+
+
+def _remove_game_server_settings(engine: Engine) -> None:
+    from sqlalchemy import delete, or_, select
+    from .models import GroupConfigSnapshot, PortalSetting
+    from .sync_projection import retire_server_config
+    from copy import deepcopy
+
+    with Session(engine) as db, db.begin():
+        db.execute(delete(PortalSetting).where(or_(
+            PortalSetting.key.in_(("external_integrations", "game_websocket")),
+            PortalSetting.key.startswith("external_integrations:user:", autoescape=True),
+        )))
+        if inspect(db.connection()).has_table("portal_im3_authorizations"):
+            db.execute(text("DELETE FROM portal_im3_authorizations"))
+        db.execute(text(
+            "UPDATE portal_game_authorizations SET websocket_key_ciphertext = '', "
+            "websocket_key_mask = '', websocket_state = 'missing', websocket_verified_at = 0, "
+            "websocket_validation_version = '' WHERE websocket_key_ciphertext <> '' "
+            "OR websocket_key_mask <> '' OR websocket_verified_at <> 0 "
+            "OR websocket_state <> 'missing' OR websocket_validation_version <> ''"
+        ))
+        for snapshot in db.scalars(select(GroupConfigSnapshot).execution_options(yield_per=100)):
+            if isinstance(snapshot.config_json, dict):
+                cleaned = deepcopy(snapshot.config_json)
+                retire_server_config(cleaned)
+                if snapshot.config_json != cleaned:
+                    snapshot.config_json = cleaned
+
 
 
 def _migrate_database(engine: Engine) -> None:
@@ -122,9 +152,7 @@ def _migrate_database(engine: Engine) -> None:
                         )
                     )
 
-    # ``create_all`` cannot add the user-supplied mini-program/WebSocket card
-    # fields to an existing portal.  Keep them separate from the JG heartbeat
-    # card so either credential can be rotated without changing the other.
+    # Older schemas require non-null legacy fields on game-license inserts.
     if "portal_game_authorizations" in inspector.get_table_names():
         game_auth_columns = {
             column["name"]
@@ -147,50 +175,6 @@ def _migrate_database(engine: Engine) -> None:
                         )
                     )
 
-        # Releases before the credential split stored the externally issued
-        # IM3 card beside the owner-generated game heartbeat.  Copy it once
-        # into the dedicated table.  The legacy columns are intentionally not
-        # deleted here so an interrupted upgrade can be retried safely.
-        if "portal_im3_authorizations" in inspector.get_table_names():
-            from .models import GameAuthorization, Im3Authorization
-
-            with Session(engine) as session:
-                legacy_rows = session.scalars(
-                    select(GameAuthorization).where(
-                        GameAuthorization.websocket_key_ciphertext != ""
-                    )
-                ).all()
-                changed = False
-                for legacy in legacy_rows:
-                    group_id = str(legacy.group_id or "").strip()
-                    if not group_id:
-                        continue
-                    current = session.scalar(
-                        select(Im3Authorization).where(
-                            Im3Authorization.group_id == group_id
-                        )
-                    )
-                    if current is None:
-                        current = Im3Authorization(group_id=group_id)
-                        session.add(current)
-                    if not current.key_ciphertext:
-                        # The old field reused the game heartbeat client ID;
-                        # it is not an IM3 credential scope.
-                        current.client_id = ""
-                        current.key_ciphertext = str(
-                            legacy.websocket_key_ciphertext or ""
-                        )[:2048]
-                        current.key_mask = str(legacy.websocket_key_mask or "")[:80]
-                        current.state = str(legacy.websocket_state or "missing")[:16]
-                        current.verified_at = max(
-                            0, int(legacy.websocket_verified_at or 0)
-                        )
-                        current.validation_version = str(
-                            legacy.websocket_validation_version or ""
-                        )[:16]
-                        changed = True
-                if changed:
-                    session.commit()
 
     user_indexes = {
         index["name"] for index in inspect(engine).get_indexes("portal_users")
@@ -261,6 +245,8 @@ def _migrate_database(engine: Engine) -> None:
         "auth_activated_at": "BIGINT NOT NULL DEFAULT 0",
         "auth_user_id": "VARCHAR(32) NOT NULL DEFAULT ''",
         "refresh_requested": "BOOLEAN NOT NULL DEFAULT 0",
+        "refresh_requested_at": "DATETIME NULL",
+        "refresh_completed_at": "DATETIME NULL",
         "runtime_json": "JSON NULL",
         "runtime_updated_at": "DATETIME NULL",
     }

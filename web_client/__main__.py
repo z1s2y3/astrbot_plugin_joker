@@ -14,7 +14,9 @@ if __name__ == "__main__":
     # Uvicorn's bind address is evaluated before the application factory loads
     # Settings, so load the same .env here as well. Otherwise custom
     # JOKER_WEB_HOST/JOKER_WEB_PORT values would be silently ignored.
-    load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
+    load_dotenv(
+        Path(__file__).resolve().parent / ".env", override=False, interpolate=False
+    )
     # AstrBotLauncher keeps plugins several directories below the AstrBot
     # source tree. Add that tree when the portal is started from this folder.
     for parent in Path(__file__).resolve().parents:
@@ -23,7 +25,9 @@ if __name__ == "__main__":
             break
     parser = argparse.ArgumentParser(description="Joker customer portal")
     subcommands = parser.add_subparsers(dest="command")
-    create_admin = subcommands.add_parser("create-admin", help="create or reset an admin")
+    create_admin = subcommands.add_parser(
+        "create-admin", help="create or reset an admin"
+    )
     create_admin.add_argument("username", help="administrator username")
     create_admin.add_argument(
         "--password-env",
@@ -53,6 +57,7 @@ if __name__ == "__main__":
         uvicorn.run(
             "web_client.app:create_app",
             factory=True,
+            ws="none",
             host=os.getenv("JOKER_WEB_HOST", "127.0.0.1"),
             port=int(os.getenv("JOKER_WEB_PORT", "8765")),
             proxy_headers=True,

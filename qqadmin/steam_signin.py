@@ -25,7 +25,7 @@ from ..feature_catalog import split_command_aliases
 STEAM_ID_PATTERN = re.compile(r"^[0-9]{17}$")
 STEAM_SIGNIN_DATA_KEY = "steam_signin"
 MAX_BINDINGS = 5000
-STEAM_REWARD_MODES = frozenset({"database", "websocket"})
+STEAM_REWARD_MODES = frozenset({"database", "disabled"})
 DEFAULT_STEAM_REWARD_COMMAND = "#ChangeCurrencyBalance Normal {reward} {steam_id}"
 DEFAULT_SIGNIN_MESSAGES = {
     "signin_message": "{name} 的签到成功，第 {count} 次，奖励 {reward}。",
@@ -362,9 +362,8 @@ def list_steam_bindings(group_id: str, limit: int = 200) -> list[dict[str, Any]]
 def signin_policy(detail: object) -> dict[str, Any]:
     """Normalize web-editable policy fields without trusting arbitrary input."""
     raw = detail if isinstance(detail, dict) else {}
-    mode = str(raw.get("signin_mode", "basic") or "basic").strip().lower()
-    if mode not in {"basic", "steam"}:
-        mode = "basic"
+    raw = dict(raw, signin_mode="basic", database_sync=False, steamid_verification_required=False)
+    mode = "basic"
     schedule = str(raw.get("schedule_mode", "daily") or "daily").strip().lower()
     if schedule not in {"daily", "weekly", "monthly", "streak", "custom"}:
         schedule = "daily"
@@ -451,6 +450,8 @@ def signin_policy(detail: object) -> dict[str, Any]:
         raw.get("steam_reward_mode", raw.get("reward_mode", "database"))
         or "database"
     ).strip().lower()
+    if reward_mode == "websocket":
+        reward_mode = "disabled"
     if reward_mode not in STEAM_REWARD_MODES:
         reward_mode = "database"
     reward_operation = str(
@@ -607,8 +608,8 @@ def normalize_signin_profiles(value: object) -> list[dict[str, Any]]:
         ):
             continue
         mode = str(item.get("mode", item.get("signin_mode", "basic")) or "basic").strip().lower()
-        if mode not in {"basic", "steam"}:
-            mode = "basic"
+        if mode != "basic":
+            continue
         schedule = str(item.get("schedule", item.get("schedule_mode", "daily")) or "daily").strip().lower()
         if schedule not in {"daily", "weekly", "monthly", "streak", "custom"}:
             schedule = "daily"
@@ -645,22 +646,13 @@ def normalize_signin_profiles(value: object) -> list[dict[str, Any]]:
                 }
                 else "amount"
             )
-        if "database_sync" in item:
-            profile_sync = item.get("database_sync", False)
-            if isinstance(profile_sync, str):
-                profile_sync = profile_sync.strip().lower() not in {
-                    "",
-                    "0",
-                    "false",
-                    "off",
-                    "no",
-                }
-            profile["database_sync"] = bool(profile_sync)
         if "steam_reward_mode" in item or "reward_mode" in item:
             profile_reward_mode = str(
                 item.get("steam_reward_mode", item.get("reward_mode", "database"))
                 or "database"
             ).strip().lower()
+            if profile_reward_mode == "websocket":
+                profile_reward_mode = "disabled"
             if profile_reward_mode not in STEAM_REWARD_MODES:
                 profile_reward_mode = "database"
             profile["steam_reward_mode"] = profile_reward_mode

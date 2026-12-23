@@ -7,6 +7,8 @@ standalone customer portal can use the same primary-category metadata.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
+import json
 from functools import lru_cache
 import re
 
@@ -99,6 +101,7 @@ FEATURE_CATEGORIES: tuple[FeatureCategory, ...] = (
     FeatureCategory("recall", "撤回系统", "recall_enabled", (), "_show_recall_help", "手动/自动撤回与群消息记录"),
     FeatureCategory("welcome", "入群欢迎", "welcome_enabled", ("欢迎系统", "欢迎"), "_show_welcome_help", "欢迎、退群提示、艾特与延迟"),
     FeatureCategory("reply", "自动回复", "reply_enabled", ("自定义回复",), "_show_reply_help", "精确/模糊回复和触发冷却"),
+    FeatureCategory("ai_reply", "AI 回复", "ai_reply_enabled", ("AI回复", "Ollama"), "_show_ai_reply_help", "本群独立配置的多模型回复"),
     FeatureCategory("lottery", "抽奖", "lottery_enabled", ("群抽奖",), "_show_lottery_help", "每群独立奖项、概率、库存与抽取记录"),
     FeatureCategory("stats", "统计系统", "stats_enabled", (), "_show_stats_help", "签到、积分与邀请统计"),
     FeatureCategory("signin", "签到", "stats_enabled", ("每日签到",), "_show_signin_help", "每日签到并领取连续签到积分"),
@@ -114,9 +117,26 @@ FEATURE_CATEGORIES: tuple[FeatureCategory, ...] = (
     FeatureCategory("group_config", "群设置", "group_config_enabled", ("分群设置",), "_show_group_config_help", "查看和维护本群独立配置"),
     FeatureCategory("keyword_filter", "关键词过滤", "keyword_filter_enabled", ("过滤",), "_show_keyword_filter_help", "关键词/正则过滤及违规动作"),
     FeatureCategory("player_reply", "用户专属回复", "player_reply_enabled", ("专属回复",), "_show_player_reply_help", "为指定成员设置专属随机回复"),
-    FeatureCategory("scum", "SCUM 查询", "scum_enabled", ("服务器查询",), "show_scum_help", "服务器关键词、在线状态和地址查询命令"),
-    FeatureCategory("game_commands", "游戏指令", "game_commands_enabled", (), "_show_game_commands_help", "绑定 SteamID 后执行固定 SCUM 游戏指令"),
+    FeatureCategory("bunker_calculator", "地堡计算器", "bunker_calculator_enabled", ("地堡计算工具",), "_show_bunker_calculator_help", "地堡双列数字与开关计算"),
 )
+
+
+def separate_bunker_settings(features: dict) -> bool:
+    """Move the legacy calculator switch without overriding its new settings."""
+    scum = features.get("scum")
+    if not isinstance(scum, dict) or "bunker_calculator_enabled" not in scum:
+        return False
+    previous = scum.pop("bunker_calculator_enabled")
+    calculator = features.get("bunker_calculator")
+    if not isinstance(calculator, dict):
+        calculator = {}
+        features["bunker_calculator"] = calculator
+    if "enabled" not in calculator:
+        calculator["enabled"] = (
+            previous.strip().lower() not in {"", "0", "false", "off", "no", "否", "关闭"}
+            if isinstance(previous, str) else bool(previous)
+        )
+    return True
 
 
 _STATS_ACTION_KEYS = {
@@ -155,14 +175,6 @@ AUXILIARY_FEATURES: tuple[FeatureCategory, ...] = (
         "_show_entertainment_help",
         "骰子、猜拳和随机选择等轻量互动",
     ),
-    FeatureCategory(
-        "game_servers",
-        "游戏服务器",
-        "game_servers_enabled",
-        (),
-        "_show_game_commands_help",
-        "配置本群使用的多个 SCUM 插件 WebSocket 服务器",
-    ),
 )
 CONFIGURABLE_FEATURES = PRIMARY_CONFIGURABLE_FEATURES + AUXILIARY_FEATURES
 FEATURE_BY_KEY = {
@@ -184,3 +196,81 @@ def feature_alias_map() -> dict[str, str]:
         for category in CONFIGURABLE_FEATURES
         for name in (category.key, category.label, *category.aliases)
     }
+
+
+def separate_rcon_settings(features):
+    """Move 1.11.512 group credentials without copying them into statistics."""
+    stats = features.get("stats")
+    if not isinstance(stats, dict) or "rcon_address" not in stats:
+        return
+    from urllib.parse import urlsplit
+    address = str(stats.pop("rcon_address") or "")
+    settings = {key: stats.pop(key) for key in (
+        "api_key", "api_key_ciphertext", "api_key_configured", "rcon_signin"
+    ) if key in stats}
+    if not address or "rcon" in features:
+        return
+    try:
+        url = urlsplit(address if "://" in address else "http://" + address)
+        settings.update(rcon_ip=url.hostname or "", rcon_port=str(url.port or ""),
+                        use_https=url.scheme == "https")
+    except ValueError:
+        return
+    settings["enabled"] = bool(settings.get("api_key") or settings.get("api_key_ciphertext"))
+    for key in ("sync_card", "balance", "bunkers", "clock", "redeem", "build", "adjust"):
+        settings[key] = True
+    features["rcon"] = settings
+
+
+def migrate_rcon_admission(config: dict) -> None:
+    """Move the legacy connection override to the group's effective audit policy."""
+    features = config.get("features")
+    channel = features.get("rcon") if isinstance(features, dict) else None
+    if not isinstance(channel, dict) or "admission" not in channel:
+        return
+    if channel.pop("admission") and channel.get("enabled"):
+        audit = features.get("audit")
+        if not isinstance(audit, dict):
+            audit = features["audit"] = {}
+        audit.update(enabled=True, approval_mode="steamid")
+        config.update(audit_enabled=True, approval_mode="steamid")
+
+
+def retire_game_gateway(features: dict[str, Any]) -> None:
+    """Discard game-server settings before exchanging group configuration."""
+    separate_bunker_settings(features)
+    separate_rcon_settings(features)
+    for key in ("scum", "game_commands", "game_servers", "steam_signin"):
+        features.pop(key, None)
+    group = features.get("group_config")
+    if isinstance(group, dict):
+        for key in ("database_player_name", "steam_name_as_group_card"):
+            group.pop(key, None)
+    stats = features.get("stats")
+    if isinstance(stats, dict):
+        for key in list(stats):
+            if key == "bind_command":
+                continue
+            if key.startswith(("database_", "steam", "bind_", "unbind_", "duplicate_steam", "currency_column")) or key == "signin_mode":
+                stats.pop(key)
+        if isinstance(stats.get("signin_profiles"), list):
+            local_profiles = []
+            for item in stats["signin_profiles"]:
+                if isinstance(item, str):
+                    try:
+                        item = json.loads(item)
+                    except ValueError:
+                        continue
+                if isinstance(item, dict) and item.get("mode", item.get("signin_mode", "basic")) == "basic":
+                    local_profiles.append({key: value for key, value in item.items()
+                                           if not key.startswith(("database_", "steam", "currency_column"))})
+            stats["signin_profiles"] = local_profiles
+
+
+def retire_server_config(config: dict) -> None:
+    for key in ("database_player_name", "steam_name_as_group_card", "server_id", "database_path", "sqlite_path"):
+        config.pop(key, None)
+    features = config.get("features")
+    if isinstance(features, dict):
+        retire_game_gateway(features)
+        migrate_rcon_admission(config)

@@ -53,8 +53,6 @@ REQUIRED_ARCHIVE_ENTRIES = {
     # Keep the retired account-wide page in release archives. Older root
     # update receivers still require this filename before they can install a
     # newer portal that redirects the route to group-scoped integrations.
-    "01_plugin_source/astrbot_plugin_joker/web_client/templates/admin_integrations.html",
-    "01_plugin_source/astrbot_plugin_joker/web_client/templates/group_integrations.html",
     "01_plugin_source/astrbot_plugin_joker/web_client/templates/admin_security.html",
     "01_plugin_source/astrbot_plugin_joker/web_client/templates/appearance.html",
     "01_plugin_source/astrbot_plugin_joker/deploy/linux/quick_install.sh",

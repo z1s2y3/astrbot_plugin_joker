@@ -1,0 +1,14 @@
+{% extends "admin_base.html" %}
+{% block title %}确认在线更新 · {{ portal_name }}{% endblock %}
+{% block content %}
+<section class="panel"><h1>确认在线更新？</h1>
+<p>服务器将下载并校验最新的 Linux 部署包。安装时网页会短暂重启。</p>
+<form method="post" action="/admin/update" class="form-stack">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="source" value="online">
+<input type="hidden" name="confirmation" value="{{ confirmation }}">
+<label>服务器更新授权码<input type="password" name="update_authorization" required minlength="24" maxlength="256" autocomplete="off"><small>可在服务器的 /root/joker-web-update-key.txt 查看。</small></label>
+<div><a class="button secondary" href="/admin/update">取消</a>
+<button class="button primary" type="submit" data-busy-label="正在下载并校验">确认更新</button></div>
+</form></section>
+{% endblock %}

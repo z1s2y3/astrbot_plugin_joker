@@ -22,15 +22,12 @@ from .models import (
     GroupAccess,
     GroupClientSync,
     GroupConfigSnapshot,
-    Im3Authorization,
     PortalConsoleEvent,
     utcnow,
 )
 from .console_service import normalize_console_keywords
 from .sync_projection import project_group_config
-from .game_server_secrets import materialize_game_server_secrets, store_game_server_profiles
-from .im3_socketio import normalize_im3_access_key
-from .websocket_settings import _decrypt_token, _encrypt_token, _read_settings_fallback
+from .ai_secrets import materialize_ai_secrets, store_ai_settings
 
 
 GROUP_ID_RE = re.compile(r"^\d{5,20}$")
@@ -45,7 +42,6 @@ MAX_CONSOLE_PURGE_FILTER_LENGTH = 128
 # *formats* are normalized and hashed by the Windows client before upload.
 AUTH_CARD_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 AUTH_STATES = frozenset({"active", "expired", "missing", "unverified"})
-IM3_CARD_VALIDATION_VERSION = "v3"
 GAME_AUTH_STATES = frozenset({"active", "expired", "missing"})
 GAME_AUTH_RETENTION_SECONDS = 7 * 86400
 GAME_AUTH_CLEANUP_INTERVAL_SECONDS = 300
@@ -63,6 +59,7 @@ _MAX_BIGINT = 2**63 - 1
 # or lock several unrelated local groups at once.
 MAX_PENDING_CHANGES_PER_EXCHANGE = 1
 MAX_RECONCILIATION_HINTS_PER_EXCHANGE = 1
+MAX_REFRESH_HINTS_PER_EXCHANGE = 16
 LOCAL_GROUP_MISSING_STATUS = "unavailable"
 LOCAL_GROUP_MISSING_ERROR = "local_group_missing"
 # The Windows process can keep an authenticated HTTP heartbeat alive while a
@@ -91,29 +88,31 @@ def _touch_liveness_if_stale(row: object, now: datetime, *, interval_seconds: in
 
 
 def _secure_projection(config: object, previous: object = None) -> dict[str, Any]:
-    """Keep plugin WebSocket API Keys encrypted in portal snapshots."""
+    """Keep model credentials encrypted in portal snapshots."""
     projected = project_group_config(config if isinstance(config, dict) else {})
     features = projected.get("features")
     if not isinstance(features, dict):
         return projected
-    game_servers = features.get("game_servers")
-    if not isinstance(game_servers, dict):
-        return projected
     previous_features = previous.get("features") if isinstance(previous, dict) else {}
-    previous_servers = previous_features.get("game_servers") if isinstance(previous_features, dict) else {}
-    game_servers["profiles"] = store_game_server_profiles(
-        game_servers.get("profiles", []),
-        previous_servers.get("profiles", []) if isinstance(previous_servers, dict) else [],
-        encrypt_secrets=True,
-    )
-    features["game_servers"] = game_servers
+    if isinstance(features.get("gift_stock"), dict):
+        from .ai_secrets import store_stock
+        features["gift_stock"] = store_stock(features["gift_stock"], (previous_features or {}).get("gift_stock") or {})
+    for key in ("ai_reply", "bunker_calculator", "rcon"):
+        ai = features.get(key)
+        if isinstance(ai, dict):
+            previous_ai = previous_features.get(key) if isinstance(previous_features, dict) else {}
+            features[key] = store_ai_settings(ai, previous_ai)
     projected["features"] = features
     return projected
 
 
 def _client_config(config: object) -> dict[str, Any]:
-    """Materialize encrypted game credentials only for the authenticated worker."""
-    return materialize_game_server_secrets(config)
+    """Prepare model credentials and remove retired gateway data for the worker."""
+    from .sync_projection import retire_server_config
+
+    result = materialize_ai_secrets(config)
+    retire_server_config(result)
+    return result
 
 
 def cleanup_game_authorizations(db: Session, now: int | None = None) -> int:
@@ -143,277 +142,6 @@ def cleanup_game_authorizations_if_due(db: Session) -> int:
         removed = cleanup_game_authorizations(db)
         _last_game_auth_cleanup_at = now
         return removed
-
-
-def _websocket_key_mask(value: object) -> str:
-    """Return a bounded display mask without exposing the supplied card."""
-
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    if len(text) <= 10:
-        return text[:3] + "****" + text[-2:]
-    return text[:6] + "****" + text[-4:]
-
-
-def _get_im3_authorization(
-    db: Session, group_id: str, *, for_update: bool = False
-) -> Im3Authorization | GameAuthorization | None:
-    """Load the external IM3 card, with a read-only legacy fallback.
-
-    The fallback exists only for databases upgraded from releases that put
-    the IM3 fields on 'portal_game_authorizations'. All new writes go to
-    'portal_im3_authorizations' and therefore cannot create or modify a
-    game-license row.
-    """
-
-    statement = select(Im3Authorization).where(
-        Im3Authorization.group_id == group_id
-    )
-    if for_update:
-        statement = statement.with_for_update()
-    row = db.scalar(statement)
-    if row is not None:
-        return row
-    legacy_statement = select(GameAuthorization).where(
-        GameAuthorization.group_id == group_id,
-        GameAuthorization.websocket_key_ciphertext != "",
-    )
-    if for_update:
-        legacy_statement = legacy_statement.with_for_update()
-    return db.scalar(legacy_statement)
-
-
-def _im3_key_ciphertext(row: Im3Authorization | GameAuthorization | None) -> str:
-    if row is None:
-        return ""
-    return str(
-        getattr(row, "key_ciphertext", "")
-        or getattr(row, "websocket_key_ciphertext", "")
-        or ""
-    )
-
-
-def _im3_key_mask(row: Im3Authorization | GameAuthorization | None) -> str:
-    if row is None:
-        return ""
-    return str(
-        getattr(row, "key_mask", "")
-        or getattr(row, "websocket_key_mask", "")
-        or ""
-    )
-
-
-def _im3_state(row: Im3Authorization | GameAuthorization | None) -> str:
-    if row is None:
-        return "missing"
-    return str(
-        getattr(row, "state", "")
-        or getattr(row, "websocket_state", "")
-        or "missing"
-    ).strip().lower()
-
-
-def _im3_verified_at(row: Im3Authorization | GameAuthorization | None) -> int:
-    if row is None:
-        return 0
-    try:
-        return max(
-            0,
-            int(
-                getattr(row, "verified_at", 0)
-                or getattr(row, "websocket_verified_at", 0)
-                or 0
-            ),
-        )
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def _im3_validation_version(row: Im3Authorization | GameAuthorization | None) -> str:
-    if row is None:
-        return ""
-    return str(
-        getattr(row, "validation_version", "")
-        or getattr(row, "websocket_validation_version", "")
-        or ""
-    ).strip()
-
-
-def get_group_websocket_access_key(
-    db: Session, group_id: object, settings=None
-) -> str:
-    """Decrypt one group's externally issued IM3 card internally."""
-
-    normalized_group_id = str(group_id or "").strip()
-    if not GROUP_ID_RE.fullmatch(normalized_group_id):
-        return ""
-    row = _get_im3_authorization(db, normalized_group_id)
-    ciphertext = _im3_key_ciphertext(row)
-    if not ciphertext:
-        return ""
-    current_settings = settings or _read_settings_fallback()
-    return _decrypt_token(ciphertext, current_settings)
-
-
-def get_group_websocket_access_status(db: Session, group_id: object) -> dict[str, Any]:
-    """Return only safe status for the external IM3 website card."""
-
-    normalized_group_id = str(group_id or "").strip()
-    if not GROUP_ID_RE.fullmatch(normalized_group_id):
-        return {
-            "credential_type": "im3_external",
-            "state": "missing",
-            "configured": False,
-            "card_mask": "",
-        }
-    row = _get_im3_authorization(db, normalized_group_id)
-    if row is None:
-        return {
-            "credential_type": "im3_external",
-            "state": "missing",
-            "configured": False,
-            "card_mask": "",
-        }
-    state = _im3_state(row)
-    if state == "verified" and _im3_validation_version(row) != IM3_CARD_VALIDATION_VERSION:
-        state = "unverified"
-    if state not in {"verified", "failed", "missing", "unverified"}:
-        state = "missing"
-    return {
-        "credential_type": "im3_external",
-        "state": state,
-        "configured": bool(_im3_key_ciphertext(row)),
-        "card_mask": _im3_key_mask(row)[:80],
-        "verified_at": _im3_verified_at(row),
-    }
-
-
-def save_group_websocket_access_key(
-    db: Session,
-    group_id: object,
-    key: object,
-    settings=None,
-    *,
-    client_id: object = "",
-) -> dict[str, Any]:
-    """Encrypt and persist an external IM3 card after confirmed authorization."""
-
-    normalized_group_id = str(group_id or "").strip()
-    if not GROUP_ID_RE.fullmatch(normalized_group_id):
-        raise ValueError("群号格式无效")
-    normalized_key = normalize_im3_access_key(key)
-    current_settings = settings or _read_settings_fallback()
-    if current_settings is None:
-        raise ValueError("网页加密配置不可用，请检查 session secret")
-    row = db.scalar(
-        select(Im3Authorization)
-        .where(Im3Authorization.group_id == normalized_group_id)
-        .with_for_update()
-    )
-    if row is None:
-        row = Im3Authorization(group_id=normalized_group_id)
-        db.add(row)
-    row.key_ciphertext = _encrypt_token(normalized_key, current_settings)
-    row.key_mask = _websocket_key_mask(normalized_key)
-    row.state = "verified"
-    row.verified_at = int(time.time())
-    row.validation_version = IM3_CARD_VALIDATION_VERSION
-    # The production session factory disables autoflush.  Flush this new
-    # independent row before reading its status so the first save cannot
-    # incorrectly report "missing" while the later commit succeeds.
-    db.flush()
-    return get_group_websocket_access_status(db, normalized_group_id)
-
-
-def get_group_websocket_access_keys(
-    db: Session, group_ids: object, settings=None, *, client_id: object = ""
-) -> dict[str, str]:
-    """Return verified IM3 external cards for the authenticated Windows worker.
-
-    This is used only on the already authenticated outbound sync response.
-    The browser never receives the result and audit records contain only a
-    mask, so a web login cannot turn it into a credential disclosure.
-    """
-
-    if not isinstance(group_ids, (list, tuple, set, frozenset)):
-        return {}
-    result: dict[str, str] = {}
-    normalized_client_id = str(client_id or "").strip()[:64]
-    now = int(time.time())
-    for group_id in group_ids:
-        normalized_group_id = str(group_id or "").strip()
-        if not GROUP_ID_RE.fullmatch(normalized_group_id):
-            continue
-        game_row = db.scalar(
-            select(GameAuthorization).where(
-                GameAuthorization.group_id == normalized_group_id
-            )
-        )
-        im3_row = _get_im3_authorization(db, normalized_group_id)
-        if (
-            game_row is None
-            or im3_row is None
-            or _im3_state(im3_row) != "verified"
-            or _im3_validation_version(im3_row) != IM3_CARD_VALIDATION_VERSION
-            or not _im3_key_ciphertext(im3_row)
-            or str(game_row.state or "").strip().lower() != "active"
-            or (
-                normalized_client_id
-                and str(game_row.client_id or "") != normalized_client_id
-            )
-        ):
-            continue
-        expire = int(game_row.expire or 0)
-        if expire != -1 and (expire <= 0 or expire <= now):
-            continue
-        key = get_group_websocket_access_key(db, normalized_group_id, settings)
-        if key:
-            result[normalized_group_id] = key
-    return result
-
-
-def mark_group_websocket_access_failed(db: Session, group_id: object) -> None:
-    """Stop sync delivery after the linked website rejects a saved card."""
-
-    normalized_group_id = str(group_id or "").strip()
-    if not GROUP_ID_RE.fullmatch(normalized_group_id):
-        return
-    row = db.scalar(
-        select(Im3Authorization)
-        .where(Im3Authorization.group_id == normalized_group_id)
-        .with_for_update()
-    )
-    if row is not None and row.key_ciphertext:
-        row.state = "failed"
-        return
-    # Compatibility for one upgrade window: old rows are never newly created,
-    # but a failed legacy credential must still stop being delivered.
-    legacy = db.scalar(
-        select(GameAuthorization)
-        .where(GameAuthorization.group_id == normalized_group_id)
-        .with_for_update()
-    )
-    if legacy is not None and legacy.websocket_key_ciphertext:
-        legacy.websocket_state = "failed"
-
-
-def mark_group_websocket_access_verified(db: Session, group_id: object) -> None:
-    """Mark the independent IM3 card verified after a successful retest."""
-
-    normalized_group_id = str(group_id or "").strip()
-    if not GROUP_ID_RE.fullmatch(normalized_group_id):
-        return
-    row = db.scalar(
-        select(Im3Authorization)
-        .where(Im3Authorization.group_id == normalized_group_id)
-        .with_for_update()
-    )
-    if row is None or not row.key_ciphertext:
-        return
-    row.state = "verified"
-    row.verified_at = int(time.time())
-    row.validation_version = IM3_CARD_VALIDATION_VERSION
 
 
 def apply_game_authorization_heartbeat(
@@ -1349,19 +1077,31 @@ def get_snapshot(
 
 def get_sync_snapshot(db: Session, group_id: str) -> Any:
     """Load only fields needed by the small browser sync-status endpoint."""
+    return list_sync_snapshots(db, [str(group_id)]).get(str(group_id))
 
-    row = db.execute(
+
+def list_sync_snapshots(db: Session, group_ids: list[str]) -> dict[str, Any]:
+    """Fetch status metadata in one query, without config or runtime JSON."""
+    if not group_ids:
+        return {}
+
+    rows = db.execute(
         select(
+            GroupConfigSnapshot.group_id,
             GroupConfigSnapshot.client_id,
             GroupConfigSnapshot.revision,
             GroupConfigSnapshot.applied_revision,
             GroupConfigSnapshot.refresh_requested,
+            GroupConfigSnapshot.refresh_requested_at,
+            GroupConfigSnapshot.refresh_completed_at,
             GroupConfigSnapshot.last_seen_at,
             GroupConfigSnapshot.sync_status,
             GroupConfigSnapshot.sync_error,
-        ).where(GroupConfigSnapshot.group_id == str(group_id))
-    ).mappings().one_or_none()
-    return SimpleNamespace(**row) if row is not None else None
+            GroupConfigSnapshot.updated_at,
+            GroupConfigSnapshot.updated_by,
+        ).where(GroupConfigSnapshot.group_id.in_(group_ids))
+    ).mappings()
+    return {str(row["group_id"]): SimpleNamespace(**row) for row in rows}
 
 
 def get_runtime_updated_at(db: Session, group_id: str) -> datetime | None:
@@ -2642,33 +2382,117 @@ def missing_card_sync_message(db: Session, offline_after_seconds: int) -> str:
     )
 
 
+def list_sync_client_states(
+    db: Session, group_ids: list[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Read client cursors without loading runtime JSON for status panels."""
+    if not group_ids:
+        return {}
+    result: dict[str, list[dict[str, Any]]] = {}
+    rows = db.execute(
+        select(
+            GroupClientSync.group_id,
+            GroupClientSync.client_id,
+            GroupClientSync.applied_revision,
+            GroupClientSync.last_seen_at,
+            GroupClientSync.sync_error,
+        ).where(GroupClientSync.group_id.in_(group_ids))
+    ).mappings()
+    for row in rows:
+        result.setdefault(str(row["group_id"]), []).append(dict(row))
+    return result
+
+
 def sync_state(
     snapshot: GroupConfigSnapshot | None,
     offline_after_seconds: int,
     client_last_seen_at: datetime | None = None,
+    *,
+    client_states: list[dict[str, Any]] | None = None,
+    client_liveness: dict[str, datetime] | None = None,
 ) -> dict[str, Any]:
     # Early portal migrations could leave these counters NULL or as strings.
     # Normalize them before comparing so a legacy row cannot turn the group
     # configuration page into a 500 response.
-    revision = _safe_bigint(getattr(snapshot, "revision", 0)) if snapshot is not None else 0
+    revision = (
+        _safe_bigint(getattr(snapshot, "revision", 0)) if snapshot is not None else 0
+    )
     applied_revision = (
         _safe_bigint(getattr(snapshot, "applied_revision", 0))
         if snapshot is not None
         else 0
     )
+    online_states = []
+    offline_pending = 0
+    latest_client_seen = client_last_seen_at
+    if latest_client_seen is not None and latest_client_seen.tzinfo is not None:
+        latest_client_seen = latest_client_seen.astimezone(timezone.utc).replace(
+            tzinfo=None
+        )
+    stale_before = utcnow() - timedelta(seconds=offline_after_seconds)
+    for state in client_states or []:
+        seen_values = [
+            state.get("last_seen_at"),
+            (client_liveness or {}).get(str(state.get("client_id", ""))),
+        ]
+        seen_values = [
+            value.astimezone(timezone.utc).replace(tzinfo=None)
+            if value.tzinfo
+            else value
+            for value in seen_values
+            if isinstance(value, datetime)
+        ]
+        seen = max(seen_values) if seen_values else None
+        if seen and (latest_client_seen is None or seen > latest_client_seen):
+            latest_client_seen = seen
+        if seen and seen >= stale_before:
+            online_states.append(state)
+        elif _safe_bigint(state.get("applied_revision")) < revision:
+            offline_pending += 1
+    if online_states:
+        applied_revision = min(
+            _safe_bigint(state.get("applied_revision")) for state in online_states
+        )
+    client_last_seen_at = latest_client_seen
+    online_pending = sum(
+        _safe_bigint(state.get("applied_revision")) < revision
+        for state in online_states
+    )
+    client_progress = {
+        "online_client_count": len(online_states),
+        "online_pending_count": online_pending,
+        "offline_pending_count": offline_pending,
+        "all_applied_revision": _safe_bigint(getattr(snapshot, "applied_revision", 0)),
+    }
     # Keep the durable refresh hint visible even before the first heartbeat.
     # Previously this early branch always returned ``refresh_requested=False``
     # when ``last_seen_at`` was NULL, so a customer could click the request
     # button successfully but the page immediately rendered it as available
     # again and gave no indication that Windows still had work queued.
-    refresh_requested = bool(getattr(snapshot, "refresh_requested", False)) if snapshot is not None else False
-    last_seen_at = getattr(snapshot, "last_seen_at", None) if snapshot is not None else None
+    refresh_requested = (
+        bool(getattr(snapshot, "refresh_requested", False))
+        if snapshot is not None
+        else False
+    )
+    refresh_at = getattr(snapshot, "refresh_requested_at", None)
+    if refresh_at is not None and refresh_at.tzinfo is not None:
+        refresh_at = refresh_at.astimezone(timezone.utc).replace(tzinfo=None)
+    refresh_age = (
+        max(0, int((utcnow() - refresh_at).total_seconds()))
+        if refresh_at
+        else (120 if refresh_requested else 0)
+    )
+    last_seen_at = (
+        getattr(snapshot, "last_seen_at", None) if snapshot is not None else None
+    )
     if last_seen_at is not None and last_seen_at.tzinfo is not None:
         last_seen_at = last_seen_at.astimezone(timezone.utc).replace(tzinfo=None)
     if client_last_seen_at is not None:
         effective_client_seen = client_last_seen_at
         if effective_client_seen.tzinfo is not None:
-            effective_client_seen = effective_client_seen.astimezone(timezone.utc).replace(tzinfo=None)
+            effective_client_seen = effective_client_seen.astimezone(
+                timezone.utc
+            ).replace(tzinfo=None)
         if last_seen_at is None or effective_client_seen > last_seen_at:
             last_seen_at = effective_client_seen
     if snapshot is None or last_seen_at is None:
@@ -2715,12 +2539,32 @@ def sync_state(
             "saved_at": "",
             "saved_by": 0,
             "refresh_requested": refresh_requested,
+            "refresh_stalled": refresh_requested and refresh_age >= 120,
+            "refresh_age_seconds": refresh_age,
+            **client_progress,
         }
     online = last_seen_at >= utcnow() - timedelta(seconds=offline_after_seconds)
     pending = revision > applied_revision
     refresh_requested = bool(snapshot.refresh_requested)
     sync_status = str(getattr(snapshot, "sync_status", "synced") or "synced")
     sync_error = str(getattr(snapshot, "sync_error", "") or "")
+    if online_states and sync_status not in {
+        LOCAL_GROUP_MISSING_STATUS,
+        LOCAL_SOURCE_PARTIAL_STATUS,
+        LOCAL_SOURCE_PROTECTED_STATUS,
+    }:
+        sync_error = next(
+            (
+                str(state.get("sync_error") or "")
+                for state in online_states
+                if _safe_bigint(state.get("applied_revision")) < revision
+                and state.get("sync_error")
+            ),
+            "",
+        )
+        sync_status = (
+            "error" if sync_error else ("pending" if online_pending else "synced")
+        )
     if sync_status == LOCAL_GROUP_MISSING_STATUS:
         # The latest authoritative Windows heartbeat explicitly reported
         # that this group is no longer present locally.  Keep this distinct
@@ -2771,25 +2615,35 @@ def sync_state(
         )
         badge = "本地应用失败"
     elif pending and online:
-        text = "网页配置已保存，已通知在线 Windows 立即同步"
+        text = (
+            f"{online_pending} 台在线电脑尚未确认版本 {revision}"
+            if online_states
+            else "网页配置已保存，等待 Windows 确认"
+        )
         display_text = text
         detail = (
             f"网页版本 {revision} 尚未确认应用；在线 Windows 会立即拉取，"
             "离线 Windows 恢复连接后会自动应用。"
         )
-        badge = "正在下发"
+        badge = "等待应用确认"
     elif pending:
         text = "网页配置已保存，但 Windows 当前未连接"
         display_text = text
-        detail = (
-            f"网页版本 {revision} 已保留。请恢复 Windows 到网页域名的 HTTPS 连通后等待自动应用。"
-        )
+        detail = f"网页版本 {revision} 已保留。请恢复 Windows 到网页域名的 HTTPS 连通后等待自动应用。"
         badge = "等待连接"
     elif refresh_requested and online:
-        text = "已请求 Windows 补传当前分群配置"
+        text = (
+            "Windows 上传超时，请重试"
+            if refresh_age >= 120
+            else "正在获取 Windows 配置"
+        )
         display_text = text
-        detail = "Windows 已在线，正在等待其上传当前本地配置。"
-        badge = "等待补传"
+        detail = (
+            "Windows 在线但未完成上传，请点击重新获取；网页现有配置已保留。"
+            if refresh_age >= 120
+            else "已通知绑定的在线电脑上传当前群配置。"
+        )
+        badge = "上传超时" if refresh_age >= 120 else "正在获取"
     elif refresh_requested:
         text = "已请求 Windows 补传，但 Windows 当前未连接"
         display_text = text
@@ -2809,10 +2663,14 @@ def sync_state(
         detail = "Windows 已连接网页，但上次本地应用未完成；后续同步会自动重试。"
         badge = "需要重试"
     else:
-        text = "已与本地机器人同步"
+        text = "在线电脑已同步" if offline_pending else "已与本地机器人同步"
         display_text = text
-        detail = "网页配置已同步到已绑定的 Windows 客户端。"
-        badge = "已同步"
+        detail = (
+            f"在线电脑已确认版本 {revision}；另有 {offline_pending} 台离线电脑待恢复后同步。"
+            if offline_pending
+            else "网页配置已同步到已绑定的 Windows 客户端。"
+        )
+        badge = "在线端已同步" if offline_pending else "已同步"
     return {
         "online": online,
         "pending": pending,
@@ -2829,6 +2687,9 @@ def sync_state(
         "saved_at": _sync_saved_at_text(snapshot),
         "saved_by": _safe_bigint(getattr(snapshot, "updated_by", 0)),
         "refresh_requested": refresh_requested,
+        "refresh_stalled": refresh_requested and refresh_age >= 120,
+        "refresh_age_seconds": refresh_age,
+        **client_progress,
     }
 
 
@@ -2995,9 +2856,7 @@ def _update_group_sync_summary(db: Session, snapshot: GroupConfigSnapshot) -> No
 def group_sync_client_ids(db: Session, group_id: object) -> set[str]:
     """Return Windows clients eligible for an immediate web-save wake-up.
 
-    The IDs are only used as routing hints for an already authenticated,
-    outbound control WebSocket. The durable revision remains in the database,
-    so an offline Windows worker will receive it during its next HTTPS sync.
+    Return the Windows clients bound to this group for authenticated sync.
     """
 
     normalized_group_id = str(group_id or "").strip()
@@ -3253,6 +3112,7 @@ def request_group_refresh(db: Session, group_ids: list[object] | set[object]) ->
                 config_json={"group_id": group_id, "features": {}},
                 sync_status="synced",
                 refresh_requested=True,
+                refresh_requested_at=utcnow(),
             )
             db.add(snapshot)
             changed += 1
@@ -3260,6 +3120,7 @@ def request_group_refresh(db: Session, group_ids: list[object] | set[object]) ->
         if not snapshot.refresh_requested:
             snapshot.refresh_requested = True
             changed += 1
+        snapshot.refresh_requested_at = utcnow()
     return changed
 
 
@@ -3364,9 +3225,17 @@ def requested_group_refresh_ids(
             or_(
                 GroupConfigSnapshot.client_id == normalized_client_id,
                 unassigned_visible,
+                GroupConfigSnapshot.group_id.in_(
+                    select(GroupClientSync.group_id).where(
+                        GroupClientSync.client_id == normalized_client_id,
+                    )
+                ),
             ),
         )
     ).all()
+    bound_ids = set(db.scalars(select(GroupClientSync.group_id).where(
+        GroupClientSync.client_id == normalized_client_id,
+    )))
     # A snapshot with no client ID is a first-upload placeholder. It is safe
     # to hand it only to a client that actually reported that group. A row
     # already owned by this client is also deliverable when it has just been
@@ -3375,6 +3244,7 @@ def requested_group_refresh_ids(
         (str(group_id), str(client_id or ""), str(sync_status or ""))
         for group_id, client_id, sync_status in candidates
         if str(client_id or "") == normalized_client_id
+        or str(group_id) in bound_ids
         or (
             not str(client_id or "")
             and str(group_id) in normalized_group_ids
@@ -3395,17 +3265,21 @@ def requested_group_refresh_ids(
     ]
     live.sort(key=lambda item: item[0])
     unavailable.sort(key=lambda item: item[0])
-    selected = (live + unavailable)[:MAX_RECONCILIATION_HINTS_PER_EXCHANGE]
+    # Refresh hints contain only group IDs. Deliver a bounded batch so a user
+    # refreshing several groups need not wait for one exchange per group.
+    # Missing-snapshot reconciliation remains independently limited above.
+    selected = (live + unavailable)[:MAX_REFRESH_HINTS_PER_EXCHANGE]
     selected_ids: list[str] = []
     # A selected missing group is consumed only after a current row lock. The
     # lock makes the update safe without holding unrelated group rows while
-    # deciding which single hint to return.
+    # deciding which hints to return.
     for group_id, _candidate_client_id, _ in selected:
         snapshot = get_snapshot(db, group_id, for_update=True)
         if snapshot is None or not snapshot.refresh_requested:
             continue
         if not (
             str(snapshot.client_id or "") == normalized_client_id
+            or group_id in bound_ids
             or (
                 not str(snapshot.client_id or "")
                 and group_id in normalized_group_ids
@@ -3431,8 +3305,7 @@ def apply_bot_exchange(
     sync_scope_complete: bool = False,
     game_auth_source_complete: bool = True,
     local_group_ids: list[object] | None = None,
-    return_config_notifications: bool = False,
-) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> list[dict[str, Any]]:
     """Ingest local state and return pending full projections for this client.
 
     Configuration and authorization have separate health bits because they
@@ -3473,7 +3346,7 @@ def apply_bot_exchange(
 
     config_source_complete = bool(config_source_complete)
     auth_source_complete = bool(auth_source_complete)
-    # Game/WebSocket authorization has its own source and retention policy.
+    # Game authorization has its own source and retention policy.
     # Cleanup is deliberately best-effort within the exchange transaction;
     # a bad game-auth file must never block normal QQ configuration sync.
     cleanup_game_authorizations_if_due(db)
@@ -3504,7 +3377,6 @@ def apply_bot_exchange(
     }
     normalized_client_id = str(client_id or "").strip()[:64]
     now = utcnow()
-    known_portal_group_ids = normalized_known_ids.intersection(portal_group_ids)
     discovered_portal_group_ids = normalized_local_group_ids.intersection(
         portal_group_ids
     )
@@ -3631,7 +3503,6 @@ def apply_bot_exchange(
         ]
 
     changes: list[dict[str, Any]] = []
-    locally_saved_portal_revisions: dict[str, int] = {}
     if config_source_complete and not auth_source_complete and client_id:
         # A valid-but-empty initialized config directory can accompany a
         # temporarily unreadable auth source.  It contains no per-group item
@@ -3849,7 +3720,10 @@ def apply_bot_exchange(
                 snapshot.sync_status = "pending"
         if has_config and isinstance(incoming, dict):
             web_revision_pending = bool(
-                is_portal_group and snapshot.revision > snapshot.applied_revision
+                is_portal_group and (
+                    state is None or snapshot.revision > _safe_bigint(state.applied_revision)
+                    or state.pull_requested
+                )
             )
             current_config = (
                 snapshot.config_json if isinstance(snapshot.config_json, dict) else {}
@@ -3880,7 +3754,6 @@ def apply_bot_exchange(
                         state.applied_revision = snapshot.revision
                         state.pull_requested = False
                     _update_group_sync_summary(db, snapshot)
-                    locally_saved_portal_revisions[group_id] = snapshot.revision
                     logger.info(
                         "保存 Windows 分群配置到 Linux group=%s client=%s revision=%s",
                         group_id,
@@ -3907,6 +3780,7 @@ def apply_bot_exchange(
             # so its durable browser refresh has been fulfilled.  An auth-only
             # partial exchange is never allowed to consume that config pull.
             snapshot.refresh_requested = False
+            snapshot.refresh_completed_at = now
         elif has_auth and config_source_complete:
             # A complete config-source inventory can intentionally contain a
             # manually-authorized group without a local JSON config yet.  The
@@ -3917,6 +3791,7 @@ def apply_bot_exchange(
             # keep the web page stuck at “等待补传”.  The default projection
             # remains editable; a later web save creates the local file.
             snapshot.refresh_requested = False
+            snapshot.refresh_completed_at = now
         if has_auth and isinstance(auth, dict):
             incoming_auth_state = _normalized_auth_state(auth.get("state"))
             primary_auth_client = not snapshot.client_id or (
@@ -4042,21 +3917,6 @@ def apply_bot_exchange(
     # row can be overwritten by the database's previous value in the same
     # heartbeat transaction.
     db.flush()
-    config_notifications: list[dict[str, Any]] = []
-    if locally_saved_portal_revisions:
-        # The caller dispatches these only after the enclosing database
-        # transaction commits. The control WebSocket carries no configuration
-        # data; it merely wakes every explicitly bound Windows client so it
-        # fetches the canonical revision through the normal HTTPS endpoint.
-        db.flush()
-        for group_id, revision in sorted(locally_saved_portal_revisions.items()):
-            config_notifications.append(
-                {
-                    "group_id": group_id,
-                    "revision": revision,
-                    "client_ids": sorted(group_sync_client_ids(db, group_id)),
-                }
-            )
     if len(changes) > MAX_PENDING_CHANGES_PER_EXCHANGE:
         # Prefer the most recently saved web revision.  This makes a user's
         # just-saved group visible on the next poll even when another group
@@ -4071,8 +3931,6 @@ def apply_bot_exchange(
             reverse=True,
         )
     selected_changes = changes[:MAX_PENDING_CHANGES_PER_EXCHANGE]
-    if return_config_notifications:
-        return selected_changes, config_notifications
     return selected_changes
 
 

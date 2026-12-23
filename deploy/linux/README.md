@@ -52,7 +52,6 @@ joker-webctl --show-version
 
 ### SCUM 查询
 
-SCUM 查询由 Windows 插件通过 `scum.query_relay_url` 调用本网页的 HTTPS 同步接口。中转接口必须与 Windows 使用相同的网页同步令牌、Card Pepper 和机器人客户端绑定。Linux 网页端只通过 `web_client/.env` 中的 `SCUM_RELAY_KEY` 调用 BattleMetrics 中转站；该值对应中转站配置的 `RELAY_API_KEY`。只启用关键词搜索和服务器 ID 详情，群内关键词与在线指令可在网页分群设置中自定义。更新网页后，Windows 插件也需要更新并重载；无需部署独立的 8766 服务。
 
 新服务器，或从 v1.10.2 及更早版本升级时，必须先手动解压当前完整部署包并执行一次 `bash install.sh`；旧版没有当前版本需要的 root 安全更新接收器，不能先从旧网页后台上传升级。该次安装会创建根目录授权码 `/root/joker-web-update-key.txt` 与独立更新任务。之后管理员可在网页“更新”页上传后续部署 ZIP 包、输入该授权码并点击确认；网页进程只负责限制上传大小、临时保存并在响应发出后排队，不会在浏览器请求中完整校验或解压 ZIP。真正的 ZIP 路径、符号链接、大小、清单哈希验证和安装均由独立 root systemd 任务在受保护目录中完成。授权码不会保存在 MySQL、网页日志或部署包中。手动更新始终可用：解压部署包后执行 `bash install.sh`。
 
@@ -82,15 +81,7 @@ curl -fsS http://127.0.0.1:8765/health/live
 joker-webctl --apply-nginx
 ```
 
-WebSocket 入口必须经过这一步才会真正进入宝塔正在使用的 vhost。仅解压或升级网页包不会替换现有 vhost。升级后如果后台“检测 Windows 入口”返回 404，执行：
-
-```bash
-joker-webctl --apply-nginx
-systemctl reload nginx
-curl -fsS http://127.0.0.1:8765/health/ready
-```
-
-然后确认宝塔站点的 HTTPS vhost 同时包含精确路径 `/api/sync/v1/ws` 和 `/api/game/v1/ws`，并保留 `proxy_http_version 1.1`、`Upgrade`、`Connection "upgrade"`。浏览器能打开网页不代表 WebSocket 反代已经生效。
+升级后可访问站点的 /health/ready 检查 HTTPS 反向代理和网页数据库。
 
 ## Upgrade safety
 
@@ -120,3 +111,7 @@ EdgeOne 的 **525** 表示 EdgeOne 到源站的 TLS 握手失败，发生在 Fas
 3. 在 EdgeOne 源站设置中使用 HTTPS、端口 443，并将回源 Host/SNI 设置为网页域名；不要把回源 Host 改成 IP。
 4. 使用 Full/Strict 一类的 HTTPS 回源模式，确保源站防火墙允许 EdgeOne 回源到 443。不要使用仅 HTTP 的回源方式。
 5. 直连验证通过后再开启 CDN：`curl --resolve 你的域名:443:源站IP https://你的域名/health/live`。若这一步失败，先修复源站证书或 Nginx，再检查 EdgeOne 控制台。
+
+## 后台在线更新
+
+首次从 508 升级时，在原后台上传 510 的 Linux all-in-one 包。此后在“网页后台更新”点击“在线更新”，在确认页输入服务器更新授权码后提交。发布时将联合打包生成的 latest.json 和同版本 Linux ZIP 作为同一 GitHub Release 的公开附件上传并设为 Latest。使用自建发布站时，在网页服务环境或 web_client/.env 设置 JOKER_WEB_RELEASE_BASE_URL 为这两个文件所在的 HTTPS 目录，重启网页服务后生效。安装器会清理超过保留期的旧任务和失去对应安装包的校验文件。

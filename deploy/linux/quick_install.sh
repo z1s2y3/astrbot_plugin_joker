@@ -246,12 +246,12 @@ cleanup_host_caches() {
     [[ -n "$update_root" ]] || continue
     [[ -d "$update_root" && ! -L "$update_root" ]] || continue
     if [[ -d "$update_root/processing" && ! -L "$update_root/processing" ]]; then
-      find "$update_root/processing" -mindepth 1 -maxdepth 1 -type d \
-        -mtime +2 -exec rm -rf -- {} + 2>/dev/null || true
+      find "$update_root/processing" -regextype posix-extended -mindepth 1 -maxdepth 1 -type d \
+        -regex '.*/[0-9a-f]{32}' -mtime +2 -exec rm -rf -- {} + 2>/dev/null || true
     fi
     if [[ -d "$update_root/incoming" && ! -L "$update_root/incoming" ]]; then
-      find "$update_root/incoming" -maxdepth 1 -type f \
-        \( -name '*.uploading' -o -name '*.requesting' -o -name '*.zip' -o -name '*.auth' \) \
+      find "$update_root/incoming" -regextype posix-extended -maxdepth 1 -type f \
+        -regex '.*/(\.[0-9a-f]{32}\.(uploading|requesting)|[0-9a-f]{32}\.(zip|auth|staged|request))' \
         -mtime +2 -delete 2>/dev/null || true
     fi
   done
@@ -448,6 +448,24 @@ prune_update_packages() {
       -name 'Joker_Baota_Remote_v*-all-in-one.zip' \
       -printf '%T@:%p\0' 2>/dev/null | sort -z -rn || true
   )
+  # A removed or interrupted package may leave a checksum without its ZIP.
+  while IFS= read -r -d '' candidate; do
+    [[ -f "${candidate%.sha256}" ]] && continue
+    rm -f -- "$candidate"
+  done < <(find "$update_root" -maxdepth 1 -type f -mtime +2 \
+    -name 'Joker_Baota_Remote_v*-all-in-one.zip.sha256' -print0)
+}
+
+prune_orphaned_release_manifests() {
+  local root="$1" manifest prefix
+  [[ -d "$root" && ! -L "$root" ]] || return 0
+  while IFS= read -r -d '' manifest; do
+    prefix="${manifest%-release.json}"
+    [[ "$prefix" != "$root/Joker_Baota_Remote_v$PACKAGE_VERSION" ]] || continue
+    [[ ! -e "$prefix-all-in-one.zip" && ! -e "$prefix-windows-plugin.zip" ]] || continue
+    rm -f -- "$manifest" || echo "警告：无法清理旧发布清单：$manifest" >&2
+  done < <(find "$root" -regextype posix-extended -maxdepth 1 -type f -mtime +2 \
+    -regex '.*/Joker_Baota_Remote_v[0-9]+\.[0-9]+\.[0-9]+-release\.json' -print0)
 }
 
 prune_update_logs() {
@@ -966,6 +984,7 @@ collect_first_install_inputs() {
     MYSQL_PASSWORD="${JOKER_MYSQL_PASSWORD:-}"
     ADMIN_USER="${JOKER_ADMIN_USER:-admin}"
     ADMIN_PASSWORD="${JOKER_ADMIN_PASSWORD:-}"
+    ADMIN_PATH="${JOKER_ADMIN_PATH:-/admin}"
     local missing=()
     [[ -n "$MYSQL_PASSWORD" ]] || missing+=("JOKER_MYSQL_PASSWORD")
     [[ -n "$ADMIN_PASSWORD" ]] || missing+=("JOKER_ADMIN_PASSWORD")
@@ -992,6 +1011,7 @@ collect_first_install_inputs() {
     echo "数据库密码不能为空，请重新输入。"
   done
   ADMIN_USER="$(prompt_default '网页管理员账号' 'admin')"
+  ADMIN_PATH="$(prompt_default '管理员路径' '/admin')"
 }
 
 wait_for_package_manager() {
@@ -1179,25 +1199,18 @@ apply_rendered_nginx_config() {
     return 1
   fi
 
-  # Verify the active TLS vhost, not only the generated file. A conflicting
-  # Baota site or stale include can otherwise leave both WebSocket paths at
-  # HTTP 404 after a successful nginx reload.
-  local websocket_path websocket_status
-  for websocket_path in /api/sync/v1/ws /api/game/v1/ws; do
-    websocket_status="$(curl --insecure --silent --show-error --output /dev/null \
-      --max-time 10 --write-out '%{http_code}' \
-      --resolve "${domain}:443:127.0.0.1" \
-      -H 'Connection: Upgrade' \
-      -H 'Upgrade: websocket' \
-      -H 'Sec-WebSocket-Version: 13' \
-      -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-      "https://${domain}${websocket_path}" || true)"
-    if [[ "$websocket_status" == "404" || "$websocket_status" == "000" ]]; then
-      echo "Active TLS vhost does not expose ${websocket_path} (HTTP ${websocket_status}); restoring the previous vhost." >&2
-      restore_nginx_vhost "$target" "$backup" "$target_existed"
-      return 1
-    fi
+  local ready_status attempt
+  for attempt in 1 2 3 4 5 6 7 8; do
+    ready_status="$(curl --insecure --silent --show-error --output /dev/null --max-time 5 \
+      --write-out '%{http_code}' --resolve "${domain}:443:127.0.0.1" "https://${domain}/health/ready" || true)"
+    if [[ "$ready_status" == "200" ]]; then break; fi
+    if (( attempt < 8 )); then sleep 0.5; fi
   done
+  if [[ "$ready_status" != "200" ]]; then
+    echo "Active TLS vhost failed readiness check (HTTP $ready_status); restoring the previous vhost." >&2
+    restore_nginx_vhost "$target" "$backup" "$target_existed"
+    return 1
+  fi
 
   echo "Applied Nginx vhost: $target"
   if [[ "$target_existed" == "true" ]]; then
@@ -1366,6 +1379,20 @@ if [[ "$IS_UPGRADE" == false && ! "$ADMIN_USER" =~ ^[A-Za-z0-9_]{4,32}$ ]]; then
   echo "错误：管理员账号只能使用 4～32 位字母、数字或下划线。"
   exit 1
 fi
+if [[ "$IS_UPGRADE" == false ]]; then
+  if ! [[ "$MYSQL_PORT" -ge 1 && "$MYSQL_PORT" -le 65535 ]]; then
+    echo "错误：MySQL 端口应为 1～65535。" >&2
+    exit 1
+  fi
+  if [[ ! "$ADMIN_PATH" =~ ^/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || [[ "$ADMIN_PATH" == /user || "$ADMIN_PATH" == /api || "$ADMIN_PATH" == /static || "$ADMIN_PATH" == /health ]]; then
+    echo "错误：管理员路径不可用，例如 /admin 或 /control。" >&2
+    exit 1
+  fi
+  if [[ -n "${JOKER_ADMIN_PASSWORD:-}" && "${#JOKER_ADMIN_PASSWORD}" -lt 8 ]]; then
+    echo "错误：管理员密码至少 8 位。" >&2
+    exit 1
+  fi
+fi
 
 echo
 echo "[1/8] 检查系统依赖……"
@@ -1461,14 +1488,19 @@ if [[ "$IS_UPGRADE" == false ]]; then
   export JOKER_SETUP_MYSQL_USER="$MYSQL_USER"
   export JOKER_SETUP_MYSQL_PASSWORD="$MYSQL_PASSWORD"
   export JOKER_SETUP_PUBLIC_ORIGIN="https://$DOMAIN"
+  export JOKER_SETUP_ADMIN_PATH="$ADMIN_PATH"
   if [[ "$IS_PARTIAL_INSTALL" == true ]]; then
     echo "[3/8] 验证恢复用的 MySQL 配置……"
     echo "数据库连接成功前不会改写现有 .env 中的 MySQL 参数。"
   else
     echo "[3/8] 自动生成配置和安全密钥……"
-    SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-    CARD_PEPPER="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-    SYNC_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+    SESSION_SECRET="${JOKER_SESSION_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+    CARD_PEPPER="${JOKER_CARD_PEPPER:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+    SYNC_TOKEN="${JOKER_SYNC_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+    if (( ${#SESSION_SECRET} < 32 || ${#CARD_PEPPER} < 32 || ${#SYNC_TOKEN} < 32 )); then
+      echo "错误：会话密钥、Card Pepper 和同步令牌至少需要 32 位。" >&2
+      exit 1
+    fi
     export JOKER_SETUP_SESSION_SECRET="$SESSION_SECRET"
     export JOKER_SETUP_CARD_PEPPER="$CARD_PEPPER"
     export JOKER_SETUP_SYNC_TOKEN="$SYNC_TOKEN"
@@ -1495,10 +1527,9 @@ content = "\n".join(
         f"JOKER_WEB_CARD_PEPPER={quoted('JOKER_SETUP_CARD_PEPPER')}",
         f"JOKER_WEB_SYNC_TOKEN={quoted('JOKER_SETUP_SYNC_TOKEN')}",
         "JOKER_WEB_DATA_MODE=remote",
+        f"JOKER_WEB_ADMIN_PATH={quoted('JOKER_SETUP_ADMIN_PATH')}",
         "JOKER_WEB_OFFLINE_AFTER_SECONDS=180",
         "",
-        "SCUM_RELAY_URL=https://ba.yooyun.top",
-        "SCUM_RELAY_KEY=",
         "",
         "JOKER_WEB_PORTAL_NAME=Joker 群管客户中心",
         f"JOKER_WEB_PUBLIC_ORIGIN={quoted('JOKER_SETUP_PUBLIC_ORIGIN')}",
@@ -1536,8 +1567,6 @@ defaults = {
     "JOKER_WEB_PUBLIC_ORIGIN": json.dumps(
         os.environ["JOKER_SETUP_PUBLIC_ORIGIN"], ensure_ascii=False
     ),
-    "SCUM_RELAY_URL": "https://ba.yooyun.top",
-    "SCUM_RELAY_KEY": "",
 }
 updated = False
 for key, value in defaults.items():
@@ -1754,6 +1783,9 @@ Restart=always
 RestartSec=2
 TimeoutStartSec=90
 TimeoutStopSec=15
+MemoryHigh=768M
+MemoryMax=1024M
+TasksMax=256
 Environment=PYTHONUNBUFFERED=1
 # Nginx terminates HTTPS; keep Uvicorn reachable only from the local proxy.
 Environment=JOKER_WEB_HOST=127.0.0.1
@@ -1840,6 +1872,12 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=128
 # The worker validates, extracts, installs Python dependencies, and restarts
 # the portal. systemd's default start timeout is commonly 90 seconds, which
 # is too short for a valid update on a busy or slow server.
@@ -1995,6 +2033,7 @@ if [[ "$USE_RELEASE_STAGE" == true ]]; then
   fi
 fi
 prune_update_packages "$UPDATE_ROOT"
+prune_orphaned_release_manifests "$UPDATE_ROOT"
 prune_update_logs
 
 echo

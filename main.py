@@ -129,6 +129,11 @@ _install_aiocqhttp_resultstore_guard()
 # process-wide claim so command replies and keyword replies are emitted once
 # even when multiple plugin instances share this Python process.
 _GROUP_EVENT_ACTION_CLAIMS: dict[str, float] = {}
+_STEAM_BIND_COMMAND = re.compile(
+    r"/?\s*绑定\s*steam(?:\s*id)?(?=$|[\s:：0-9])[\s:：]*(.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+from .scum.rcon import Channel, RconError
 from .scum import (
     lookup_user_list_steam_id,
     resolve_group_database_path,
@@ -141,7 +146,7 @@ from .scum import (
 )
 from .auth import (
     generate_license_key, verify_license_key,
-    load_bindings, save_bindings,
+    clear_retired_server_bindings,
     load_auth_data, save_auth_data,
     load_group_settings,
     get_group_setting, set_group_setting,
@@ -149,23 +154,13 @@ from .auth import (
     is_group_authorized, get_group_auth_state, get_group_auth_info, list_all_authorizations,
     list_expired_authorizations,
     delete_all_keys, delete_used_keys, get_unused_keys, get_used_keys,
-    activate_unused_license_key,
+    activate_unused_license_key, record_auth_expiry_reminder,
     add_game_authorization_time,
     game_authorization_state, get_game_authorization_info,
     is_supported_game_license_key, issue_game_authorization, list_game_authorizations,
 )
 from .qqadmin.send_guard import can_send_group_message, auth_allows_group_message
 from .qqadmin.console_log import print_group_action, print_private_action
-from .qqadmin.game_commands import (
-    match_game_command,
-    normalize_game_commands,
-    resolve_game_commands,
-)
-from .qqadmin.game_service import (
-    GameExecutionRequest,
-    GameExecutionService,
-    format_game_execution_reply,
-)
 from .qqadmin.feature_diagnostics import record_feature_error
 from .qqadmin.member_identity import apply_member_name_prefix, strip_member_name_prefix
 from .qqadmin.task_scheduler import BackgroundTaskScheduler
@@ -245,7 +240,7 @@ from .qqadmin import (
     # 分群设置
     get_group_config, get_group_feature_setting, get_group_feature_detail,
     update_group_feature_config, is_feature_enabled,
-    set_feature_enabled, list_all_groups, reset_group_config, reset_game_configuration, clone_group_config,
+    set_feature_enabled, list_all_groups, reset_group_config, clone_group_config,
     load_group_configs, remove_group_config, clone_global_config_to_group,
     
     # 定时消息
@@ -309,7 +304,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "SCUM 查询与 QQ 群管插件", "1.11.475")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.519")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -349,7 +344,7 @@ class MyPlugin(Star):
     # These defaults are also exposed in _conf_schema.json.  Keeping them in
     # one place prevents a settings-page change from silently changing the
     # fallback text used by the event gate.
-    _EXPIRED_AUTH_PROMPT_TEXT = "授权已过期，请联系管理员购买或续费授权。"
+    _EXPIRED_AUTH_PROMPT_TEXT = "群 {group_id} 的授权已于 {expire_time} 过期，请联系管理员续期。"
     _POWER_ON_PROMPT_TEXT = "群管尚未开机，请先发送 /开机。"
     _POWER_ON_SUCCESS_TEXT = "✅️ 已开机\n群管功能已启用，可以正常使用所有群管命令"
     _POWER_OFF_SUCCESS_TEXT = "❌️ 已关机\n群管功能已禁用，所有群管命令将不再响应"
@@ -411,24 +406,7 @@ class MyPlugin(Star):
             86400,
         )
 
-    def _load_game_executor_settings(self, get_nested) -> None:
-        """Load the Linux-managed executor projection used by Windows."""
-        from .qqadmin.game_executor import normalize_game_executor_config
-
-        self.game_executor_settings = normalize_game_executor_config(
-            get_nested("web_sync", "game_executor", default={})
-        )
-        # Group-scoped profiles are now the only route source.  The old global
-        # list could send one group's command to another server.
-        self.game_executor_profiles = []
-        from .qqadmin.im3_socketio_client import normalize_im3_socketio_config
-
-        self.im3_socketio_settings = normalize_im3_socketio_config(
-            get_nested("web_sync", "im3_socketio", default={})
-        )
-        self.user_websocket_keys = self._normalize_user_websocket_keys(
-            get_nested("web_sync", "user_websocket_keys", default={})
-        )
+    def _load_music_source_settings(self, get_nested) -> None:
         from .qqadmin.entertainment import normalize_music_source_services
 
         self.music_source_services = normalize_music_source_services(
@@ -480,21 +458,6 @@ class MyPlugin(Star):
                     replay_group_id, replay_user_id
                 )
                 replay_scheduled = True
-        raw_executor = payload.get("game_executor")
-        if not isinstance(raw_executor, dict):
-            raw_executor = {}
-        from .qqadmin.game_executor import normalize_game_executor_config
-
-        executor = normalize_game_executor_config(raw_executor)
-        from .qqadmin.im3_socketio_client import normalize_im3_socketio_config
-
-        im3_socketio = normalize_im3_socketio_config(payload.get("im3_socketio", {}))
-        raw_user_websocket_keys = payload.get(
-            "user_websocket_keys", getattr(self, "user_websocket_keys", {})
-        )
-        user_websocket_keys = self._normalize_user_websocket_keys(
-            raw_user_websocket_keys
-        )
         from .qqadmin.entertainment import normalize_music_source_services
 
         music_source_services = normalize_music_source_services(
@@ -504,11 +467,6 @@ class MyPlugin(Star):
         if not isinstance(web_sync, dict):
             web_sync = {}
             self.config["web_sync"] = web_sync
-        current = normalize_game_executor_config(web_sync.get("game_executor", {}))
-        current_im3 = normalize_im3_socketio_config(web_sync.get("im3_socketio", {}))
-        current_user_websocket_keys = self._normalize_user_websocket_keys(
-            web_sync.get("user_websocket_keys", {})
-        )
         current_music_sources = normalize_music_source_services(
             web_sync.get("music_source_services", {})
         )
@@ -519,70 +477,17 @@ class MyPlugin(Star):
             # retain the last known value instead of rewriting the config on
             # every heartbeat.
             portal_url = current_portal_url
-        # Linux now owns a single public execution path.  Older payloads may
-        # still contain /api/game/v1/ws, but accepting it here would preserve
-        # stale reverse-proxy rules forever instead of healing them on sync.
-        endpoint_path = "/api/sync/v1/ws"
-        # The portal HTTP sync token is configured locally and is never
-        # replaced here.  Linux sends a separate game WebSocket entry token
-        # only after the HTTPS sync request itself has been authenticated.
-        if "game_websocket_token" in payload:
-            game_websocket_token = str(
-                payload.get("game_websocket_token", "") or ""
-            ).strip()[:512]
-        else:
-            game_websocket_token = str(
-                web_sync.get("game_websocket_token", "") or ""
-            ).strip()[:512]
-        client_enabled = payload.get("game_websocket_enabled")
-        if isinstance(client_enabled, bool):
-            normalized_client_enabled = client_enabled
-        else:
-            normalized_client_enabled = bool(
-                web_sync.get("game_websocket_enabled", False)
-            )
-        changed = current_portal_url != portal_url or current != executor or current_im3 != im3_socketio or current_user_websocket_keys != user_websocket_keys or current_music_sources != music_source_services or bool(
-            web_sync.get("game_websocket_enabled", False)
-        ) != normalized_client_enabled or str(
-            web_sync.get("game_websocket_endpoint_path", "/api/sync/v1/ws")
-        ) != endpoint_path or str(
-            web_sync.get("game_websocket_token", "") or ""
-        ).strip() != game_websocket_token
+        changed = current_portal_url != portal_url or current_music_sources != music_source_services
         if not changed:
             return replay_scheduled
-        web_sync["game_executor"] = executor
         if portal_url:
             web_sync["portal_url"] = portal_url
-        web_sync["im3_socketio"] = im3_socketio
-        web_sync["user_websocket_keys"] = user_websocket_keys
         web_sync["music_source_services"] = music_source_services
-        web_sync["game_websocket_enabled"] = normalized_client_enabled
-        web_sync["game_websocket_endpoint_path"] = endpoint_path
-        web_sync["game_websocket_token"] = game_websocket_token
         if not self._persist_plugin_config():
             return False
-        self.game_executor_settings = executor
         if portal_url:
             self.web_sync_url = portal_url
-        self.im3_socketio_settings = im3_socketio
-        self.user_websocket_keys = user_websocket_keys
         self.music_source_services = music_source_services
-        self.web_sync_game_websocket_enabled = normalized_client_enabled
-        self.web_sync_game_websocket_endpoint_path = endpoint_path
-        self.web_sync_game_websocket_token = game_websocket_token
-        if hasattr(self, "_background_tasks"):
-            self._refresh_game_websocket_task()
-            self._refresh_im3_socketio_task()
-        logger.debug(
-            "网页游戏配置已同步：全局插件 WebSocket %s:%s，执行器%s，WebSocket%s %s，用户小程序通道%s个，汽水音乐%s",
-            executor["host"],
-            executor["port"],
-            "启用" if executor["enabled"] else "停用",
-            "启用" if normalized_client_enabled else "停用",
-            endpoint_path,
-            len(user_websocket_keys),
-            "启用" if music_source_services["soda"].get("enabled") else "停用",
-        )
         return True
 
     @staticmethod
@@ -2832,65 +2737,6 @@ class MyPlugin(Star):
                 failed.append(item)
         return failed
 
-    @staticmethod
-    def _normalize_user_websocket_keys(value) -> dict[str, str]:
-        """Normalize group-scoped website cards received over authenticated sync."""
-
-        if not isinstance(value, dict):
-            return {}
-        result = {}
-        for group_id, key in value.items():
-            group_text = str(group_id or "").strip()
-            key_text = str(key or "").strip()
-            if (
-                group_text.isdigit()
-                and 5 <= len(group_text) <= 20
-                and key_text
-                and len(key_text) <= 512
-                and not any(ord(char) < 0x20 or ord(char) == 0x7F for char in key_text)
-            ):
-                result[group_text] = key_text
-        return result
-
-    def _refresh_im3_socketio_task(self) -> None:
-        """Keep Windows im3 rooms aligned with admin and user card settings."""
-        from .qqadmin.im3_socketio_client import Im3SocketIOClient
-
-        config = getattr(self, "im3_socketio_settings", {})
-        user_keys = self._normalize_user_websocket_keys(
-            getattr(self, "user_websocket_keys", {})
-        )
-        clients = getattr(self, "_im3_socketio_clients", {})
-        if not isinstance(clients, dict):
-            clients = {}
-        desired: dict[str, dict] = {}
-        for group_id, key in user_keys.items():
-            item = dict(config)
-            item["enabled"] = True
-            item["key"] = key
-            desired[f"group:{group_id}"] = item
-        for scope in set(clients) - set(desired):
-            self._background_tasks.cancel_active(f"im3_socketio:{scope}")
-        next_clients = {}
-        for scope, item in desired.items():
-            old = clients.get(scope)
-            if old is not None and getattr(old, "config", {}) == item:
-                next_clients[scope] = old
-                continue
-            self._background_tasks.cancel_active(f"im3_socketio:{scope}")
-            client = Im3SocketIOClient(item, scope=scope)
-            next_clients[scope] = client
-            self._background_tasks.start(
-                f"im3_socketio:{scope}", client.run_forever
-            )
-        self._im3_socketio_clients = next_clients
-        self._im3_socketio_client = next_clients.get("global") or next(
-            iter(next_clients.values()), None
-        )
-        self._im3_socketio_task = self._background_tasks.get(
-            "im3_socketio:global"
-        )
-
     def _load_message_cache_runtime_settings(self, get_nested) -> None:
         """Load message history and media archive settings for startup/reload."""
         self.qqadmin_enable_message_cache = bool(get_nested(
@@ -3080,9 +2926,6 @@ class MyPlugin(Star):
                         self.auth_expire_reminder_check_interval = get_nested(
                             "auth", "auth_expire_reminder_check_interval", default=3600
                         )
-                        self.auth_expire_reminder_at_owner = get_nested(
-                            "auth", "auth_expire_reminder_at_owner", default=True
-                        )
                         self.auth_expire_reminder_message = get_nested(
                             "auth", "auth_expire_reminder_message", default=""
                         )
@@ -3152,16 +2995,7 @@ class MyPlugin(Star):
                             if isinstance(connection_events, str)
                             else bool(connection_events)
                         )
-                        self.web_sync_game_websocket_enabled = get_nested(
-                            "web_sync", "game_websocket_enabled", default=False
-                        )
-                        self.web_sync_game_websocket_endpoint_path = get_nested(
-                            "web_sync", "game_websocket_endpoint_path", default="/api/sync/v1/ws"
-                        )
-                        self.web_sync_game_websocket_token = get_nested(
-                            "web_sync", "game_websocket_token", default=""
-                        )
-                        self._load_game_executor_settings(get_nested)
+                        self._load_music_source_settings(get_nested)
                         try:
                             self.web_sync_interval = max(
                                 10,
@@ -3199,7 +3033,6 @@ class MyPlugin(Star):
                         # values without requiring a full plugin reload.
                         if hasattr(self, "_background_tasks"):
                             self._refresh_portal_sync_task()
-                            self._refresh_game_websocket_task()
                         logger.debug(f"插件配置已重新加载 | auto_delete={self.auto_delete_expired_auth} | days={self.auto_delete_expired_auth_days}")
                         return True
                 else:
@@ -3239,16 +3072,7 @@ class MyPlugin(Star):
             if isinstance(connection_events, str)
             else bool(connection_events)
         )
-        self.web_sync_game_websocket_enabled = get_nested(
-            "web_sync", "game_websocket_enabled", default=False
-        )
-        self.web_sync_game_websocket_endpoint_path = get_nested(
-            "web_sync", "game_websocket_endpoint_path", default="/api/sync/v1/ws"
-        )
-        self.web_sync_game_websocket_token = get_nested(
-            "web_sync", "game_websocket_token", default=""
-        )
-        self._load_game_executor_settings(get_nested)
+        self._load_music_source_settings(get_nested)
         try:
             self.web_sync_interval = max(
                 10, int(get_nested("web_sync", "interval_seconds", default=10))
@@ -3282,7 +3106,6 @@ class MyPlugin(Star):
         self.enable_auth_expire_reminder = get_nested("auth", "enable_auth_expire_reminder", default=True)
         self.auth_expire_reminder_hours = get_nested("auth", "auth_expire_reminder_hours", default=24)
         self.auth_expire_reminder_check_interval = get_nested("auth", "auth_expire_reminder_check_interval", default=3600)
-        self.auth_expire_reminder_at_owner = get_nested("auth", "auth_expire_reminder_at_owner", default=True)
         self.auth_expire_reminder_message = get_nested("auth", "auth_expire_reminder_message", default="")
         try:
             self.auth_expired_command_reply_interval = max(
@@ -3557,8 +3380,6 @@ class MyPlugin(Star):
         self._group_config_sync_listener_token = None
         self._console_event_sync_listener_token = None
         self._portal_console_sync_handle = None
-        self._game_websocket_client = None
-        self._game_websocket_task = None
 
         # 群消息记录采用单写入队列，避免 JSON 落盘和 fsync 阻塞消息事件循环。
         self._message_cache_queue = asyncio.Queue(maxsize=self._MESSAGE_CACHE_QUEUE_MAXSIZE)
@@ -3595,6 +3416,8 @@ class MyPlugin(Star):
         # per message while still reaching Linux within about one second.
         self._message_cache_sync_handles = {}
         self._message_cache_sync_pending = {}
+        self._message_cache_sync_active = set()
+        self._message_cache_upload_tasks = set()
         self._message_cache_reconcile_groups = set()
         self._message_cache_reconcile_after = {}
 
@@ -3700,7 +3523,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.475")
+        logger.debug("Joker 插件初始化完成，版本 1.11.519")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -4521,12 +4344,13 @@ class MyPlugin(Star):
         text = str(configured_text or "").strip() or default_text
         return text.replace("{group_id}", str(group_id or ""))
 
-    def _expired_auth_prompt_text(self, event) -> str:
+    def _expired_auth_prompt_text(self, group_id: str, expire: int) -> str:
+        expire_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(expire))
         return self._format_group_notice(
             getattr(self, "auth_expired_command_reply_message", ""),
             self._EXPIRED_AUTH_PROMPT_TEXT,
-            self._get_group_id_from_event(event),
-        )
+            group_id,
+        ).replace("{expire_time}", expire_text)
 
     def _power_on_prompt_text(self, event) -> str:
         return self._format_group_notice(
@@ -4573,7 +4397,7 @@ class MyPlugin(Star):
             return None
 
     def _should_send_expired_auth_prompt(self, event) -> bool:
-        """Rate-limit the controlled notice for an expired, still-powered group."""
+        """Rate-limit the private notice for an expired, still-powered group."""
         message = (event.message_str or "").strip()
         if not message.startswith("/") or not message.lstrip("/").strip():
             return False
@@ -4583,6 +4407,9 @@ class MyPlugin(Star):
             return False
 
         group_id, expire = expired_auth
+        info = get_group_auth_info(group_id)
+        if not self._normalize_positive_id(info.get("user_id")):
+            return False
         interval = max(0, int(getattr(self, "auth_expired_command_reply_interval", 3600)))
         if interval == 0:
             return True
@@ -4595,6 +4422,8 @@ class MyPlugin(Star):
 
     def _mark_expired_auth_prompt(self, event, group_id: str, expire: int) -> bool:
         try:
+            if event.get_extra(self._EXPIRED_AUTH_PROMPT_EXTRA, False):
+                return False
             event.set_extra(self._EXPIRED_AUTH_PROMPT_EXTRA, True)
         except Exception as exc:
             logger.warning(f"Unable to mark expired authorization prompt: {exc}")
@@ -4602,25 +4431,30 @@ class MyPlugin(Star):
         self._expired_auth_command_replies[group_id] = (expire, int(time.time()))
         return True
 
-    def _is_expired_auth_prompt(self, event) -> bool:
+    async def _send_expired_auth_private_prompt(self, event, group_id: str, expire: int) -> None:
         try:
-            marked = event.get_extra(self._EXPIRED_AUTH_PROMPT_EXTRA, False)
-        except Exception:
-            return False
-        return bool(marked) and self._get_expired_group_authorization(event) is not None
+            info = get_group_auth_info(group_id)
+            if info.get("expire") != expire or not 0 < expire <= time.time():
+                return
+            recipient = self._normalize_positive_id(info.get("user_id"))
+            if recipient and not await self._send_private_text(
+                event, recipient, self._expired_auth_prompt_text(group_id, expire)
+            ):
+                logger.warning("授权过期提示私聊失败: 群 %s 用户 %s；不会在群内发送", group_id, recipient)
+        except Exception as exc:
+            logger.warning("授权过期提示私聊异常: 群 %s %s", group_id, type(exc).__name__)
 
     def _is_controlled_group_response(self, event) -> bool:
         """Return whether a response has a permitted nonstandard send path."""
         return (
             self._is_power_on_prompt(event)
-            or self._is_expired_auth_prompt(event)
             or self._is_power_off_status(event)
             or bool(event.get_extra(self._ENTERTAINMENT_CONTROL_EXTRA, False))
             or self._can_owner_bypass_group_authorization(event)
         )
 
     def _yield_expired_auth_prompt(self, event):
-        """Create the only allowed non-owner result for a retained expired group."""
+        """Keep the group silent and notify the card activator privately."""
         if not self._event_allows_primary_group_bot(event):
             return event.plain_result("")
         if not self._should_send_expired_auth_prompt(event):
@@ -4631,17 +4465,13 @@ class MyPlugin(Star):
             return event.plain_result("")
         group_id, expire = expired_auth
 
-        try:
-            if event.get_extra(self._EXPIRED_AUTH_PROMPT_EXTRA, False):
-                return event.plain_result("")
-        except Exception:
-            pass
         if not self._mark_expired_auth_prompt(event, group_id, expire):
             return event.plain_result("")
-        return event.plain_result(self._expired_auth_prompt_text(event))
+        asyncio.create_task(self._send_expired_auth_private_prompt(event, group_id, expire))
+        return event.plain_result("")
 
     def _replace_result_with_expired_auth_prompt(self, event) -> bool:
-        """Replace a blocked command result with the rate-limited expiry notice."""
+        """Suppress a blocked group reply and privately notify the activator."""
         if not self._should_send_expired_auth_prompt(event):
             return False
 
@@ -4651,12 +4481,11 @@ class MyPlugin(Star):
             return False
 
         try:
-            from astrbot.core.message.components import Plain
-
             group_id, expire = expired_auth
             if not self._mark_expired_auth_prompt(event, group_id, expire):
                 return False
-            result.chain = [Plain(self._expired_auth_prompt_text(event))]
+            result.chain = []
+            asyncio.create_task(self._send_expired_auth_private_prompt(event, group_id, expire))
             return True
         except Exception as exc:
             logger.warning(f"Unable to replace result with expired authorization prompt: {exc}")
@@ -4835,182 +4664,6 @@ class MyPlugin(Star):
             self._portal_sync_group_ids_cached_at = now
         return sorted(group_ids)
 
-    def _game_websocket_executor(self, command: str, **kwargs):
-        """Execute one portal-routed command on the Windows side."""
-        group_id = str(kwargs.get("group_id", "") or "").strip()
-        requested_profile_id = str(kwargs.get("profile_id", "") or "").strip()
-        profiles = self._game_executor_profiles_for_group(
-            group_id, profile_id=requested_profile_id
-        )
-        if not requested_profile_id and len(profiles) == 1:
-            requested_profile_id = str(profiles[0].get("id", "") or "").strip()
-        executor = getattr(self, "game_command_executor", None)
-        if not callable(executor):
-            executor = getattr(self.context, "execute_game_command", None)
-        request = GameExecutionRequest.from_values(
-            group_id=group_id,
-            profile_id=requested_profile_id,
-            user_id=kwargs.get("user_id", ""),
-            steam_id=kwargs.get("steam_id", ""),
-            operation=kwargs.get("operation", "execute_game_command"),
-        )
-        service = GameExecutionService(
-            authorization_state=game_authorization_state,
-            local_executor=executor if callable(executor) else None,
-            local_settings=getattr(self, "game_executor_settings", {}),
-            profiles=profiles,
-        )
-        return service.execute(command, request)
-
-    async def _game_websocket_connection_tester(self, **kwargs):
-        """Test a Linux-selected game profile before checking game commands."""
-        group_id = str(kwargs.get("group_id", "") or "").strip()
-        from .qqadmin.game_executor import test_configured_game_connection
-
-        return await test_configured_game_connection(
-            getattr(self, "game_executor_settings", {}),
-            group_id=group_id,
-            profile_id=str(kwargs.get("profile_id", "") or "").strip(),
-            profiles=self._game_executor_profiles_for_group(
-                group_id,
-                profile_id=str(kwargs.get("profile_id", "") or "").strip(),
-            ),
-        )
-
-    def _game_executor_profiles_for_group(
-        self, group_id: object, profile_id: str = ""
-    ) -> list[dict]:
-        """Return only the Linux-managed route for this group."""
-        normalized_group_id = str(group_id or "").strip()
-        if not normalized_group_id:
-            return []
-        try:
-            from .qqadmin.game_executor import normalize_game_executor_profiles
-            from .qqadmin.group_config import get_group_feature_detail
-
-            detail = get_group_feature_detail(
-                normalized_group_id, "game_servers", self.config
-            )
-        except Exception:
-            return []
-        if not isinstance(detail, dict):
-            return []
-        raw_profiles = detail.get("profiles", [])
-        if not isinstance(raw_profiles, (list, tuple, set, frozenset, str, dict)):
-            raw_profiles = []
-        profiles = normalize_game_executor_profiles(
-            raw_profiles,
-            default_group_id=normalized_group_id,
-            allow_multiple_for_group=True,
-        )
-
-        def is_enabled(value: object, default: bool = False) -> bool:
-            if isinstance(value, str):
-                normalized = value.strip().lower()
-                if normalized in {"", "0", "false", "off", "no"}:
-                    return False
-                if normalized in {"1", "true", "on", "yes"}:
-                    return True
-            return default if value is None else bool(value)
-
-        def blocked_profile(identifier: str, name: str) -> list[dict]:
-            return [{
-                "id": identifier[:48] or "group-disabled",
-                "name": name,
-                "groups": [normalized_group_id],
-                "enabled": False,
-                "type": "plugin_websocket",
-                "host": "127.0.0.1",
-                "port": 1,
-                "api_key": "",
-                "websocket_scheme": "ws",
-                "timeout_seconds": 1,
-            }]
-
-        if profiles:
-            if not is_enabled(detail.get("enabled", False)):
-                # A non-empty disabled route intentionally blocks the global
-                # fallback for this group instead of sending commands elsewhere.
-                return blocked_profile("group-disabled", "本群游戏服务器已停用")
-            requested_id = str(profile_id or detail.get("active_profile_id", "") or "").strip()
-            if requested_id:
-                selected = [
-                    profile for profile in profiles
-                    if str(profile.get("id", "") or "") == requested_id
-                ]
-                if selected:
-                    return selected
-                return blocked_profile(requested_id, "未找到本群指定的游戏服务器")
-            for profile in profiles:
-                if is_enabled(profile.get("enabled", True), True):
-                    return [profile]
-            return profiles[:1]
-        return []
-
-    def _refresh_game_websocket_task(self) -> None:
-        """Start or stop the outbound Windows game execution endpoint."""
-        enabled = bool(
-            getattr(self, "web_sync_enabled", False)
-            and getattr(self, "web_sync_game_websocket_enabled", False)
-        )
-        base_url = str(getattr(self, "web_sync_url", "") or "").strip().rstrip("/")
-        token = str(
-            getattr(self, "web_sync_game_websocket_token", "") or ""
-        ).strip()
-        endpoint_path = str(
-            getattr(self, "web_sync_game_websocket_endpoint_path", "/api/sync/v1/ws")
-            or "/api/sync/v1/ws"
-        ).strip()
-        if endpoint_path not in {"/api/sync/v1/ws", "/api/game/v1/ws"}:
-            endpoint_path = "/api/sync/v1/ws"
-        if not enabled or not base_url or not token:
-            client = getattr(self, "_game_websocket_client", None)
-            if client is not None:
-                self._background_tasks.cancel_active("game_websocket")
-                self._game_websocket_client = None
-            self._game_websocket_task = None
-            return
-        from .qqadmin.game_websocket_client import GameWebSocketClient
-
-        client_id = str(getattr(self, "_portal_sync_client", None) and getattr(self._portal_sync_client, "client_id", "") or "").strip()
-        if not client_id:
-            from .qqadmin.web_sync import _persistent_client_id
-
-            client_id = _persistent_client_id()
-        signature = (base_url, token, client_id, endpoint_path)
-        if (
-            getattr(self, "_game_websocket_client", None) is not None
-            and getattr(self, "_game_websocket_signature", None) == signature
-            and self._background_tasks.get("game_websocket") is not None
-        ):
-            return
-        self._background_tasks.cancel_active("game_websocket")
-        client = GameWebSocketClient(
-            base_url,
-            token,
-            client_id,
-            executor=self._game_websocket_executor,
-            connection_tester=self._game_websocket_connection_tester,
-            endpoint_path=endpoint_path,
-            capabilities=(
-                ("plugin_websocket",)
-                if (
-                    bool(getattr(self, "game_executor_settings", {}).get("enabled"))
-                    or any(
-                        bool(profile.get("enabled"))
-                        for profile in getattr(self, "game_executor_profiles", [])
-                        if isinstance(profile, dict)
-                    )
-                )
-                else ()
-            ),
-        )
-        self._game_websocket_client = client
-        self._game_websocket_signature = signature
-        self._game_websocket_task = self._background_tasks.start(
-            "game_websocket", client.run_forever
-        )
-
     def _portal_binding(self):
         """Return the current outbound-only Linux web binding.
 
@@ -5032,33 +4685,6 @@ class MyPlugin(Star):
             getattr(self, "_portal_sync_task", None),
         )
         text = status.format_text()
-        game_client = getattr(self, "_game_websocket_client", None)
-        if game_client is None:
-            if getattr(self, "web_sync_game_websocket_enabled", False):
-                text += "\n游戏 WebSocket：等待网页同步入口和令牌"
-            else:
-                text += "\n游戏 WebSocket：后台未开启"
-        else:
-            connected_at = float(
-                getattr(game_client, "last_connected_at", 0.0) or 0.0
-            )
-            last_error = str(getattr(game_client, "last_error", "") or "")
-            last_detail = str(
-                getattr(game_client, "last_error_detail", "") or ""
-            )
-            if connected_at > 0 and not last_error:
-                endpoint = str(
-                    getattr(game_client, "last_endpoint_path", "") or ""
-                ).strip()
-                text += "\n游戏 WebSocket：Windows 执行通道已连接"
-                if endpoint:
-                    text += f"（{endpoint}）"
-            elif last_error:
-                text += f"\n游戏 WebSocket：连接失败（{last_error}）"
-                if last_detail:
-                    text += f"\n处理建议：{last_detail[:180]}"
-            else:
-                text += "\n游戏 WebSocket：正在连接"
         probe = getattr(self, "_last_portal_binding_probe", None)
         if probe is not None:
             checked_at = int(getattr(probe, "checked_at", 0) or 0)
@@ -5561,6 +5187,8 @@ class MyPlugin(Star):
             existing = handles.get(group_id)
             if existing is not None and not existing.cancelled():
                 return
+            if group_id in self._message_cache_sync_active:
+                return
 
             def _requeue(batch: list[dict]) -> None:
                 queued = self._message_cache_sync_pending.setdefault(group_id, [])
@@ -5581,6 +5209,8 @@ class MyPlugin(Star):
 
             def _flush() -> None:
                 handles.pop(group_id, None)
+                if getattr(self, "_portal_sync_loop", None) is not loop:
+                    return
                 batch = self._message_cache_sync_pending.pop(group_id, [])
                 if not batch:
                     return
@@ -5608,6 +5238,7 @@ class MyPlugin(Star):
                     return
 
                 async def _upload() -> None:
+                    retry_delay = 0.8
                     try:
                         # The portal accepts bounded HTTP batches, but there
                         # is no total history limit. Send every queued record
@@ -5676,11 +5307,23 @@ class MyPlugin(Star):
                         # Windows queue and retry after a short backoff; the
                         # Linux endpoint de-duplicates message IDs.
                         _requeue(batch)
-                        if not loop.is_closed():
-                            handles[group_id] = loop.call_later(5.0, _flush)
+                        code = str(getattr(exc, "code", "") or "")
+                        retry_delay = 30.0 if code == "group_client_not_bound" else 5.0
                         self._schedule_member_activity_sync(group_id)
+                    finally:
+                        self._message_cache_sync_active.discard(group_id)
+                        if (
+                            not loop.is_closed()
+                            and getattr(self, "_portal_sync_loop", None) is loop
+                            and self._message_cache_sync_pending.get(group_id)
+                            and group_id not in handles
+                        ):
+                            handles[group_id] = loop.call_later(retry_delay, _flush)
 
-                asyncio.create_task(_upload())
+                self._message_cache_sync_active.add(group_id)
+                task = asyncio.create_task(_upload(), name=f"joker-message-cache:{group_id}")
+                self._message_cache_upload_tasks.add(task)
+                task.add_done_callback(self._message_cache_upload_tasks.discard)
 
             handles[group_id] = loop.call_later(0.8, _flush)
 
@@ -5824,10 +5467,37 @@ class MyPlugin(Star):
             self._console_event_sync_listener_token = None
 
     async def initialize(self):
+        clear_retired_server_bindings()
         # The scheduler replaces the corresponding task from a previous
         # plugin instance, if any.  It intentionally does not inspect the
         # event loop's unrelated tasks.
         self._portal_sync_loop = asyncio.get_running_loop()
+        # Older releases did not own their message-upload tasks. Cancel only
+        # this plugin's exact old upload coroutine and its retry timers before
+        # starting the replacement instance. Other plugins/tasks are untouched.
+        legacy_uploads = []
+        for task in asyncio.all_tasks():
+            coroutine = task.get_coro()
+            code = getattr(coroutine, "cr_code", None)
+            qualname = str(getattr(coroutine, "__qualname__", ""))
+            if (
+                code is None
+                or "._schedule_message_cache_upload." not in qualname
+                or code.co_name != "_upload"
+                or os.path.normcase(os.path.abspath(code.co_filename)) != os.path.normcase(os.path.abspath(__file__))
+            ):
+                continue
+            frame = getattr(coroutine, "cr_frame", None)
+            owner = frame.f_locals.get("self") if frame is not None else None
+            if owner is None or owner is self:
+                continue
+            for handle in getattr(owner, "_message_cache_sync_handles", {}).values():
+                handle.cancel()
+            getattr(owner, "_message_cache_sync_handles", {}).clear()
+            task.cancel()
+            legacy_uploads.append(task)
+        if legacy_uploads:
+            await asyncio.wait(legacy_uploads, timeout=2.0)
         # Route background actions back to the QQ account that delivered the
         # group's event. One AstrBot process may host several OneBot accounts.
         if not hasattr(self, "_group_platform_ids"):
@@ -5862,8 +5532,6 @@ class MyPlugin(Star):
             "member_directory_upload", self._member_directory_upload_loop
         )
         self._schedule_existing_message_cache_reconciliation()
-        self._refresh_game_websocket_task()
-        self._refresh_im3_socketio_task()
         # 授权生命周期任务：到期提醒和过期清理可独立启用。
         if self.enable_auth and (
             self.enable_auth_expire_reminder or self.auto_delete_expired_auth
@@ -5873,9 +5541,8 @@ class MyPlugin(Star):
             )
             if self.enable_auth_expire_reminder:
                 actual_check = max(30, int(self.auth_expire_reminder_check_interval))
-                actual_resend = max(60, int(self.auth_expire_reminder_check_interval))
                 logger.debug(f"授权到期提醒已启用: 提前 {self.auth_expire_reminder_hours}h 提醒, "
-                            f"每 {actual_check}s 检查一次, 同一群重发间隔 ≥ {actual_resend}s")
+                            f"每 {actual_check}s 检查一次, 仅私聊激活人一次")
         else:
             await self._background_tasks.stop_active("auth_lifecycle")
             self._auth_expire_reminder_task = None
@@ -5883,9 +5550,10 @@ class MyPlugin(Star):
         if self.enable_auth and self.auto_delete_expired_auth:
             days_str = f"过期 {self.auto_delete_expired_auth_days} 天后"if self.auto_delete_expired_auth_days > 0 else "立即"
             logger.debug(f"自动删除过期授权已启用: {days_str}删除")
-        # 已发送提醒的群组记录 {group_id: expire_at}，避免重复发送
         if not hasattr(self, '_auth_reminder_sent'):
             self._auth_reminder_sent = {}
+        if not hasattr(self, '_auth_reminder_failed'):
+            self._auth_reminder_failed = {}
 
     async def _verification_timeout_loop(self):
         """定时检查验证超时"""
@@ -5922,7 +5590,7 @@ class MyPlugin(Star):
                 logger.error(f"授权生命周期检查失败: {e}")
 
     async def _check_auth_expire_reminder(self):
-        """检查所有授权群组的到期时间，对即将到期的发送提醒"""
+        """检查授权到期时间，并只私聊对应群的卡密激活人。"""
         from .auth.manager import load_auth_data
         try:
             auth_data = load_auth_data()
@@ -5931,20 +5599,19 @@ class MyPlugin(Star):
             return
 
         groups = auth_data.get("groups", {})
-        if not groups:
-            return
-
         now = int(time.time())
         REMINDER_WINDOW = max(1, int(self.auth_expire_reminder_hours)) * 3600
-        # 最小重发间隔：取配置的检查间隔，最低 60 秒，避免刷屏
-        MIN_RESEND_INTERVAL = max(60, int(self.auth_expire_reminder_check_interval))
-        sent = self._auth_reminder_sent  # {group_id: (expire, last_sent_ts)}
+        retry_interval = max(300, int(self.auth_expire_reminder_check_interval))
+        sent = self._auth_reminder_sent
+        failed = self._auth_reminder_failed
+        if not isinstance(groups, dict):
+            return
+        pending = {}
 
         for group_id, info in groups.items():
             try:
-                # Timeout enforcement must continue even when ordinary group
-                # message sending is disabled. A delivered verification prompt
-                # still needs to expire and remove the member.
+                if not isinstance(info, dict):
+                    continue
                 expire = int(info.get("expire", 0))
                 if expire <= 0:
                     continue
@@ -5954,18 +5621,18 @@ class MyPlugin(Star):
                 if remaining <= 0 or remaining > REMINDER_WINDOW:
                     continue
 
-                # 去重：同一到期周期内距上次发送 ≥ MIN_RESEND_INTERVAL 才再次发送
-                # 续期后 expire 变化会立即重新发送
-                last_record = sent.get(group_id)
-                if last_record:
-                    last_expire, last_ts = last_record
-                    if last_expire == expire:
-                        # 同一到期周期，检查是否到了重发时间
-                        if now - last_ts < MIN_RESEND_INTERVAL:
-                            continue  # 还没到重发时间，跳过
-                        # 到了重发时间，继续发送
-                    # else: expire 变化（续期了），立即发送
-                # 没有记录，立即发送
+                recipient = self._normalize_positive_id(info.get("user_id"))
+                if not recipient:
+                    logger.debug("授权到期提醒跳过：群 %s 没有激活人QQ", group_id)
+                    continue
+                reminder_id = (expire, recipient)
+                pending[group_id] = reminder_id
+                if sent.get(group_id) == reminder_id or info.get("expiry_reminder") == list(reminder_id):
+                    continue
+                last_failure = failed.get(group_id)
+                if (last_failure and last_failure[:2] == reminder_id
+                        and now - last_failure[2] < retry_interval):
+                    continue
 
                 # 计算剩余时间显示
                 hours_left = remaining // 3600
@@ -5997,40 +5664,49 @@ class MyPlugin(Star):
                         f"联系管理员激活新卡密续期"
                     )
 
-                # 构建消息链：可选艾特群主 + 提醒文本
-                from astrbot.core.message.components import At, Plain
-                chain = []
-                if self.auth_expire_reminder_at_owner:
-                    owner_id = await self._get_group_owner_id(group_id)
-                    if not owner_id:
-                        logger.warning(f"授权到期提醒: 无法获取群 {group_id} 的群主QQ号，跳过艾特")
-                    else:
-                        chain.append(At(qq=int(owner_id)))
-                chain.append(Plain(text_content))
-
-                # 使用直接发送（不经过 event，不自动撤回）
-                msg_id = await self._send_group_msg_with_id(group_id, chain, context=self.context, auto_recall=False)
-                if msg_id:
-                    # 记录 (expire, 发送时间戳)，用于去重
-                    sent[group_id] = (expire, now)
-                    logger.debug(f"授权到期提醒已发送: 群 {group_id} 剩余 {time_str} (msg_id={msg_id})")
+                current = get_group_auth_info(group_id)
+                if (
+                    current.get("expire") != expire
+                    or self._normalize_positive_id(current.get("user_id")) != recipient
+                    or expire <= time.time()
+                ):
+                    continue
+                event = self._get_group_event_context(group_id)
+                if event is None:
+                    client = self._get_group_action_client(group_id)
+                    delivered = False
+                    if callable(getattr(client, "call_action", None)):
+                        try:
+                            response = await client.call_action(
+                                action="send_private_msg",
+                                user_id=int(recipient),
+                                message=text_content,
+                            )
+                            delivered = response is not False and (
+                                not isinstance(response, dict) or (
+                                    str(response.get("status", "")).lower() not in {"failed", "error"}
+                                    and response.get("retcode") in (None, 0, "0")
+                                )
+                            )
+                        except Exception as exc:
+                            logger.debug("授权到期私聊接口不可用: 群 %s %s", group_id, type(exc).__name__)
                 else:
-                    logger.warning(f"授权到期提醒发送失败: 群 {group_id}")
+                    delivered = await self._send_private_text(event, recipient, text_content)
+                if delivered:
+                    sent[group_id] = reminder_id
+                    failed.pop(group_id, None)
+                    record_auth_expiry_reminder(group_id, expire, recipient)
+                    logger.debug("授权到期提醒已私聊激活人: 群 %s 用户 %s", group_id, recipient)
+                else:
+                    failed[group_id] = (*reminder_id, now)
+                    logger.warning("授权到期提醒私聊失败: 群 %s 用户 %s；不会在群内发送", group_id, recipient)
             except Exception as e:
                 logger.error(f"处理群 {group_id} 授权到期提醒失败: {e}")
 
-        # 清理已过期或已续期的记录（避免字典无限增长）
-        expired_records = []
-        for gid, record in sent.items():
-            if gid not in groups:
-                expired_records.append(gid)
-                continue
-            cur_expire = int(groups[gid].get("expire", 0))
-            # expire 变化（续期了）或已过期，清理旧记录
-            if not record or record[0] != cur_expire or cur_expire < now - 86400:
-                expired_records.append(gid)
-        for gid in expired_records:
-            sent.pop(gid, None)
+        for records in (sent, failed):
+            for group_id, record in list(records.items()):
+                if pending.get(group_id) != record[:2]:
+                    records.pop(group_id, None)
 
     def _cleanup_expired_authorizations(self, retention_days: int = 0) -> dict:
         """Delete expired group configs first, then their authorization records.
@@ -6096,7 +5772,7 @@ class MyPlugin(Star):
                     continue
 
                 deleted[gid] = info
-                for cache_name in ("_auth_reminder_sent", "_expired_auth_command_replies"):
+                for cache_name in ("_auth_reminder_sent", "_auth_reminder_failed", "_expired_auth_command_replies"):
                     cache = getattr(self, cache_name, None)
                     if isinstance(cache, dict):
                         cache.pop(gid, None)
@@ -9790,92 +9466,18 @@ class MyPlugin(Star):
 
         queued_at = time.monotonic()
 
-        async def _try_fast_onebot_text_send() -> bool:
-            """Queue a plain text action on the active reverse WebSocket.
-
-            ``aiocqhttp`` normally waits for NapCat's action response.  That
-            response is useful for moderation and commands, but it can be
-            delayed by a reconnect or a busy OneBot queue even after the
-            outbound frame has already been accepted.  Ordinary keyword
-            replies do not need that acknowledgement, so enqueue the action
-            directly when the reverse WebSocket is available.  Unsupported
-            adapters fall back to the normal ``event.send`` path below.
-            """
-            bot = getattr(event, "bot", None)
-            api = getattr(bot, "_api", None)
-            reverse_api = getattr(api, "_wsr_api", None)
-            clients = getattr(reverse_api, "_api_clients", None)
-            # aiocqhttp keeps the same registry on CQHttp itself. Prefer the
-            # API implementation above, but accept the owner registry too so
-            # minor aiocqhttp revisions do not force a slow event.send
-            # fallback. This also covers NapCat's wildcard universal socket
-            # (``X-Self-ID: *``).
-            if not isinstance(clients, dict) or not clients:
-                clients = getattr(bot, "_wsr_api_clients", None)
-            if not isinstance(clients, dict) or not clients:
-                return False
-
-            account_id = self._normalize_positive_id(
-                self._get_event_self_id(event)
-            )
-            websocket = clients.get(account_id) if account_id else None
-            if websocket is None and account_id:
-                try:
-                    websocket = clients.get(int(account_id))
-                except (TypeError, ValueError):
-                    pass
-            if websocket is None:
-                websocket = clients.get("*")
-            if websocket is None and len(clients) == 1:
-                websocket = next(iter(clients.values()))
-            send = getattr(websocket, "send", None)
-            if not callable(send):
-                return False
-            try:
-                target_group = int(group_id)
-            except (TypeError, ValueError):
-                return False
-
-            payload = {
-                "action": "send_group_msg",
-                "params": {
-                    "group_id": target_group,
-                    "message": [{"type": "text", "data": {"text": text}}],
-                },
-                # A string echo is sufficient for OneBot and avoids touching
-                # aiocqhttp's response-waiting ResultStore for this path.
-                "echo": f"joker-auto-reply-{time.time_ns()}",
-            }
-            await send(json.dumps(payload, ensure_ascii=False))
-            return True
-
         async def _send() -> None:
             send_started = time.monotonic()
-            sent_fast = False
-            try:
-                sent_fast = await _try_fast_onebot_text_send()
-            except Exception:
-                logger.debug(
-                    "自动回复快速投递不可用，回退标准发送 group=%s",
-                    group_id,
-                    exc_info=True,
-                )
-            if not sent_fast:
-                await event.send(event.plain_result(text))
+            await event.send(event.plain_result(text))
             elapsed = time.monotonic() - send_started
             queue_wait = send_started - queued_at
             if queue_wait >= 0.8 or elapsed >= 0.8:
                 logger.warning(
-                    "自动回复发送耗时 group=%s queue_wait=%.3fs send=%.3fs mode=%s",
+                    "自动回复发送耗时 group=%s queue_wait=%.3fs send=%.3fs",
                     group_id,
                     queue_wait,
                     elapsed,
-                    "fast" if sent_fast else "standard",
                 )
-            # Keep the Windows operation log truthful: only record "发送"
-            # after the outbound frame has been accepted by the adapter.  The
-            # fast path intentionally has no action acknowledgement, so this
-            # means the reverse WebSocket accepted the frame.
             self._log_send(group_id, text)
             cache_outbound = getattr(self, "_cache_outbound_group_message", None)
             if callable(cache_outbound):
@@ -10991,6 +10593,7 @@ class MyPlugin(Star):
             flag = str(record.get("flag", "") or "").strip()
             if not user_id or not flag:
                 continue
+            client = record.get("_source_client")
             if not self._claim_group_admission_event(
                 "request", group_id, user_id, flag, self._client_account_id(client)
             ):
@@ -12815,76 +12418,6 @@ class MyPlugin(Star):
         )
         event.stop_event()
 
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=19900)
-    async def handle_custom_scum_command_early(self, event: AstrMessageEvent):
-        """Route configured SCUM commands during framework command dispatch.
-
-        AstrBot removes the wake prefix before handlers run, so a slash command
-        such as ``/查询2 7063`` arrives here as ``查询2 7063`` with
-        ``is_at_or_wake_command`` set. A configured command is not registered
-        by the static decorator table, therefore it must be resolved from that
-        normalized command text before static command dispatch.
-        """
-        group_id = self._get_group_id_from_event(event)
-        if not group_id or not self._event_allows_primary_group_bot(event, group_id):
-            return
-        message = self._get_event_message_text(event)
-        if not message or not bool(getattr(event, "is_at_or_wake_command", False)):
-            return
-        command = message.lstrip("/").split(maxsplit=1)[0]
-        route = self._match_scum_dynamic_command(event, message.lstrip("/"))
-        if route is None:
-            return
-        if not self._is_slash_prefix_allowed(event):
-            yield self._yield_plain(
-                event,
-                "本群未启用斜杠命令，SCUM 查询指令暂不可用；请在分群设置中允许斜杠前缀后重试。",
-            )
-            event.stop_event()
-            return
-        route_kind, route_argument = route
-        try:
-            if route_kind == "disabled":
-                yield self._yield_plain(
-                    event,
-                    f"本群已将该 SCUM 指令停用，请使用 /{route_argument}。"
-                    "旧指令不会再执行，避免重复查询。",
-                )
-            elif route_kind == "feature_disabled":
-                yield self._yield_plain(
-                    event,
-                    "本群 SCUM 查询功能已停用，请在 Linux 网页分群设置中启用后再试。",
-                )
-            elif route_kind == "online_disabled":
-                yield self._yield_plain(
-                    event,
-                    "本群在线查询已关闭，请在分群 SCUM 设置中开启。",
-                )
-            elif route_kind == "keyword_restricted":
-                yield self._yield_plain(
-                    event,
-                    "本群只允许绑定服务器ID并查询在线状态；关键词搜索仅机器人主人或白名单群可用。",
-                )
-            elif route_kind == "keyword_missing_separator":
-                yield self._yield_plain(
-                    event,
-                    f"关键词查询请在指令和关键词之间添加空格，例如：/{route_argument} 855。",
-                )
-            elif route_kind == "online":
-                async for result in self._query_online(event):
-                    yield result
-            else:
-                async for result in self._query_keyword(event, route_argument):
-                    yield result
-        except Exception:
-            logger.exception(
-                "SCUM 自定义指令执行失败 group=%s command=%s",
-                group_id,
-                command,
-            )
-            yield self._yield_plain(event, "SCUM 查询执行失败，请稍后重试。")
-        finally:
-            event.stop_event()
 
     # Capture inbound messages before the non-primary-account gate can stop a
     # duplicate event.  Multiple connected QQ accounts may receive the same
@@ -13086,6 +12619,210 @@ class MyPlugin(Star):
                 exc_info=True,
             )
 
+    @staticmethod
+    def _owner_targeted_moderation_command(message: str) -> tuple[str, list[str]]:
+        tokens = message.split(maxsplit=4)
+        command = tokens[0].removeprefix("/") if tokens else ""
+        command = {
+            "跨群禁言": "禁言",
+            "跨群解禁": "解除禁言",
+            "跨群踢出": "踢出",
+            "跨群全体禁言": "全体禁言",
+            "跨群全体解禁": "全体解禁",
+        }.get(command, command)
+        if command in {"禁言", "解禁", "解除禁言", "踢出", "全体禁言", "全体解禁"}:
+            return command, tokens[1:]
+        return "", []
+
+    def _claim_owner_moderation_command(self, event: AstrMessageEvent) -> bool:
+        marker = "_joker_owner_moderation_claimed"
+        try:
+            if event.get_extra(marker, False):
+                return False
+        except Exception:
+            pass
+        claims = getattr(self, "_owner_moderation_claims", None)
+        if not isinstance(claims, dict):
+            claims = {}
+            self._owner_moderation_claims = claims
+        now = time.monotonic()
+        for key, claimed_at in list(claims.items()):
+            if now - claimed_at >= 120:
+                claims.pop(key, None)
+        message_id = self._get_event_message_id(event)
+        if message_id not in (None, "", 0, "0"):
+            key = (
+                self._get_event_platform_id(event),
+                self._get_event_self_id(event),
+                self._get_group_id_from_event(event),
+                self._get_sender_id_from_event(event),
+                str(message_id),
+            )
+            if key in claims:
+                return False
+            if len(claims) >= 4096:
+                claims.pop(next(iter(claims)))
+            claims[key] = now
+        try:
+            event.set_extra(marker, True)
+        except Exception:
+            pass
+        return True
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=20000)
+    async def handle_owner_cross_group_moderation(self, event: AstrMessageEvent) -> None:
+        if not self._is_group_event(event):
+            return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and raw.get("post_type") not in (None, "message"):
+            return
+        message = self._get_event_message_text(event)
+        command, args = self._owner_targeted_moderation_command(message)
+        if not command:
+            return
+        explicit_cross_group = message.split()[0].removeprefix("/").startswith("跨群")
+        if not explicit_cross_group:
+            if command in {"全体禁言", "全体解禁"}:
+                if not args:
+                    return
+            elif (
+                len(args) < 2
+                or not re.fullmatch(r"[0-9]+", args[0])
+                or not (
+                    re.fullmatch(r"[0-9]{5,}", args[1])
+                    or (
+                        len(args) >= 3
+                        and args[1].isascii() and args[1].isdigit()
+                        and re.fullmatch(r"[0-9]+[smd]?", args[2].lower())
+                    )
+                    or (len(args) >= 3 and args[1].startswith(("@", "[At:", "[CQ:at,")))
+                )
+            ):
+                return
+        try:
+            source_group = self._get_group_id_from_event(event)
+            if not self._event_allows_primary_group_bot(event, source_group):
+                return
+            if self._group_runtime_gate_reason(source_group) != "ready":
+                return
+            if not self._is_owner(event):
+                return
+            if not self._claim_group_moderation_command(event, source_group, message):
+                return
+            if not self._claim_owner_moderation_command(event):
+                return
+            response = await self._run_owner_targeted_moderation(event, command, args)
+            await self._send_private_text(
+                event, self._get_sender_id_from_event(event), response,
+                report=False, allow_legacy=False,
+            )
+        finally:
+            event.stop_event()
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=20000)
+    async def handle_owner_private_moderation(self, event: AstrMessageEvent) -> None:
+        if self._is_group_event(event):
+            return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        raw_type = str(raw.get("message_type", "")).lower() if isinstance(raw, dict) else ""
+        if isinstance(raw, dict) and raw.get("post_type") not in (None, "message"):
+            return
+        event_type = event.get_message_type()
+        event_type = str(getattr(event_type, "value", event_type)).lower().replace("_", "")
+        private_types = {"private", "privatemessage", "friend", "friendmessage", "direct", "directmessage"}
+        if raw_type == "group" or not {raw_type.replace("_", ""), event_type} & private_types:
+            return
+        command, args = self._owner_targeted_moderation_command(self._get_event_message_text(event))
+        if not command:
+            return
+        try:
+            if not self._is_owner(event):
+                return
+            if not self._claim_owner_moderation_command(event):
+                return
+            response = await self._run_owner_targeted_moderation(event, command, args)
+            await self._send_private_text(
+                event, self._get_sender_id_from_event(event), response,
+                report=False, allow_legacy=False,
+            )
+        finally:
+            event.stop_event()
+
+    async def _run_owner_targeted_moderation(self, event: AstrMessageEvent, command: str, args: list[str]) -> str:
+        whole_group = command in {"全体禁言", "全体解禁"}
+        duration = 0
+        expected_count = 1 if whole_group else 3 if command == "禁言" else 2
+        group_id = args[0] if len(args) == expected_count else ""
+        user_id = args[1] if group_id and not whole_group else ""
+        if not re.fullmatch(r"[1-9][0-9]{4,18}", group_id) or (
+            not whole_group and not re.fullmatch(r"[1-9][0-9]{4,18}", user_id)
+        ):
+            return f"用法：/{command} 群号" + ("" if whole_group else " 成员QQ" + (" 时长（如 30s、5m、1d）" if command == "禁言" else ""))
+        if command == "禁言":
+            duration_match = re.fullmatch(r"([0-9]{1,9})([smd]?)", args[2].lower())
+            if not duration_match:
+                return "禁言时长无效，请使用 30s、5m 或 1d，最多 30 天。"
+            requested_duration = int(duration_match.group(1)) * {
+                "": 60, "s": 1, "m": 60, "d": 86400,
+            }[duration_match.group(2)]
+            if not 1 <= requested_duration <= 2592000:
+                return "禁言时长无效，请使用 30s、5m 或 1d，最多 30 天。"
+            duration = self._parse_duration_token(args[2])
+        gate = self._group_runtime_gate_reason(group_id)
+        if gate != "ready":
+            return f"群 {group_id} 未授权或已关机，未执行。"
+
+        client = getattr(event, "bot", None) or self._get_event_action_client(event)
+        bot_id = self._get_event_self_id(event)
+        if user_id and user_id == bot_id:
+            return "不能对当前机器人执行此操作。"
+        if client is None:
+            return "当前机器人连接不可用，未执行。"
+
+        try:
+            if whole_group:
+                request = self._set_group_whole_ban_action(client, group_id, command == "全体禁言")
+            else:
+                action = "set_group_kick" if command == "踢出" else "set_group_ban"
+                params = {"group_id": int(group_id), "user_id": int(user_id)}
+                if command == "踢出":
+                    params["reject_add_request"] = False
+                else:
+                    params["duration"] = duration
+                typed_action = getattr(client, action, None)
+                if callable(typed_action):
+                    request = typed_action(**params)
+                else:
+                    request = client.call_action(action=action, **params)
+            result = await asyncio.wait_for(request, timeout=20)
+        except asyncio.TimeoutError:
+            return f"{command}请求响应超时，暂无法确认结果。请先检查目标群状态，机器人未自动重试。"
+        except Exception as exc:
+            logger.warning("主人群管调用失败: group=%s action=%s error_type=%s", group_id, command, type(exc).__name__)
+            return f"未能确认{command}成功。请检查机器人是否在群内、有管理权限，以及目标是否仍在群内。"
+        if result is False or not self._api_result_succeeded(self._normalize_action_result(result)):
+            return f"QQ 拒绝了{command}请求。请检查机器人权限和目标成员身份。"
+
+        operator_id = bot_id or "system"
+        details = f"{duration} 秒" if duration else ""
+        try:
+            if command == "踢出":
+                add_kick_record(group_id, user_id, operator_id, "")
+                self._remove_cached_group_member(group_id, user_id)
+            elif not whole_group:
+                from .qqadmin.mute import mute_user, unmute_user
+                if duration:
+                    mute_user(group_id, user_id, duration, "", operator_id, "manual")
+                else:
+                    unmute_user(group_id, user_id)
+                self._update_cached_member_mute_state(group_id, user_id, int(time.time()) + duration if duration else 0)
+            add_operation_log(group_id, operator_id, "机器人", command, user_id, "", details)
+        except Exception as exc:
+            logger.warning("主人群管已执行，记录更新失败: group=%s action=%s error_type=%s", group_id, command, type(exc).__name__)
+            details = f"{details}，本地记录未完整更新。" if details else "本地记录未完整更新。"
+        target = f"群 {group_id}" + (f"，成员 {user_id}" if user_id else "")
+        return f"{command}成功：{target}" + (f"，{details}" if details else "")
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=9000)
     async def handle_private_message_cache(self, event: AstrMessageEvent) -> None:
         """Persist private text and rich-media messages on Windows first."""
@@ -13103,6 +12840,8 @@ class MyPlugin(Star):
                 return
         try:
             message = self._get_event_message_text(event)
+            if self._owner_targeted_moderation_command(message)[0]:
+                return
             message_chain = event.get_messages()
             if not message_chain and isinstance(raw_event, dict):
                 # Some aiocqhttp private events expose the OneBot segments
@@ -13393,6 +13132,196 @@ class MyPlugin(Star):
         )
         event.stop_event()
 
+    def _start_bunker_image(self, event, scope, images, settings) -> str:
+        """Read one panel in the background without blocking group commands."""
+        calculator = self._bunker_calculator_chat
+        if not settings.get("image_enabled", True):
+            return "本群截图识别已关闭，可按提示手动输入数字。"
+        if len(images) != 1:
+            return "一次发送一张完整的地堡运算面板截图即可。"
+        tasks = getattr(self, "_bunker_vision_tasks", None)
+        if tasks is None:
+            tasks = self._bunker_vision_tasks = {}
+        previous = tasks.pop(scope, None)
+        if previous is not None:
+            previous.cancel()
+        if sum(not task.done() for task in tasks.values()) >= 32:
+            return "当前识别队列已满，请稍后重新发图。"
+        from .bunker_vision import BunkerVisionClient, read_image_source
+        client = getattr(self, "_bunker_vision_client", None)
+        if client is None:
+            client = self._bunker_vision_client = BunkerVisionClient()
+        token = calculator.begin_image(scope)
+        snapshot = dict(settings)
+
+        def still_allowed():
+            return (
+                calculator.image_pending(scope, token)
+                and self._portal_execution_client_allowed()
+                and self._event_allows_primary_group_bot(event, scope[2])
+                and self._check_group_authorized(event)
+                and self._is_group_powered_on(event)
+                and get_group_feature_detail(scope[2], "bunker_calculator", self.config).get("enabled", True)
+                and get_group_feature_detail(scope[2], "bunker_calculator", self.config).get("image_enabled", True)
+            )
+
+        async def recognize():
+            phase = "image_source"
+            started = time.monotonic()
+            try:
+                source = self._select_reply_image_source(images[0])
+                sources = await self._resolve_onebot_reply_image_sources(
+                    getattr(event, "bot", None), [str(getattr(images[0], "file", "") or "")], [source], scope[2]
+                )
+                phase = "image_read"
+                encoded = await read_image_source(sources[0])
+                phase = "panel_recognition"
+                recognition_started = time.monotonic()
+                load_ms = round((recognition_started - started) * 1000)
+                panel = await client.recognize(encoded, snapshot)
+                recognition_ms = round((time.monotonic() - recognition_started) * 1000)
+                phase = "permission_check"
+                if not still_allowed():
+                    calculator.image_failed(scope, token)
+                    return
+                current = get_group_feature_detail(scope[2], "bunker_calculator", self.config)
+                defaults = {"api_type": "ollama", "base_url": "http://127.0.0.1:11434", "model": "qwen3-vl:2b", "api_key": "", "image_timeout": 60}
+                if any(snapshot.get(key, default) != current.get(key, default) for key, default in defaults.items()):
+                    calculator.image_failed(scope, token)
+                    await self._send_plain(event, "识图设置已更新，请重新发送截图。")
+                    return
+                phase = "answer_format"
+                answer = calculator.receive_image(scope, token, panel, confirm=False)
+                if answer:
+                    phase = "answer_send"
+                    await self._send_plain(event, answer)
+                    logger.info("地堡识别完成 group=%s load_ms=%s recognize_ms=%s mode=%s unresolved=%s", scope[2], load_ms, recognition_ms, "local" if panel.get("fast_result") else "model", len(panel.get("unknown", [])))
+            except asyncio.CancelledError:
+                raise
+            except ValueError as exc:
+                if still_allowed() and calculator.image_failed(scope, token):
+                    logger.info("地堡识别未完成 group=%s phase=%s elapsed_ms=%s reason=%s", scope[2], phase, round((time.monotonic() - started) * 1000), str(exc))
+                    await self._send_plain(event, str(exc) + "\n可重发截图，或继续手动输入。")
+            except Exception as exc:
+                logger.warning("地堡截图识别失败 group=%s phase=%s error_type=%s", scope[2], phase, type(exc).__name__, exc_info=True)
+                if still_allowed() and calculator.image_failed(scope, token):
+                    await self._send_plain(event, "地堡识别程序异常（" + type(exc).__name__ + "），已记录具体阶段和堆栈，请管理员检查日志。")
+
+        task = asyncio.create_task(recognize())
+        tasks[scope] = task
+        def finished(done):
+            if tasks.get(scope) is done:
+                tasks.pop(scope, None)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        return "正在读取地堡面板…可发 取消计算 退出。"
+
+    async def _show_bunker_calculator_help(self, event: AstrMessageEvent) -> None:
+        from .bunker_calculator import command_result
+        yield self._yield_plain(event, "地堡计算器\n发送 地堡计算 后发面板截图，直接按返回行号操作；发 查看计算 可核对全部数字。\n" + command_result("") + "\n取消计算：取消计算\n/启用功能 地堡计算器　/禁用功能 地堡计算器")
+
+    async def _show_ai_reply_help(self, event: AstrMessageEvent) -> None:
+        from .qqadmin.ai_reply import ai_reply_usage
+        from .qqadmin.group_config import get_group_data
+        features = get_group_data(self._get_group_id_from_event(event), "features", {})
+        detail = features.get("ai_reply", {}) if isinstance(features, dict) else {}
+        usage = ai_reply_usage(detail if isinstance(detail, dict) else {})
+        yield self._yield_plain(event, f"AI 回复\n{usage}\n/启用功能 AI回复　/禁用功能 AI回复\n网页：群管 → AI 回复")
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=-100)
+    async def handle_ollama_reply(self, event: AstrMessageEvent) -> None:
+        group_id = self._get_group_id_from_event(event)
+        if (
+            not group_id or not self._portal_execution_client_allowed()
+            or not self._event_allows_primary_group_bot(event, group_id)
+            or not self._check_group_authorized(event)
+            or not self._is_group_powered_on(event)
+        ):
+            return
+        user_id = self._get_sender_id_from_event(event)
+        account_id = self._get_event_self_id(event)
+        if (
+            not user_id or user_id == account_id
+            or user_id in self._known_group_bot_account_ids(group_id)
+        ):
+            return
+        from .qqadmin.group_config import get_group_data
+        features = get_group_data(group_id, "features", {})
+        detail = features.get("ai_reply", {}) if isinstance(features, dict) else {}
+        if not isinstance(detail, dict) or not detail.get("enabled", False):
+            return
+        detail = dict(detail)
+        message = self._get_event_message_text(event)
+        at_ids = self._get_at_user_ids(event)
+        mentioned = account_id in at_ids
+        mentioned_other = any(value != account_id for value in at_ids)
+        mention_text = ""
+        try:
+            from astrbot.core.message.components import Plain
+            mention_text = "".join(component.text for component in event.get_messages() if isinstance(component, Plain)).strip()
+        except Exception:
+            mention_text = message if not at_ids else ""
+        from .qqadmin.ai_reply import AIReplyError, AIReplySkipped, GroupAIReplyService, match_ai_reply
+        message_id = self._get_event_message_id(event)
+        sample = None
+        if message_id not in (None, "", 0, "0"):
+            fingerprint = f"{self._get_event_platform_id(event)}:{account_id}:{group_id}:{message_id}"
+            sample = int(hashlib.sha256(fingerprint.encode()).hexdigest()[:8], 16) / 2**32
+        request = match_ai_reply(mention_text or message, detail, mentioned=mentioned, mention_text=mention_text, mentioned_other=mentioned_other, random_value=sample)
+        if request is None:
+            return
+        if not self._claim_group_event_action(event, "ollama_reply", message):
+            event.stop_event()
+            return
+        from .qqadmin.audit import get_pending_verification
+        if get_pending_verification(group_id, user_id):
+            return
+        service = getattr(self, "_group_ai_reply_service", None)
+        if service is None:
+            service = GroupAIReplyService()
+            self._group_ai_reply_service = service
+        tasks = getattr(self, "_group_ai_reply_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._group_ai_reply_tasks = tasks
+        event.stop_event()
+        if len(tasks) >= 8:
+            if request.trigger != "random":
+                await self._send_plain(event, "AI 正忙，请稍后再试。")
+            return
+
+        async def generate_and_send():
+            try:
+                try:
+                    result = await service.answer(
+                        (self._get_event_platform_id(event), account_id, group_id, user_id),
+                        request, detail, api_key=os.getenv("OLLAMA_API_KEY", ""),
+                    )
+                except AIReplySkipped as exc:
+                    if request.trigger == "random" or getattr(exc, "silent", False):
+                        return
+                    result = str(exc)
+                except AIReplyError as exc:
+                    result = str(exc)
+                    logger.warning(
+                        "群管 AI 请求失败 group=%s account=%s api_type=%s detail=%s",
+                        group_id, account_id, detail.get("api_type", "ollama"), result[:200],
+                    )
+                    if request.trigger == "random":
+                        return
+                current = get_group_data(group_id, "features", {}).get("ai_reply", {})
+                if self._portal_execution_client_allowed() and current == detail and self._is_group_powered_on(event) and self._check_group_authorized(event):
+                    await self._send_plain(event, result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("AI 回复未发送 group=%s error_type=%s", group_id, type(exc).__name__)
+
+        task = asyncio.create_task(generate_and_send())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11800)
     async def handle_auto_reply(self, event: AstrMessageEvent) -> None:
         handler_started = time.monotonic()
@@ -13433,6 +13362,9 @@ class MyPlugin(Star):
                 if isinstance(component, Plain)
             ).strip()
         if not message:
+            return
+
+        if _STEAM_BIND_COMMAND.fullmatch(message):
             return
 
         # Answers to an active admission challenge are not ordinary chat.
@@ -14636,438 +14568,17 @@ class MyPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def handle_signin_profile_commands(self, event: AstrMessageEvent):
-        """Dispatch portal-defined sign-in schemes with their own commands.
+        """Fallback for adapters that skip the high-priority router."""
+        message = self._get_event_message_text(event)
+        route = self._signin_message_route(event, message)
+        if route is None:
+            return
+        async for result in self._dispatch_signin_route(event, route):
+            yield result
 
-        AstrBot decorators can only register static command names. Profiles
-        are edited at runtime in Linux, so this listener resolves the command
-        token locally and delegates to the canonical ``/签到`` implementation.
-        """
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            return
-        message = str(event.message_str or "").strip()
-        if not message.startswith("/"):
-            # Match the lottery listener's adapter compatibility: some
-            # OneBot/AstrBot versions expose a command only through Plain
-            # message-chain components and leave ``message_str`` empty.
-            try:
-                from astrbot.core.message.components import Plain
 
-                message = "".join(
-                    str(getattr(component, "text", "") or "")
-                    for component in (event.get_messages() or [])
-                    if isinstance(component, Plain)
-                ).strip()
-            except Exception:
-                pass
-        if not message.startswith("/"):
-            return
-        command = message.lstrip("/").split(maxsplit=1)[0].strip()
-        if not command:
-            return
-        policy = self._get_signin_policy(group_id)
-        commands = self._get_signin_command_settings(group_id)
-        profiles = policy.get("signin_profiles", [])
-        for profile in profiles if isinstance(profiles, list) else []:
-            if not isinstance(profile, dict) or not profile.get("enabled", True):
-                continue
-            profile_aliases = self._command_aliases(profile.get("command"), "")
-            if any(alias in commands.get("bind_aliases", ()) for alias in profile_aliases) or any(
-                alias.casefold() in {"绑定steamid", "绑定steam"} for alias in profile_aliases
-            ):
-                continue
-            if any(alias in commands.get("signin_aliases", ()) for alias in profile_aliases) and "签到" not in profile_aliases:
-                continue
-            if command not in profile_aliases or command == "签到":
-                continue
-            async for result in self.do_signin(event, str(profile.get("id", ""))):
-                yield result
-            event.stop_event()
-            return
 
-        # Compatibility fallback for runtimes that do not run the high
-        # priority message hook before event handlers.
-        commands = self._get_signin_command_settings(group_id)
-        signin_aliases = commands.get("signin_aliases", (commands["signin"],))
-        bind_aliases = commands.get("bind_aliases", (commands["bind"],))
-        if command in signin_aliases and command != "签到":
-            async for result in self.do_signin(event, ""):
-                yield result
-            event.stop_event()
-            return
-        if command in bind_aliases and command != "绑定SteamID":
-            argument = message.lstrip("/").split(maxsplit=1)
-            steam_id = argument[1].strip() if len(argument) > 1 else ""
-            async for result in self._bind_steam_id_for_event(event, steam_id):
-                yield result
-            event.stop_event()
-            return
-        if "签到" not in signin_aliases and command == "签到":
-            yield self._yield_plain(
-                event,
-                f"本群已将该签到指令停用，请使用 /{commands['signin']}。",
-            )
-            event.stop_event()
-            return
-        if "绑定SteamID" not in bind_aliases and command in {
-            "绑定SteamID", "绑定steam", "绑定Steam", "绑定steamid",
-        }:
-            yield self._yield_plain(
-                event,
-                f"本群已将该 SteamID 绑定指令停用，请使用 /{commands['bind']}。",
-            )
-            event.stop_event()
-            return
 
-    async def _execute_configured_game_command(
-        self,
-        event: AstrMessageEvent,
-        command: str,
-        *,
-        group_id: str,
-        user_id: str,
-        steam_id: str,
-        operation: str,
-        profile_id: str = "",
-        prefer_websocket: bool = False,
-    ) -> dict:
-        """Dispatch one bound command through the selected game transport."""
-        executor = getattr(self, "game_command_executor", None)
-        if not callable(executor):
-            executor = getattr(self.context, "execute_game_command", None)
-        profiles = self._game_executor_profiles_for_group(
-            group_id, profile_id=profile_id
-        )
-        selected_profile_id = str(profile_id or "").strip()
-        if not selected_profile_id and len(profiles) == 1:
-            selected_profile_id = str(profiles[0].get("id", "") or "").strip()
-        request = GameExecutionRequest.from_values(
-            group_id=group_id,
-            profile_id=selected_profile_id,
-            user_id=user_id,
-            steam_id=steam_id,
-            operation=operation,
-        )
-        service = GameExecutionService(
-            authorization_state=game_authorization_state,
-            websocket_client=(
-                getattr(self, "_game_websocket_client", None)
-                if prefer_websocket
-                else None
-            ),
-            local_executor=executor if callable(executor) else None,
-            local_settings=getattr(self, "game_executor_settings", {}),
-            profiles=profiles,
-        )
-        return await service.execute(command, request, prefer_websocket=prefer_websocket)
-
-    async def _execute_configured_game_commands(
-        self,
-        event: AstrMessageEvent,
-        commands: list[str],
-        *,
-        group_id: str,
-        user_id: str,
-        steam_id: str,
-        operation: str,
-        prefer_websocket: bool = False,
-    ) -> dict:
-        """Execute comma/pipe-expanded game code and keep one reply contract."""
-        results: list[dict] = []
-        for command in commands:
-            try:
-                result = await self._execute_configured_game_command(
-                    event,
-                    command,
-                    group_id=group_id,
-                    user_id=user_id,
-                    steam_id=steam_id,
-                    operation=operation,
-                    prefer_websocket=prefer_websocket,
-                )
-            except Exception as exc:
-                logger.exception(
-                    "游戏指令执行异常 group=%s operation=%s", group_id, operation
-                )
-                result = {
-                    "success": False,
-                    "code": "game_executor_exception",
-                    "message": "游戏执行端发生异常，请查看 Windows 错误日志。",
-                }
-            if isinstance(result, dict):
-                results.append(result)
-            else:
-                invalid_result = {
-                    "success": False,
-                    "code": "invalid_executor_response",
-                    "message": "游戏执行端未返回可确认的执行结果。",
-                }
-                results.append(invalid_result)
-
-        if not results:
-            return {"success": False, "code": "game_command_invalid", "message": "没有可执行的游戏代码。"}
-        failed_index = next(
-            (index for index, result in enumerate(results) if result.get("success") is not True),
-            None,
-        )
-        if failed_index is not None:
-            failed = dict(results[failed_index])
-            reason = str(failed.get("message") or failed.get("code") or "执行失败").strip()
-            failed["message"] = f"第 {failed_index + 1} 段游戏代码执行失败：{reason}"
-            failed["command_count"] = len(results)
-            try:
-                record_feature_error(
-                    group_id,
-                    "game_commands",
-                    str(failed.get("code") or "game_execution_failed"),
-                    reason,
-                    operation=operation,
-                    user_id=user_id,
-                )
-            except Exception:
-                logger.exception("记录游戏指令错误失败 group=%s", group_id)
-            return failed
-
-        completed = dict(results[-1])
-        completed["message"] = f"已执行 {len(results)} 段游戏代码。"
-        completed["command_count"] = len(results)
-        return completed
-
-    @staticmethod
-    def _game_execution_reply(
-        result: object,
-        settings: dict | None = None,
-        *,
-        user_name: str = "",
-        user_id: str = "",
-        steam_id: str = "",
-        group_id: str = "",
-    ) -> str:
-        """Render one concise game result with an optional group template."""
-        default_reply = format_game_execution_reply(result)
-        if not isinstance(settings, dict):
-            return default_reply
-        payload = result if isinstance(result, dict) else {}
-        key = "success_message" if payload.get("success") is True else "failure_message"
-        template = str(settings.get(key, "") or "").strip()
-        if not template:
-            return default_reply
-        message = str(payload.get("message") or payload.get("result") or "已完成").strip()
-        reason = str(payload.get("message") or payload.get("code") or "执行失败").strip()
-        replacements = {
-            "{message}": message[:300],
-            "{result}": str(payload.get("result") or message)[:300],
-            "{reason}": reason[:300],
-            "{code}": str(payload.get("code") or "game_execution_failed")[:64],
-            "{name}": str(user_name or "")[:80],
-            "{user_name}": str(user_name or "")[:80],
-            "{qq}": str(user_id or "")[:32],
-            "{user_id}": str(user_id or "")[:32],
-            "{steam_id}": str(steam_id or "")[:17],
-            "{group_id}": str(group_id or "")[:32],
-        }
-        rendered = template
-        for token, value in replacements.items():
-            rendered = rendered.replace(token, value)
-        return rendered[:500] or default_reply
-
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
-    async def handle_configured_game_commands(self, event: AstrMessageEvent):
-        """Run a fixed per-group game template for the sender's bound SteamID."""
-        group_id = self._get_group_id_from_event(event)
-        if not group_id or group_id == "None":
-            return
-        message = str(event.message_str or "").strip()
-        if not message.startswith("#"):
-            return
-        try:
-            detail = get_group_feature_detail(group_id, "game_commands", self.config)
-        except Exception:
-            detail = {}
-        if not isinstance(detail, dict) or not bool(detail.get("enabled", False)):
-            return
-        command = match_game_command(message, detail.get("commands", []))
-        if not command:
-            return
-        permission = str(command.get("permission", "member") or "member").lower()
-        if permission == "owner" and not self._is_owner(event):
-            yield self._yield_plain(event, "该游戏指令仅限机器人主人使用。")
-            event.stop_event()
-            return
-        if permission == "admin" and not await self._is_admin_or_owner_async(event):
-            yield self._yield_plain(event, "该游戏指令仅限群管理员或群主使用。")
-            event.stop_event()
-            return
-        user_id = self._get_sender_id_from_event(event)
-        binding = get_steam_binding(group_id, user_id=user_id) or {}
-        steam_id = str(binding.get("steam_id", "") or "").strip()
-        if not steam_id:
-            bind_command = self._get_signin_command_settings(group_id)["bind"]
-            yield self._yield_plain(
-                event,
-                f"请先使用 /{bind_command} <17位SteamID> 绑定本群游戏账号。",
-            )
-            event.stop_event()
-            return
-        user_name = str(binding.get("user_name", "") or "").strip() or get_user_name(group_id, user_id)
-        try:
-            rendered_commands = resolve_game_commands(
-                command.get("template", ""),
-                steam_id,
-                user_id=user_id,
-                user_name=user_name,
-                group_id=group_id,
-            )
-        except ValueError as exc:
-            logger.warning("游戏指令模板无效 group=%s id=%s: %s", group_id, command.get("id", ""), exc)
-            yield self._yield_plain(event, "游戏指令模板无效，请联系群管理员检查网页配置。")
-            event.stop_event()
-            return
-        operation = str(command.get("operation", "execute_game_command") or "execute_game_command").strip().lower()
-        if operation in {"database_credit", "database_debit", "db_credit", "db_debit"}:
-            try:
-                result = self._apply_database_game_command(
-                    group_id,
-                    steam_id,
-                    rendered_commands,
-                    operation=operation,
-                    currency_column=command.get("currency_column", "amount"),
-                )
-            except Exception:
-                logger.exception(
-                    "数据库游戏指令执行异常 group=%s operation=%s", group_id, operation
-                )
-                result = {
-                    "success": False,
-                    "code": "database_command_exception",
-                    "message": "数据库执行发生异常，请查看 Windows 错误日志。",
-                }
-            if not isinstance(result, dict) or result.get("success") is not True:
-                try:
-                    record_feature_error(
-                        group_id,
-                        "game_commands",
-                        str((result or {}).get("code") if isinstance(result, dict) else "database_command_failed"),
-                        str((result or {}).get("message") if isinstance(result, dict) else "数据库未返回可确认结果"),
-                        operation=operation,
-                        user_id=user_id,
-                    )
-                except Exception:
-                    logger.exception("记录数据库游戏指令错误失败 group=%s", group_id)
-            yield self._yield_plain(
-                event,
-                self._game_execution_reply(
-                    result,
-                    detail,
-                    user_name=user_name,
-                    user_id=user_id,
-                    steam_id=steam_id,
-                    group_id=group_id,
-                ),
-            )
-            event.stop_event()
-            return
-        result = await self._execute_configured_game_commands(
-            event,
-            rendered_commands,
-            group_id=group_id,
-            user_id=user_id,
-            steam_id=steam_id,
-            operation=operation,
-            prefer_websocket=(
-                str(detail.get("execution_mode", "local") or "local").strip().lower()
-                == "websocket"
-            ),
-        )
-        yield self._yield_plain(
-            event,
-            self._game_execution_reply(
-                result,
-                detail,
-                user_name=user_name,
-                user_id=user_id,
-                steam_id=steam_id,
-                group_id=group_id,
-            ),
-        )
-        event.stop_event()
-
-    def _apply_database_game_command(
-        self,
-        group_id: str,
-        steam_id: str,
-        commands: list[str],
-        *,
-        operation: str = "database_credit",
-        currency_column: object = "amount",
-    ) -> dict:
-        """Mutate the selected group's player database and return a receipt.
-
-        Database operations never go through a game transport. The
-        group-scoped path is resolved first, then the player row is changed in
-        one transaction with the existing before/after audit record.  A
-        success reply is therefore impossible until SQLite has committed.
-        """
-        if len(commands) != 1:
-            return {
-                "success": False,
-                "code": "database_command_invalid",
-                "message": "数据库余额操作一次只能配置一段代码。",
-            }
-        command = str(commands[0] or "").strip()
-        tokens = command.split()
-        amount = None
-        for token in tokens[1:]:
-            if re.fullmatch(r"[0-9]+", token) and len(token) != 17:
-                amount = token
-        if amount is None:
-            return {
-                "success": False,
-                "code": "database_amount_missing",
-                "message": "数据库余额操作未找到数量，请在代码中填写非负整数。",
-            }
-        database_path = self._get_steam_database_path(group_id)
-        if database_path is None:
-            return {
-                "success": False,
-                "code": "db_unavailable",
-                "message": "当前群关联的服务器数据库不可用，未修改余额。",
-            }
-        requested_currency = str(currency_column or "amount").strip().casefold()
-        currency = (
-            requested_currency
-            if requested_currency in ALLOWED_CURRENCY_COLUMNS
-            else "amount"
-        )
-        is_debit = operation in {"database_debit", "db_debit"} or tokens[0].lstrip("#").casefold() in {
-            "debit",
-            "reduce",
-            "扣除",
-        } or "debit" in command.casefold()
-        result = (
-            debit_player if is_debit else credit_player
-        )(
-            database_path,
-            steam_id,
-            amount,
-            currency_column=currency,
-            change_type=currency,
-            method_name="qqadmin.database_game_command",
-        )
-        if not isinstance(result, dict):
-            return {
-                "success": False,
-                "code": "invalid_database_response",
-                "message": "数据库未返回可确认的变动结果。",
-            }
-        if result.get("success") is True:
-            result = dict(result)
-            result["message"] = (
-                f"数据库已更新：{currency} {result.get('before', 0)} "
-                f"{'-' if is_debit else '+'}{abs(int(result.get('change', 0)))} "
-                f"= {result.get('after', result.get('balance', 0))}。"
-            )
-        return result
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=12000)
     async def handle_group_request_auto_audit(self, event: AstrMessageEvent) -> None:
@@ -15707,19 +15218,6 @@ class MyPlugin(Star):
         
         event.stop_event()  # 停止事件传播，避免重复处理
 
-    @filter.command("绑定id", alias={"绑定", "id绑定"})
-    async def bind_server_id(self, event: AstrMessageEvent, server_id: str = "") -> None:
-        if not await self._is_slash_prefix_allowed_async(event) or not self.enable_binding:
-            # This handler is selected by the command router even when a
-            # group-level switch hides SCUM commands.  Stop the matched event
-            # so it cannot fall through to an LLM/another generic handler.
-            event.stop_event()
-            return
-        try:
-            async for result in self._bind_server(event, server_id):
-                yield result
-        finally:
-            event.stop_event()
 
     async def _process_group_invite_notice(self, event: AstrMessageEvent, raw_event: dict):
         logger.debug(f"_process_group_invite_notice 被调用")
@@ -15838,6 +15336,9 @@ class MyPlugin(Star):
                 self._bind_verification_transport(group_id, invitee_id, event)
                 
                 if result.get("success"):
+                    if approval_mode == "steamid":
+                        await self._start_steamid_verification(event, group_id, invitee_id)
+                        return
                     approval_code = result.get("approval_code", "")
                     returned_mode = result.get("approval_mode", "")
                     question = result.get("challenge_info", {}).get("question", "")
@@ -16531,19 +16032,7 @@ class MyPlugin(Star):
                     )
                     self._bind_verification_transport(group_id, user_id, event)
                     if result.get("success"):
-                        from .qqadmin.audit import mark_pending_steamid_stage
-                        mark_pending_steamid_stage(group_id, user_id)
-                        from .qqadmin.audit import get_verification_timeout
-                        prompted = await self._prompt_steamid_submission(
-                            event,
-                            group_id,
-                            user_id,
-                            timeout=get_verification_timeout(group_id),
-                        )
-                        if not prompted:
-                            self._cancel_undelivered_verification(
-                                group_id, user_id, "steamid", "steamid_prompt_not_delivered"
-                            )
+                        await self._start_steamid_verification(event, group_id, user_id)
                     return
 
                 # math 或 id 模式
@@ -17216,6 +16705,9 @@ class MyPlugin(Star):
                         self._onebot_failure_detail(exc) or type(exc).__name__,
                     )
             elif approval_mode == "steamid":
+                if not self._rcon(group_id).enabled:
+                    logger.warning("本群 RCON 未启用，SteamID 入群申请等待处理 group=%s", group_id)
+                    return
                 # SteamID admission is a two-step flow. Approve the QQ request
                 # first so the applicant can enter the group; the actual
                 # SteamID is accepted only from a private message after the
@@ -17388,16 +16880,6 @@ class MyPlugin(Star):
                 except Exception as e:
                     logger.error(f"发送入群申请审核消息失败: {e}")
     
-    @filter.command("解绑")
-    async def unbind_server_id(self, event: AstrMessageEvent) -> None:
-        if not await self._is_slash_prefix_allowed_async(event) or not self.enable_binding:
-            event.stop_event()
-            return
-        try:
-            async for result in self._unbind_server(event):
-                yield result
-        finally:
-            event.stop_event()
 
     @staticmethod
     def _normalize_scum_command_name(value: object, default: str) -> str:
@@ -17504,171 +16986,101 @@ class MyPlugin(Star):
             return value.strip().lower() not in {"", "0", "false", "off", "no"}
         return bool(value)
 
-    def _is_scum_binding_enabled(self, event: AstrMessageEvent) -> bool:
-        config = self._get_scum_group_config(event)
-        return bool(self.enable_binding) and self._scum_setting_enabled(
-            config.get("allow_server_binding"), True
-        )
 
-    def _is_scum_online_query_enabled(self, event: AstrMessageEvent) -> bool:
-        if not self._is_scum_query_enabled(event):
-            return False
-        return self._scum_setting_enabled(
-            self._get_scum_group_config(event).get("allow_online_query"), True
-        )
 
     def _is_scum_keyword_query_allowed(self, event: AstrMessageEvent) -> bool:
         group_id = self._get_group_id_from_event(event)
         return self._is_owner(event) or self._is_in_whitelist(group_id)
 
-    def _is_configured_scum_command(
-        self, event: AstrMessageEvent, command_key: str
-    ) -> bool:
-        """Keep decorator-registered legacy routes within the group's command config."""
-        message = self._get_event_message_text(event).strip().lstrip("/")
-        if not message:
-            return False
-        command = message.split(maxsplit=1)[0]
-        config = self._get_scum_group_config(event)
-        aliases = config.get(f"{command_key}_aliases", ())
-        return command in aliases
 
-    def _get_scum_bound_server_id(self, event: AstrMessageEvent) -> str:
-        """Resolve the effective server for a group's online query.
 
-        A selected Linux portal profile wins only when it explicitly carries a
-        legacy SCUM online-query ID. The server/FTP/database web editor no
-        longer asks for that ID, so an enabled profile without one must fall
-        back to the group's ``/绑定id`` binding. Disabled profiles still stop
-        online queries instead of reviving an old binding accidentally.
-        """
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            return ""
+    @staticmethod
+    def _steam_binding_match(
+        event: AstrMessageEvent, message: str, *, private: bool = False
+    ) -> re.Match[str] | None:
+        """Recover missing command arguments from OneBot plain-text segments."""
 
-        # A profile-level legacy ID still wins when present. Otherwise the
-        # explicit group binding remains the source used by online queries.
-        config = self._get_scum_group_config(event)
-        integration_managed = config.get("integration_managed", False)
-        if isinstance(integration_managed, str):
-            integration_managed = integration_managed.strip().lower() not in {
-                "",
-                "0",
-                "false",
-                "off",
-                "no",
-            }
-        if integration_managed:
-            profiles = config.get("server_profiles")
-            profiles_declared = isinstance(profiles, (list, tuple))
-            if profiles_declared:
-                selected_profile = str(
-                    config.get("integration_profile", "") or ""
-                ).strip()
-                # When a group has multiple game servers, the active game
-                # server may explicitly point at its matching FTP/database
-                # profile.  Use that link for SCUM queries so the query,
-                # Steam binding and game command all address one server.
-                try:
-                    game_group_config = get_group_config(group_id, self.config)
-                except Exception:
-                    game_group_config = {}
-                game_servers = (
-                    game_group_config.get("features", {}).get("game_servers", {})
-                    if isinstance(game_group_config, dict)
-                    and isinstance(game_group_config.get("features"), dict)
-                    else {}
+        def match_command(text: str) -> re.Match[str] | None:
+            match = _STEAM_BIND_COMMAND.fullmatch(text)
+            if match or not private:
+                return match
+            return re.fullmatch(r"/\s*绑定\s*(?:id)?(?:\s+(.+))?", text, re.IGNORECASE)
+
+        match = match_command(message)
+        if message and (not match or match.group(1)):
+            return match
+
+        obj = getattr(event, "message_obj", None)
+        raw = getattr(obj, "raw_message", None)
+        if isinstance(raw, dict):
+            candidates = (raw.get("raw_message"), raw.get("message"))
+        elif isinstance(raw, (str, list, tuple)):
+            candidates = (raw,)
+        else:
+            candidates = (
+                getattr(raw, "raw_message", None),
+                getattr(raw, "message", None),
+            )
+        for candidate in (getattr(obj, "message_str", None), *candidates):
+            if isinstance(candidate, (list, tuple)):
+                candidate = "".join(
+                    str(segment["data"].get("text") or "")
+                    for segment in candidate
+                    if isinstance(segment, dict)
+                    and segment.get("type") == "text"
+                    and isinstance(segment.get("data"), dict)
                 )
-                if isinstance(game_servers, dict):
-                    active_game_id = str(
-                        game_servers.get("active_profile_id", "") or ""
-                    ).strip()
-                    game_profiles = game_servers.get("profiles", [])
-                    if isinstance(game_profiles, (list, tuple)):
-                        def game_profile_enabled(item: dict) -> bool:
-                            value = item.get("enabled", True)
-                            if isinstance(value, str):
-                                return value.strip().lower() not in {
-                                    "", "0", "false", "off", "no"
-                                }
-                            return bool(value)
+            if isinstance(candidate, str):
+                match = match_command(candidate.strip()) or match
+                if match and match.group(1):
+                    break
+        return match
 
-                        selected_game = next(
-                            (
-                                item
-                                for item in game_profiles
-                                if isinstance(item, dict)
-                                and str(item.get("id", "") or "").strip() == active_game_id
-                                and game_profile_enabled(item)
-                            ),
-                            None,
-                        )
-                        if selected_game is None and not active_game_id:
-                            selected_game = next(
-                                (
-                                    item
-                                    for item in game_profiles
-                                    if isinstance(item, dict)
-                                    and game_profile_enabled(item)
-                                ),
-                                None,
-                            )
-                        linked_profile = str(
-                            (selected_game or {}).get("integration_profile_id", "") or ""
-                        ).strip()
-                        if linked_profile:
-                            selected_profile = linked_profile
-                selected_profile_seen = False
-                selected_profile_enabled = False
-                for item in profiles:
-                    if not isinstance(item, dict):
-                        continue
-                    item_id = str(item.get("id", "") or "").strip()
-                    if selected_profile and item_id != selected_profile:
-                        continue
-                    selected_profile_seen = True
-                    enabled = item.get("enabled", True)
-                    if isinstance(enabled, str):
-                        enabled = enabled.strip().lower() not in {
-                            "",
-                            "0",
-                            "false",
-                            "off",
-                            "no",
-                        }
-                    elif enabled is None:
-                        enabled = False
-                    if not enabled:
-                        continue
-                    selected_profile_enabled = True
-                    candidate = str(item.get("server_id", "") or "").strip()
-                    if candidate and len(candidate) <= 128 and not any(
-                        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate
-                    ):
-                        return candidate
-                if selected_profile_seen and not selected_profile_enabled:
-                    return ""
-                # No profile-level online ID: continue to the explicit group
-                # binding below. This is the normal path after configuring a
-                # server, FTP and database in the portal.
-            else:
-                direct = str(config.get("server_id", "") or "").strip()
-                if direct and len(direct) <= 128 and not any(
-                    ord(ch) < 0x20 or ord(ch) == 0x7F for ch in direct
-                ):
-                    return direct
+    def _signin_message_route(
+        self, event: AstrMessageEvent, message: str
+    ) -> tuple[str, str, str] | None:
+        binding = self._steam_binding_match(event, message)
+        if (
+            not binding
+            and not message.startswith("/")
+            and not getattr(event, "is_at_or_wake_command", False)
+        ):
+            return None
+        command = binding.group(0) if binding else message
+        route = self._match_signin_dynamic_command(event, command)
+        if not route:
+            return None
+        # AstrBot can strip the wake prefix before delivering message_str.
+        original = str(getattr(event.message_obj, "message_str", "") or "").strip()
+        if command.startswith("/") or original.startswith("/"):
+            return route if self._is_slash_prefix_allowed(event) else None
+        return route if route[0] in {"bind", "disabled_bind"} else None
 
+    async def _dispatch_signin_route(self, event: AstrMessageEvent, route):
+        kind, target, argument = route
         try:
-            bindings = load_bindings()
-        except Exception:
-            bindings = {}
-        if isinstance(bindings, dict):
-            legacy = str(bindings.get(group_id, "") or "").strip()
-            if legacy and len(legacy) <= 128 and not any(
-                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in legacy
+            if kind in {"bind", "disabled_bind"} and not self._claim_group_event_action(
+                event, "steam-binding", argument or "help"
             ):
-                return legacy
-        return ""
+                return
+            if kind in {"disabled_signin", "disabled_bind"}:
+                if kind == "disabled_bind" and argument:
+                    group_id = self._get_group_id_from_event(event)
+                    await self._schedule_group_steam_binding_recall(
+                        event, group_id, self._get_signin_policy(group_id)
+                    )
+                label = "SteamID 绑定" if kind == "disabled_bind" else "签到"
+                yield self._yield_plain(
+                    event, f"本群已将该{label}指令停用，请使用 /{target}。"
+                )
+            elif kind == "bind":
+                async for result in self._bind_steam_id_for_event(event, argument):
+                    yield result
+            else:
+                async for result in self.do_signin(event, target):
+                    yield result
+        finally:
+            event.stop_event()
 
     def _match_signin_dynamic_command(
         self, event: AstrMessageEvent, command_text: str
@@ -17688,46 +17100,56 @@ class MyPlugin(Star):
             return None
         # ``/绑定id`` and ``/id绑定`` belong to the SCUM server binding
         # command, even if a stale/custom sign-in setting uses the same token.
-        if self._is_server_binding_command(text):
+        steam_command = _STEAM_BIND_COMMAND.fullmatch(text)
+        if not steam_command and self._is_server_binding_command(text):
             return None
         parts = text.split(maxsplit=1)
         command = parts[0]
         argument = parts[1].strip() if len(parts) > 1 else ""
-        policy = self._get_signin_policy(group_id)
+        commands = self._get_signin_command_settings(group_id)
+        bind_aliases = {alias.casefold() for alias in commands["bind_aliases"]}
+        if steam_command:
+            argument = steam_command.group(1).strip()
+            if bind_aliases.isdisjoint({"绑定steamid", "绑定steam"}):
+                return "disabled_bind", commands["bind"], argument
+            return "bind", "", argument
+        if command.casefold() in bind_aliases:
+            return "bind", "", argument
 
         # Independent profiles have priority over the legacy top-level
         # command.  A profile using the built-in /签到 remains handled by the
         # static handler, which resolves that profile in do_signin().
-        commands = self._get_signin_command_settings(group_id)
+        policy = self._get_signin_policy(group_id)
         profiles = policy.get("signin_profiles", [])
         for profile in profiles if isinstance(profiles, list) else []:
             if not isinstance(profile, dict) or not profile.get("enabled", True):
                 continue
             profile_aliases = self._command_aliases(profile.get("command"), "")
-            if any(alias in commands.get("bind_aliases", ()) for alias in profile_aliases) or any(
-                alias.casefold() in {"绑定steamid", "绑定steam"} for alias in profile_aliases
+            if any(
+                alias in commands.get("bind_aliases", ()) for alias in profile_aliases
+            ) or any(
+                alias.casefold() in {"绑定steamid", "绑定steam"}
+                for alias in profile_aliases
             ):
                 continue
-            if any(alias in commands.get("signin_aliases", ()) for alias in profile_aliases) and "签到" not in profile_aliases:
+            if (
+                any(
+                    alias in commands.get("signin_aliases", ())
+                    for alias in profile_aliases
+                )
+                and "签到" not in profile_aliases
+            ):
                 continue
             if command in profile_aliases and command != "签到":
                 return "profile", str(profile.get("id", "") or ""), argument
 
         signin_aliases = commands.get("signin_aliases", (commands["signin"],))
-        bind_aliases = commands.get("bind_aliases", (commands["bind"],))
         if command in signin_aliases and command != "签到":
             return "signin", "", argument
-        if command in bind_aliases and command != "绑定SteamID":
-            return "bind", "", argument
-
         # Once a top-level command is customized, the old static token must
         # not execute the same operation a second time or show stale help.
         if "签到" not in signin_aliases and command == "签到":
             return "disabled_signin", commands["signin"], argument
-        if "绑定SteamID" not in bind_aliases and command in {
-            "绑定SteamID", "绑定steam", "绑定Steam", "绑定steamid",
-        }:
-            return "disabled_bind", commands["bind"], argument
         return None
 
     @staticmethod
@@ -17739,346 +17161,13 @@ class MyPlugin(Star):
         command = text.split(maxsplit=1)[0].casefold()
         return command in {"绑定", "绑定id", "id绑定"}
 
-    def _match_scum_dynamic_command(
-        self, event: AstrMessageEvent, command_text: str
-    ) -> tuple[str, str] | None:
-        """Match a configured SCUM command and return ``(kind, argument)``.
 
-        ``handle_message`` runs before decorator-registered handlers, so this
-        is needed when a customer changes a command name in the portal.  The
-        built-in names are routed here too; the static handlers remain as a
-        compatibility fallback when this early event hook is not installed by
-        an older AstrBot runtime.
-        """
-        text = str(command_text or "").strip().lstrip("/")
-        if not text:
-            return None
-        # This hook is called only for slash-prefixed messages. Keep matching
-        # configured SCUM names even while the feature is disabled so the
-        # user receives an explicit status instead of a silent no-op.
-        parts = text.split(maxsplit=1)
-        command = parts[0]
-        command_folded = command.casefold()
-        argument = parts[1] if len(parts) > 1 else ""
-        config = self._get_scum_group_config(event)
-        query_enabled = self._is_scum_query_enabled(event)
-        online_enabled = self._is_scum_online_query_enabled(event)
-        keyword_allowed = self._is_scum_keyword_query_allowed(event)
-        # Check the more specific commands first if an administrator has
-        # accidentally assigned duplicate names in an older snapshot.
-        for kind, key in (
-            ("online", "online_command"),
-            ("keyword", "keyword_command"),
-        ):
-            aliases = config.get(f"{key}_aliases", (config[key],))
-            if command_folded in {
-                str(alias or "").strip().lstrip("/").casefold()
-                for alias in aliases
-            }:
-                if not query_enabled:
-                    return "feature_disabled", argument.strip()
-                if kind == "online":
-                    return (
-                        ("online" if online_enabled else "online_disabled"),
-                        argument.strip(),
-                    )
-                if not keyword_allowed:
-                    return "keyword_restricted", argument.strip()
-                return kind, argument.strip()
 
-        # Chinese command names make it easy to paste the command and its
-        # keyword together (for example ``/查询2关键词 855``). Treat that as
-        # a handled typo and show the configured syntax instead of silently
-        # falling through to an unrelated handler.
-        for alias in config.get(
-            "keyword_command_aliases", (config["keyword_command"],)
-        ):
-            alias_text = str(alias or "").strip().lstrip("/")
-            alias_folded = alias_text.casefold()
-            if (
-                alias_folded
-                and command_folded.startswith(alias_folded)
-                and len(command_folded) > len(alias_folded)
-            ):
-                if not keyword_allowed:
-                    return "keyword_restricted", ""
-                return "keyword_missing_separator", alias_text
 
-        # A saved command replaces its built-in aliases.  Return a handled
-        # route for the old token so AstrBot's static decorators cannot run a
-        # second query after this high-priority event hook returns.
-        legacy_routes = {
-            "online": ("查询在线", "在线查询"),
-            "keyword": ("查询", "查询1", "id查询", "查服"),
-        }
-        for kind, legacy_names in legacy_routes.items():
-            if command_folded not in {name.casefold() for name in legacy_names}:
-                continue
-            configured_key = {
-                "online": "online_command",
-                "keyword": "keyword_command",
-            }[kind]
-            configured_name = config[configured_key]
-            if not query_enabled:
-                return "feature_disabled", configured_name
-            if kind == "online" and not online_enabled:
-                return "online_disabled", configured_name
-            if kind == "keyword" and not keyword_allowed:
-                return "keyword_restricted", configured_name
-            default_name = legacy_names[0]
-            aliases = config.get(f"{configured_key}_aliases", (configured_name,))
-            if default_name.casefold() not in {
-                str(alias or "").strip().lstrip("/").casefold()
-                for alias in aliases
-            }:
-                return "disabled", configured_name
-            return kind, argument.strip()
-        return None
 
-    async def _bind_server(self, event: AstrMessageEvent, server_id: str = "") -> None:
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event,"此命令只能在群组中使用。")
-            return
-        access_error = self._get_scum_group_access_error(event)
-        if access_error:
-            yield self._yield_scum_group_access_error(event, access_error)
-            return
-        if not self._is_scum_binding_enabled(event):
-            yield self._yield_plain(event, "本群已关闭服务器ID绑定，请在分群 SCUM 设置中开启。")
-            return
-        if not (self._is_owner(event) or await self._is_group_admin_or_owner_async(event)):
-            yield self._yield_plain(event,"只有管理员或群主才能执行此操作。")
-            return
-        if self._scum_permission_mode(event) != "full_access" and not self._is_owner(event):
-            yield self._yield_plain(event,"当前 SCUM 权限模式为只读，仅机器人主人可修改服务器绑定。")
-            return
-        if not self._is_admin_group(group_id):
-            yield self._yield_plain(event,"该群组不允许使用绑定功能。")
-            return
-        server_id = str(server_id or "").strip()
-        if normalize_steam_id(server_id):
-            yield self._yield_plain(
-                event,
-                "此处需要绑定 SCUM 服务器ID；17位 SteamID 请使用 /绑定SteamID。",
-            )
-            return
-        if not server_id or not server_id.isdigit() or len(server_id) > 64:
-            yield self._yield_plain(event,"请提供有效的服务器ID（纯数字）。\n例如：/绑定id 38615532")
-            return
-        try:
-            bindings = load_bindings()
-        except Exception:
-            logger.exception("读取 SCUM 服务器绑定失败")
-            yield self._yield_plain(event, "读取服务器绑定失败，请稍后重试。")
-            return
-        if not isinstance(bindings, dict):
-            bindings = {}
-        if group_id in bindings:
-            old_server_id = bindings[group_id]
-            yield self._yield_plain(event,f"该群组已绑定服务器ID：{old_server_id}\n如需更换请先解绑。")
-            return
-        bindings[group_id] = server_id
-        try:
-            save_bindings(bindings)
-            persisted = load_bindings()
-            if not isinstance(persisted, dict) or str(
-                persisted.get(group_id, "") or ""
-            ) != server_id:
-                raise OSError("binding write was not persisted")
-        except Exception:
-            logger.exception("保存 SCUM 服务器绑定失败")
-            yield self._yield_plain(event, "保存服务器绑定失败，请稍后重试。")
-            return
-        online_command = self._get_scum_group_config(event)["online_command"]
-        yield self._yield_plain(event,f"成功绑定服务器ID：{server_id}\n群成员可使用 /{online_command} 查询状态。")
 
-    async def _unbind_server(self, event: AstrMessageEvent) -> None:
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event,"此命令只能在群组中使用。")
-            return
-        access_error = self._get_scum_group_access_error(event)
-        if access_error:
-            yield self._yield_scum_group_access_error(event, access_error)
-            return
-        if not self._is_scum_binding_enabled(event):
-            yield self._yield_plain(event, "本群已关闭服务器ID绑定，请在分群 SCUM 设置中开启。")
-            return
-        if not (self._is_owner(event) or await self._is_group_admin_or_owner_async(event)):
-            yield self._yield_plain(event,"只有管理员或群主才能执行此操作。")
-            return
-        if self._scum_permission_mode(event) != "full_access" and not self._is_owner(event):
-            yield self._yield_plain(event,"当前 SCUM 权限模式为只读，仅机器人主人可修改服务器绑定。")
-            return
-        if not self._is_admin_group(group_id):
-            yield self._yield_plain(event,"该群组不允许使用解绑功能。")
-            return
-        try:
-            bindings = load_bindings()
-        except Exception:
-            logger.exception("读取 SCUM 服务器绑定失败")
-            yield self._yield_plain(event, "读取服务器绑定失败，请稍后重试。")
-            return
-        if not isinstance(bindings, dict):
-            bindings = {}
-        if group_id not in bindings:
-            yield self._yield_plain(event,"该群组尚未绑定任何服务器ID。")
-            return
-        server_id = bindings[group_id]
-        del bindings[group_id]
-        try:
-            save_bindings(bindings)
-            persisted = load_bindings()
-            if isinstance(persisted, dict) and group_id in persisted:
-                raise OSError("unbind write was not persisted")
-        except Exception:
-            logger.exception("保存 SCUM 服务器解绑失败")
-            yield self._yield_plain(event, "保存解绑结果失败，请稍后重试。")
-            return
-        yield self._yield_plain(event,f"成功解绑服务器ID：{server_id}")
 
-    @filter.command("查询在线", alias={"在线查询"})
-    async def query_online(self, event: AstrMessageEvent) -> None:
-        if not self._is_slash_prefix_allowed(event):
-            event.stop_event()
-            return
-        if not self._is_scum_online_query_enabled(event):
-            yield self._yield_plain(event, "本群在线查询已关闭，请在分群 SCUM 设置中开启。")
-            event.stop_event()
-            return
-        if not self._is_configured_scum_command(event, "online_command"):
-            command = self._get_scum_group_config(event)["online_command"]
-            yield self._yield_plain(event, f"本群在线查询指令已修改，请使用 /{command}。")
-            event.stop_event()
-            return
-        try:
-            async for result in self._query_online(event):
-                yield result
-        finally:
-            event.stop_event()
 
-    @filter.command("查询", alias={"查询1", "id查询", "查服"})
-    async def query(self, event: AstrMessageEvent, keyword: str = "") -> None:
-        if not self._is_slash_prefix_allowed(event):
-            event.stop_event()
-            return
-        if not self._is_scum_query_enabled(event):
-            yield self._yield_plain(event, "本群 SCUM 查询功能已停用，请在 Linux 网页分群设置中启用后再试。")
-            event.stop_event()
-            return
-        if not self._is_scum_keyword_query_allowed(event):
-            yield self._yield_plain(
-                event,
-                "本群只允许绑定服务器ID并查询在线状态；关键词搜索仅机器人主人或白名单群可用。",
-            )
-            event.stop_event()
-            return
-        if not self._is_configured_scum_command(event, "keyword_command"):
-            command = self._get_scum_group_config(event)["keyword_command"]
-            yield self._yield_plain(event, f"本群关键词查询指令已修改，请使用 /{command} 关键词。")
-            event.stop_event()
-            return
-        try:
-            async for result in self._query_keyword(event, keyword):
-                yield result
-        finally:
-            event.stop_event()
-
-    async def _query_online(self, event: AstrMessageEvent) -> None:
-        if not self._is_scum_online_query_enabled(event):
-            yield self._yield_plain(event, "本群在线查询已关闭，请在分群 SCUM 设置中开启。")
-            return
-        access_error = self._get_scum_group_access_error(event)
-        if access_error:
-            yield self._yield_scum_group_access_error(event, access_error)
-            return
-        if not self._is_authorized(event):
-            yield self._yield_plain(event,"该群组未授权，请先激活卡密。")
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id or group_id == "None":
-            yield self._yield_plain(event,"SCUM 在线查询仅支持在群聊中使用。")
-            return
-        server_id = self._get_scum_bound_server_id(event)
-        if not server_id:
-            yield self._yield_plain(event,"该群组尚未绑定服务器ID，请先使用 /绑定id <服务器ID> 绑定服务器。")
-            return
-        result = await self._query_scum_via_linux(event, "detail", server_id)
-        yield self._yield_plain(event,result)
-
-    async def _query_scum_via_linux(
-        self,
-        event: AstrMessageEvent,
-        operation: str,
-        argument: object = "",
-    ) -> str:
-        """Run all SCUM queries through the configured Linux portal relay."""
-        remote_mode = bool(getattr(self, "web_sync_enabled", False))
-        client = getattr(self, "_portal_sync_client", None)
-        if not remote_mode:
-            return "SCUM 查询中转未启用，请检查网页同步配置。"
-        if client is None:
-            return "Linux SCUM 查询服务未初始化，请检查网页同步配置。"
-        if not bool(getattr(client, "configured", False)):
-            return "Linux SCUM 查询服务未配置，请先在网页后台完成同步配置。"
-        group_id = self._get_group_id_from_event(event)
-        if not group_id or group_id == "None":
-            return "SCUM 查询中转仅支持群聊指令。"
-        query_method = getattr(client, "query_scum", None)
-        if not callable(query_method):
-            return "SCUM 查询组件未更新，请更新插件并重载。"
-        try:
-            response = await query_method(group_id, operation, argument)
-        except Exception as exc:
-            code = str(getattr(exc, "code", "") or "scum_query_failed")
-            messages = {
-                "scum_query_failed": "Linux 查询 SCUM 服务失败，请检查网页服务器网络和依赖。",
-                "windows_executor_offline": "网页端 SCUM 查询服务不可用，请检查 Linux 网页服务。",
-                "sync_authentication": "网页同步授权失败，请核对同步令牌和客户端绑定。",
-                "card_pepper_mismatch": "网页与 Windows 的 Card Pepper 不一致，请重新同步配置。",
-                "group_not_synced": "网页还没有收到本群最新配置，请等待 Windows 同步完成后再查询。",
-            }
-            logger.warning(
-                "Linux SCUM query failed operation=%s code=%s detail=%s",
-                operation,
-                code,
-                str(getattr(exc, "detail", "") or "-")[:240],
-            )
-            detail = str(getattr(exc, "detail", "") or "").strip()
-            # Do not expose exception text or internal error codes in group
-            # replies.  The full detail is already written to the Windows log.
-            return messages.get(code, "Linux 查询 SCUM 失败，请稍后重试。")
-        if not isinstance(response, dict):
-            return "Linux 查询 SCUM 返回格式无效，请稍后重试。"
-        result = response.get("result")
-        return str(result or "Linux 查询 SCUM 未返回结果。")
-
-    async def _query_keyword(self, event: AstrMessageEvent, keyword: str = "") -> None:
-        if not self._is_scum_query_enabled(event):
-            yield self._yield_plain(event, "本群 SCUM 查询功能已停用，请在 Linux 网页分群设置中启用后再试。")
-            return
-        if not self._is_scum_keyword_query_allowed(event):
-            yield self._yield_plain(
-                event,
-                "本群只允许绑定服务器ID并查询在线状态；关键词搜索仅机器人主人或白名单群可用。",
-            )
-            return
-        access_error = self._get_scum_group_access_error(event)
-        if access_error:
-            yield self._yield_scum_group_access_error(event, access_error)
-            return
-        if not self._is_authorized(event):
-            yield self._yield_plain(event,"该群组未授权，请先激活卡密。")
-            return
-        if not keyword or keyword.strip() == "":
-            yield self._yield_plain(
-                event,
-                f"请输入服务器关键词，例如：/{self._get_scum_group_config(event)['keyword_command']} 建家",
-            )
-            return
-        result = await self._query_scum_via_linux(event, "search", keyword.strip())
-        yield self._yield_plain(event,result)
 
     @filter.command("激活卡密")
     async def activate_license(self, event: AstrMessageEvent, key: str = "") -> None:
@@ -18088,13 +17177,6 @@ class MyPlugin(Star):
         async for result in self._activate_license(event, key):
             yield result
 
-    @filter.command("激活游戏卡密", alias={"验证游戏卡密"})
-    async def activate_game_license(self, event: AstrMessageEvent, key: str = "") -> None:
-        if not self._is_slash_prefix_allowed(event):
-            event.stop_event()
-            return
-        async for result in self._activate_game_license(event, key):
-            yield result
 
     @filter.command("生成卡密")
     async def generate_keys(self, event: AstrMessageEvent, days: str = "", count: str = "1") -> None:
@@ -18109,33 +17191,8 @@ class MyPlugin(Star):
         async for result in self._generate_keys(event, days, count):
             yield result
 
-    @filter.command("生成游戏卡密")
-    async def generate_game_keys(
-        self, event: AstrMessageEvent, group_id: str = "", days: str = ""
-    ) -> None:
-        if not self._is_slash_prefix_allowed(event) or not self.enable_auth:
-            event.stop_event()
-            return
-        async for result in self._generate_game_keys(event, group_id, days):
-            yield result
 
-    @filter.command("添加游戏授权时间")
-    async def extend_game_authorization(
-        self, event: AstrMessageEvent, group_id: str = "", days: str = ""
-    ) -> None:
-        if not self._is_slash_prefix_allowed(event) or not self.enable_auth:
-            event.stop_event()
-            return
-        async for result in self._extend_game_authorization(event, group_id, days):
-            yield result
 
-    @filter.command("查看游戏授权")
-    async def query_game_authorization(self, event: AstrMessageEvent) -> None:
-        if not self._is_slash_prefix_allowed(event) or not self.enable_auth:
-            event.stop_event()
-            return
-        async for result in self._query_game_authorization(event):
-            yield result
 
     @filter.command("查询卡密")
     async def query_license_keys(self, event: AstrMessageEvent) -> None:
@@ -18482,7 +17539,7 @@ class MyPlugin(Star):
             return
 
         now = int(activation["activated_at"])
-        days = int(activation["days"])
+        days = int(result["days"])
         new_expire = int(activation["expire"])
         activated_time_str = time.strftime('%Y-%m-%d %H:%M', time.localtime(now))
         is_permanent = days == -1
@@ -18551,42 +17608,6 @@ class MyPlugin(Star):
         async for result in self._send_activation_help(event):
             yield result
 
-    async def _activate_game_license(self, event: AstrMessageEvent, key: str = "") -> None:
-        """Validate the issued game card and then verify the selected plugin WS."""
-        if not key or not str(key).strip():
-            yield self._yield_plain(event, "请提供游戏卡密\n用法：/激活游戏卡密 <卡密>")
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id or group_id == "None":
-            yield self._yield_plain(event, "请在群聊中使用")
-            return
-        normalized_key = str(key).strip().upper()
-        if not is_supported_game_license_key(normalized_key):
-            yield self._yield_plain(event, "游戏卡密格式无效，请联系主人获取正确卡密")
-            return
-        info = get_game_authorization_info(group_id)
-        stored_key = str(info.get("key", "") or "").strip().upper()
-        if not stored_key or stored_key != normalized_key:
-            yield self._yield_plain(event, "游戏卡密与本群不匹配，请联系主人核对群号")
-            return
-        if str(info.get("state", "missing")) != "active":
-            yield self._yield_plain(event, "游戏卡密已过期，请联系主人续期")
-            return
-
-        result = await self._game_websocket_connection_tester(group_id=group_id)
-        if isinstance(result, dict) and result.get("success"):
-            profile_id = str(result.get("profile_id", "") or "全局配置")
-            yield self._yield_plain(
-                event,
-                f"游戏卡密验证成功\nWebSocket 已连通：{profile_id}\n现在可以使用游戏指令。",
-            )
-            return
-        code = str(result.get("code", "game_connection_failed")) if isinstance(result, dict) else "game_connection_failed"
-        message = str(result.get("message", "未收到插件 WebSocket 的确认")) if isinstance(result, dict) else "未收到插件 WebSocket 的确认"
-        yield self._yield_plain(
-            event,
-            f"游戏卡密有效，但 WebSocket 未连通\n原因：{message[:180]}\n请联系管理员检查后台对应服务器连接配置（{code}）。",
-        )
 
     async def _send_activation_help(self, event: AstrMessageEvent) -> None:
         """激活成功后发送功能使用引导"""
@@ -18612,111 +17633,9 @@ class MyPlugin(Star):
             return str(current_group), first or second
         return first, second
 
-    @staticmethod
-    def _format_game_authorization(info: dict, group_id: str) -> str:
-        state = str(info.get("status", info.get("state", "missing")) or "missing")
-        expire = int(info.get("expire", 0) or 0)
-        if expire == -1:
-            expire_text = "永不过期"
-        elif expire > 0:
-            expire_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expire))
-        else:
-            expire_text = "无记录"
-        labels = {
-            "active": "有效",
-            "expired": "已过期（保留 7 天）",
-            "issued": "已生成",
-            "extended": "已续期",
-            "existing": "已存在",
-            "missing": "未生成",
-            "already_permanent": "永久授权",
-        }
-        return f"游戏授权：{labels.get(state, state)}\n群：{group_id}\n到期：{expire_text}"
 
-    async def _generate_game_keys(
-        self, event: AstrMessageEvent, first: str = "", second: str = ""
-    ) -> None:
-        if not self._is_owner(event):
-            yield self._yield_plain(event, "这命令只有主人能用")
-            return
-        group_id, days_text = self._game_auth_target_and_days(event, first, second)
-        if not group_id or not group_id.isdigit() or not 5 <= len(group_id) <= 20:
-            yield self._yield_plain(event, "请提供群号；群内可直接用 /生成游戏卡密 <天数>")
-            return
-        days_text = days_text.strip()
-        if days_text == "-1":
-            days = -1
-        elif days_text.isdigit():
-            days = int(days_text)
-        else:
-            days = int(self.default_auth_days)
-        if days == 0 or days < -1:
-            yield self._yield_plain(event, "天数需大于 0，-1 为永久")
-            return
-        result = issue_game_authorization(
-            group_id, days, str(self.auth_key or ""), self._get_sender_id_from_event(event)
-        )
-        status = result.get("status")
-        if status == "missing_auth_key":
-            yield self._yield_plain(event, "系统未配置授权密钥，无法生成游戏卡密")
-            return
-        if status == "existing":
-            yield self._yield_plain(
-                event,
-                self._format_game_authorization(result, group_id)
-                + "\n卡密只生成一次；请使用 /添加游戏授权时间 续期。",
-            )
-            return
-        if status != "issued":
-            yield self._yield_plain(event, "游戏授权生成失败，请稍后重试")
-            return
-        card = str(result.get("key", ""))
-        message = self._format_game_authorization(result, group_id) + f"\n卡密：{card}"
-        sender_id = self._get_sender_id_from_event(event)
-        if await self._send_private_text(event, sender_id, message):
-            yield self._yield_plain(event, "游戏卡密已私聊发送；后续只能添加授权时间")
-        else:
-            yield self._yield_plain(event, "游戏卡密已生成但私聊发送失败，请开启机器人私聊后重试")
-        self._request_portal_sync()
 
-    async def _extend_game_authorization(
-        self, event: AstrMessageEvent, first: str = "", second: str = ""
-    ) -> None:
-        if not self._is_owner(event):
-            yield self._yield_plain(event, "这命令只有主人能用")
-            return
-        group_id, days_text = self._game_auth_target_and_days(event, first, second)
-        if not group_id or not group_id.isdigit() or not 5 <= len(group_id) <= 20:
-            yield self._yield_plain(event, "请提供群号；群内可直接用 /添加游戏授权时间 <天数>")
-            return
-        if not days_text.strip().isdigit() or int(days_text) <= 0:
-            yield self._yield_plain(event, "用法：/添加游戏授权时间 <天数>")
-            return
-        result = add_game_authorization_time(group_id, int(days_text))
-        if result.get("status") == "missing":
-            yield self._yield_plain(event, "该群尚未生成游戏卡密，请先生成一次")
-            return
-        if result.get("status") == "already_permanent":
-            yield self._yield_plain(event, "该群游戏授权已是永久，无需续期")
-            return
-        if result.get("status") != "extended":
-            yield self._yield_plain(event, "游戏授权续期失败，请稍后重试")
-            return
-        yield self._yield_plain(event, self._format_game_authorization(result, group_id))
-        self._request_portal_sync()
 
-    async def _query_game_authorization(self, event: AstrMessageEvent) -> None:
-        if not self._is_owner(event):
-            yield self._yield_plain(event, "这命令只有主人能用")
-            return
-        rows = list_game_authorizations()
-        if not rows:
-            yield self._yield_plain(event, "暂无游戏授权")
-            return
-        lines = ["游戏授权列表"]
-        for group_id, info in sorted(rows.items()):
-            lines.append(self._format_game_authorization(info, group_id))
-        yield self._yield_plain(event, "\n\n".join(lines))
 
     async def _generate_keys(self, event: AstrMessageEvent, days: str = "", count: str = "1") -> None:
         if not self._is_owner(event):
@@ -18851,6 +17770,9 @@ class MyPlugin(Star):
         event: AstrMessageEvent,
         user_id: str,
         text: str,
+        *,
+        report: bool = True,
+        allow_legacy: bool = True,
     ) -> bool:
         """Send text to a user through AstrBot's platform-aware session API."""
         normalized_user_id = str(user_id or "").strip()
@@ -18867,18 +17789,13 @@ class MyPlugin(Star):
             # OneBot-compatible adapters may return a status/retcode object.
             # Treat explicit API failures as unavailable so the caller can
             # use the group fallback instead of silently losing the prompt.
-            if result is False:
-                return False
-            if isinstance(result, dict):
-                status = str(result.get("status", "") or "").strip().lower()
-                if status in {"failed", "error"}:
-                    return False
-                retcode = result.get("retcode")
-                if retcode not in (None, 0, "0"):
-                    return False
-            return True
+            return result is not False and self._api_result_succeeded(
+                self._normalize_action_result(result)
+            )
 
         def report_private_send() -> None:
+            if not report:
+                return
             try:
                 print_private_action("发送", normalized_user_id, message=normalized_text)
             except Exception:
@@ -18887,7 +17804,7 @@ class MyPlugin(Star):
         # Keep compatibility with deployments that provide this convenience
         # method, but use the public session API used by current AstrBot.
         legacy_sender = getattr(self.context, "send_private_message", None)
-        if callable(legacy_sender):
+        if allow_legacy and callable(legacy_sender):
             try:
                 result = legacy_sender(normalized_user_id, normalized_text)
                 if inspect.isawaitable(result):
@@ -18898,8 +17815,7 @@ class MyPlugin(Star):
             except Exception as exc:
                 logger.debug("兼容私聊接口发送失败：%s", type(exc).__name__)
 
-        sender = getattr(event, "get_platform_id", None)
-        platform_id = sender() if callable(sender) else ""
+        platform_id = self._get_event_platform_id(event)
         if not platform_id:
             platform_meta = getattr(event, "platform_meta", None)
             platform_id = getattr(platform_meta, "id", "")
@@ -18957,6 +17873,19 @@ class MyPlugin(Star):
                 type(exc).__name__,
             )
             return False
+
+    async def _start_steamid_verification(self, event, group_id: str, user_id: str) -> None:
+        from .qqadmin.audit import get_verification_timeout, mark_pending_steamid_stage
+
+        if not mark_pending_steamid_stage(group_id, user_id):
+            return
+        prompted = await self._prompt_steamid_submission(
+            event, group_id, user_id, timeout=get_verification_timeout(group_id)
+        )
+        if not prompted:
+            self._cancel_undelivered_verification(
+                group_id, user_id, "steamid", "steamid_prompt_not_delivered"
+            )
 
     async def _prompt_steamid_submission(
         self,
@@ -19751,6 +18680,7 @@ class MyPlugin(Star):
             "关键词过滤",
             "分群管理员",
             "自动回复",
+            "AI 回复",
             "用户专属回复",
             "定时消息",
             "文转图",
@@ -19835,7 +18765,6 @@ class MyPlugin(Star):
 
     def _group_help_sections(self, event: AstrMessageEvent, group_id: str | None) -> list[tuple[str, list[tuple[str, list[str]]]]]:
         """Build the effective command tree for the current QQ group."""
-        scum_config = self._get_scum_group_config(event)
         signin_commands = self._get_signin_command_settings(group_id)
         entertainment = self._get_entertainment_settings(group_id) if group_id else {
             "time_command": "当前时间",
@@ -19857,11 +18786,6 @@ class MyPlugin(Star):
                 aliases = self._command_aliases(settings.get(key), default)
             return "|".join(f"/{alias}" for alias in aliases)
 
-        def scum_command(key: str, default: str) -> str:
-            aliases = scum_config.get(f"{key}_aliases")
-            if not aliases:
-                aliases = self._command_aliases(scum_config.get(key), default)
-            return "|".join(f"/{alias}" for alias in aliases)
 
         def signin_command(key: str, default: str) -> str:
             aliases = signin_commands.get(f"{key}_aliases")
@@ -19892,14 +18816,6 @@ class MyPlugin(Star):
         if not profile_commands:
             profile_commands = ["未配置独立签到方案"]
 
-        game_detail = get_group_feature_detail(group_id, "game_commands", self.config) if group_id else {}
-        game_commands = normalize_game_commands(
-            game_detail.get("commands", []) if isinstance(game_detail, dict) else []
-        )
-        game_entries = [
-            self._help_usage_line(f"#{item['trigger']}", item.get("permission", "member"))
-            for item in game_commands[:12]
-        ] or ["未配置游戏指令"]
         try:
             lottery_keyword = str(
                 get_lottery_config(group_id).get("keyword", "抽奖")
@@ -19909,25 +18825,7 @@ class MyPlugin(Star):
         except Exception:
             lottery_keyword = "抽奖"
 
-        scum_query_entries = [
-            f"{scum_command('online_command', '查询在线')}：查询在线服务器",
-        ]
-        if self._is_scum_keyword_query_allowed(event):
-            scum_query_entries.append(
-                f"{scum_command('keyword_command', '查询')} 关键词：关键词查询"
-            )
-
         sections = [
-            (
-                "SCUM查询",
-                [
-                    ("服务器绑定", ["/绑定id 或 /id绑定 服务器ID", "/解绑"]),
-                    (
-                        "查询",
-                        scum_query_entries,
-                    ),
-                ],
-            ),
             (
                 "群管理",
                 [
@@ -20024,9 +18922,7 @@ class MyPlugin(Star):
                         "签到",
                         [
                             f"{signin_command('signin', '签到')}",
-                            f"{signin_command('bind', '绑定SteamID')} 群号 17位SteamID",
-                            "/查看SteamID绑定",
-                            f"{signin_command('unbind', '解绑SteamID')} QQ号或SteamID",
+                            f"{signin_command('bind', '绑定SteamID')} 查看绑定状态或用法",
                             "/删除签到 @用户 YYYY-MM-DD [仅记录]",
                             f"{signin_command('status', '签到状态')}、{signin_command('calendar', '签到日历')}、{signin_command('ranking', '签到排行')}",
                         ],
@@ -20075,7 +18971,7 @@ class MyPlugin(Star):
                             "/开启抽奖、/关闭抽奖、/设置抽奖关键词 命令、/设置抽奖次数 次数、/设置抽奖冷却 秒数",
                         ],
                     ),
-                    ("游戏指令", game_entries),
+                    ("地堡计算器", ["地堡计算（发截图识别）", "计算、上一步、重来、取消计算", "地堡计算 初始数 A目标 B目标 A运算,B运算 ...", "地堡计算 10 12 20 +2,*2 +3,-1"]),
                 ],
             ),
             ("娱乐", [("互动", entertainment_commands)]),
@@ -20192,12 +19088,7 @@ class MyPlugin(Star):
             "文转图": self._show_text_to_image_help,
             "图转文": self._show_text_to_image_help,
             "娱乐": self._show_entertainment_help,
-            "游戏指令": self._show_game_commands_help,
             "群设置": self._show_group_config_help,
-            "SCUM": self.show_scum_help,
-            "服务器绑定": self.show_scum_help,
-            "查询": self.show_scum_help,
-            "查询设置": self.show_scum_help,
             "独立方案": self._show_stats_help,
             "积分与数据": self._show_stats_help,
             "邀请统计": self._show_stats_help,
@@ -20269,59 +19160,6 @@ class MyPlugin(Star):
         logger.debug("show_help 发送当前分群菜单")
         yield self._yield_plain(event, help_text)
 
-    @filter.command("scum帮助", alias={"SCUM帮助"})
-    async def show_scum_help(self, event: AstrMessageEvent) -> None:
-        logger.debug(f"show_scum_help 被调用: {event.message_str}")
-        if not self.enable_help:
-            event.stop_event()
-            return
-        # 检查斜杠前缀权限（管理员和主人不受限制）
-        if not self.allow_slash_prefix and not self._is_whitelist_group(event):
-            group_id = self._get_group_id_from_event(event)
-            if group_id:
-                group_setting = get_group_setting(group_id, "allow_slash_prefix", None)
-                if group_setting is not None and group_setting is False:
-                    # 群设置禁止斜杠前缀，检查是否是主人
-                    if not self._is_owner(event):
-                        logger.debug(f"show_scum_help 被拒绝: 群设置禁止斜杠前缀且非主人")
-                        event.stop_event()
-                        return
-        group_id = self._get_group_id_from_event(event)
-        scum_config = self._get_scum_group_config(event)
-        signin_commands = self._get_signin_command_settings(
-            group_id
-        )
-        if not self._is_scum_query_enabled(event):
-            yield self._yield_plain(event, "SCUM 查询未开启。")
-            event.stop_event()
-            return
-
-        def command_alias(settings: dict, key: str, default: str) -> str:
-            aliases = settings.get(f"{key}_aliases") or self._command_aliases(
-                settings.get(key), default
-            )
-            return "/" + str(aliases[0] if aliases else default).lstrip("/")
-
-        keyword_command = command_alias(scum_config, "keyword_command", "查询")
-        online_command = command_alias(scum_config, "online_command", "查询在线")
-        bind_command = command_alias(signin_commands, "bind", "绑定SteamID")
-        unbind_command = command_alias(signin_commands, "unbind", "解绑SteamID")
-
-        # Keep this page as a direct command list.  Do not include the old
-        # first-level/second-level tree or compatibility aliases: the portal
-        # configuration is the source of truth for the command shown here.
-        help_lines = [
-            "SCUM 查询",
-            "/绑定id 或 /id绑定 服务器ID",
-            "/解绑",
-            online_command,
-            f"{bind_command} 17位SteamID",
-            f"{unbind_command} QQ号或SteamID（管理员）",
-        ]
-        if self._is_scum_keyword_query_allowed(event):
-            help_lines.insert(4, f"{keyword_command} 关键词")
-        yield self._yield_plain(event, "\n".join(help_lines))
-        event.stop_event()
 
     def _get_signin_reward_config(self, group_id: str) -> dict:
         """Build the data-layer reward policy from global and group settings."""
@@ -20388,7 +19226,7 @@ class MyPlugin(Star):
         if user_id == self._get_event_self_id(event):
             return False
         message = self._get_event_message_text(event).strip()
-        if not message or message.startswith("/"):
+        if not message or message.startswith("/") or _STEAM_BIND_COMMAND.fullmatch(message):
             return False
         if self._is_server_binding_command(message):
             return False
@@ -20562,7 +19400,7 @@ class MyPlugin(Star):
         if user_id == self._get_event_self_id(event):
             return False
         message = self._get_event_message_text(event).strip()
-        if not message or message.startswith("/"):
+        if not message or message.startswith("/") or _STEAM_BIND_COMMAND.fullmatch(message):
             return False
         try:
             bind_aliases = self._get_signin_command_settings(group_id).get(
@@ -20748,15 +19586,7 @@ class MyPlugin(Star):
         return rows
 
     def _get_steam_database_path(self, group_id: str):
-        """Resolve the selected local SQLite snapshot for one QQ group."""
-        try:
-            group_config = get_group_config(group_id, self.config)
-        except Exception:
-            group_config = {}
-        return resolve_group_database_path(
-            group_config,
-            plugin_root=os.path.dirname(os.path.abspath(__file__)),
-        )
+        return None
 
     @staticmethod
     def _signin_database_descriptor(policy: object) -> dict:
@@ -20827,79 +19657,6 @@ class MyPlugin(Star):
         except (OSError, RuntimeError, ValueError):
             return None
 
-    async def _ensure_signin_database_snapshot(
-        self, group_id: str, policy: object
-    ) -> tuple[Path | None, str]:
-        """Pull one missing DB snapshot before an authoritative sign-in.
-
-        The regular web-sync worker remains the normal path. This bounded
-        fallback handles the short window immediately after a web save, when
-        a user can issue a sign-in before the background snapshot task runs.
-        """
-
-        local_path = self._get_steam_database_path(group_id)
-        if local_path is not None:
-            return local_path, ""
-        detail = policy if isinstance(policy, dict) else {}
-        descriptor = self._signin_database_descriptor(detail)
-        profile_id = str(
-            descriptor.get("id", descriptor.get("profile_id", "")) or ""
-        ).strip()
-        try:
-            revision = int(descriptor.get("snapshot_revision", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            revision = 0
-        snapshot_hash = str(descriptor.get("snapshot_sha256", "") or "").strip().lower()
-        client = getattr(self, "_portal_sync_client", None)
-        if not profile_id or revision <= 0 or not re.fullmatch(r"[0-9a-f]{64}", snapshot_hash):
-            return None, "网页没有提供当前服务器数据库快照，请先在网页保存对应 FTP 数据库。"
-        if client is None or not callable(getattr(client, "fetch_database_snapshot", None)):
-            return None, "Windows 尚未连接网页同步中心，暂时没有可用的服务器数据库快照。"
-        try:
-            data, fetched_revision, fetched_hash = await client.fetch_database_snapshot(
-                group_id,
-                profile_id,
-                expected_revision=revision,
-                expected_sha256=snapshot_hash,
-            )
-            if fetched_revision != revision or fetched_hash != snapshot_hash:
-                return None, "网页数据库快照版本校验不一致，请重新保存并同步当前服务器数据库。"
-            from .qqadmin.web_sync import materialize_database_snapshot
-
-            path_value = str(
-                descriptor.get("path", descriptor.get("database_path", ""))
-                or detail.get("database_path", detail.get("sqlite_path", ""))
-                or ""
-            )
-            materialize_database_snapshot(path_value, data, fetched_hash)
-        except Exception as exc:
-            summary = ""
-            summary_method = getattr(type(client), "_sync_error_summary", None)
-            if callable(summary_method):
-                try:
-                    summary = str(summary_method(exc) or "").strip().lower()
-                except Exception:
-                    summary = ""
-            if not summary:
-                summary = "database_snapshot_sync_failed"
-            error_message = "网页数据库快照同步失败。"
-            message_method = getattr(type(client), "sync_error_message", None)
-            if callable(message_method):
-                try:
-                    error_message = str(message_method(summary) or error_message)
-                except Exception:
-                    pass
-            logger.warning(
-                "签到前拉取服务器数据库失败 group=%s profile=%s code=%s",
-                group_id,
-                profile_id,
-                summary,
-            )
-            return None, error_message
-        resolved = self._get_steam_database_path(group_id)
-        if resolved is None or not resolved.is_file():
-            return None, "数据库快照已返回，但 Windows 未能写入当前服务器配置，请检查插件目录权限。"
-        return resolved, ""
 
     @staticmethod
     def _signin_database_failure_reason(result: object) -> str:
@@ -20949,137 +19706,106 @@ class MyPlugin(Star):
             return messages[reason_code]
         return messages.get(code, "服务器数据库未确认完成，未发放签到奖励。")
 
-    def _get_steam_database_validator(self, group_id: str):
-        """Return a read-only validator for the current group's player DB.
 
-        FTP credentials intentionally remain in the portal.  Windows only
-        receives a selected local SQLite path, so binding never opens a
-        portal database session.  The bundled database remains the legacy
-        fallback for groups that have not selected a downloaded snapshot.
-        """
-        database_path = self._get_steam_database_path(group_id)
-
-        if database_path is None:
-            def unavailable(_steam_id: str) -> dict:
-                return {
-                    "success": False,
-                    "code": "db_unavailable",
-                    "message": "服务器数据库暂不可用，暂时无法验证 SteamID，请稍后重试。",
-                }
-
-            return unavailable
-
-        def validate(steam_id: str) -> dict:
-            return lookup_user_list_steam_id(database_path, steam_id)
-
-        return validate
+    def _rcon(self, group_id):
+        return Channel(get_group_feature_detail(group_id, "rcon", self.config) or {})
 
     async def _validate_group_steam_id(self, group_id: str, steam_id: str) -> dict:
-        """Validate a SteamID against the selected authoritative server DB.
-
-        Verification is read-only.  The result carries the player's game name
-        so admission can update the QQ group card without mutating the SCUM
-        database itself.
-        """
-        policy = self._get_signin_policy(group_id)
-        descriptor = self._signin_database_descriptor(policy)
-        profile_id = str(
-            descriptor.get("id", descriptor.get("profile_id", "")) or ""
-        ).strip()
-        portal_client = getattr(self, "_portal_sync_client", None)
-        portal_validate = getattr(portal_client, "validate_database_steam_id", None)
-
-        def local_snapshot_validation() -> dict:
-            validator = self._get_steam_database_validator(group_id)
-            if not callable(validator):
-                return {
-                    "success": False,
-                    "code": "db_unavailable",
-                    "message": "Windows 尚未保存当前服务器数据库快照。",
-                    "validation_source": "windows_snapshot",
-                }
-            try:
-                local_result = validator(steam_id)
-            except Exception as exc:
-                logger.warning(
-                    "Windows 本地 SteamID 快照验证异常 group=%s error=%s",
-                    group_id,
-                    type(exc).__name__,
-                )
-                return {
-                    "success": False,
-                    "code": "db_unavailable",
-                    "message": "Windows 本地服务器数据库快照无法读取。",
-                    "validation_source": "windows_snapshot",
-                    "detail": type(exc).__name__,
-                }
-            if isinstance(local_result, dict):
-                normalized = dict(local_result)
-                normalized.setdefault("validation_source", "windows_snapshot")
-                return normalized
+        try:
+            row = await self._rcon(group_id).player(steam_id)
+        except RconError as exc:
+            code = {
+                "player_not_found": "not_found",
+                "invalid_steam_id": "invalid_steam_id",
+                "ambiguous_steam_id": "ambiguous",
+                "玩家身份不匹配": "identity_mismatch",
+                "unauthorized": "rcon_unauthorized",
+            }.get(str(exc), "db_unavailable")
             return {
                 "success": False,
-                "code": "invalid_db_response",
-                "message": "Windows 本地服务器数据库返回了无效结果。",
-                "validation_source": "windows_snapshot",
+                "code": code,
+                "message": self._steamid_failure_message({"code": code}),
             }
+        player = {key: row.get(key) for key in ("steam_id", "user_name", "nick_name")}
+        return {"success": True, "code": "ok", "player": player, "message": "验证成功"}
 
-        # A selected FTP profile is the authoritative source.  Always query
-        # it first so a newly joined player or a renamed player is visible
-        # immediately.  The Windows snapshot is intentionally not a fallback:
-        # it can be older than the game database and would make admission and
-        # sign-in appear randomly inconsistent.
-        if profile_id:
-            if not callable(portal_validate):
-                return {
-                    "success": False,
-                    "code": "db_unavailable",
-                    "message": "当前服务器数据库已绑定，但最新 FTP 查询服务未连接；为避免使用旧快照，暂不验证。",
-                    "validation_source": "ftp_latest",
-                }
-            try:
-                result = await portal_validate(group_id, profile_id, steam_id)
-                if isinstance(result, dict):
-                    normalized_result = dict(result)
-                    result_code = str(normalized_result.get("code", "") or "").strip().lower()
-                    if result_code == "found" and normalized_result.get("success") is not True:
-                        normalized_result["success"] = True
-                    normalized_result.setdefault("validation_source", "ftp_latest")
-                    return normalized_result
-                return {
-                    "success": False,
-                    "code": "invalid_db_response",
-                    "message": "服务器数据库返回了无效结果。",
-                    "validation_source": "ftp_latest",
-                }
-            except Exception as exc:
-                code = str(getattr(exc, "code", "") or "db_unavailable").strip().lower()
-                detail = str(getattr(exc, "detail", "") or "").strip()[:300]
-                logger.warning(
-                    "入群 SteamID 数据库验证失败 group=%s profile=%s code=%s detail=%s error=%s",
-                    group_id,
-                    profile_id,
-                    code,
-                    detail or "-",
-                    type(exc).__name__,
-                )
-                return {
-                    "success": False,
-                    "code": code,
-                    "message": detail or "无法读取当前 FTP 数据库，未使用旧快照，请稍后重试。",
-                    "detail": detail,
-                    "validation_source": "ftp_latest",
-                }
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    async def rcon_commands(self, event: AstrMessageEvent):
+        parts = self._get_event_message_text(event).strip().split()
+        if not parts or parts[0] not in {"/游戏时间", "/地堡刷新", "/我的余额", "/熊币奖惩", "/建家授权", "/RCON查单"}:
+            return
+        group = self._get_group_id_from_event(event)
+        if not group or self._get_scum_group_access_error(event):
+            return
+        channel = self._rcon(group)
+        permission = {
+            "/游戏时间": "clock", "/地堡刷新": "bunkers", "/我的余额": "balance",
+            "/熊币奖惩": "adjust", "/建家授权": "build",
+        }.get(parts[0])
+        if not channel.enabled or (permission and not channel.allows(permission)):
+            return
+        event.stop_event()
+        if not self._claim_group_event_action(event, "rcon", " ".join(parts)):
+            return
+        command = parts[0]
+        user = self._get_sender_id_from_event(event)
+        try:
+            if command in {"/游戏时间", "/地堡刷新"}:
+                reply = await channel.world(command)
+            elif command == "/我的余额":
+                binding = get_steam_binding(group, user_id=user) or {}
+                if not binding.get("steam_id"):
+                    raise RconError(f"请私聊发送 /绑定SteamID {group} 17位SteamID")
+                row = await channel.player(binding["steam_id"])
+                reply = f"{row.get('user_name', '')} · 熊币 {row['amount']} · 金币 {row['coins']} · 碎片 {row.get('fragments', '未知')}"
+            elif not self._is_owner(event):
+                reply = "仅机器人主人可操作"
+            elif command == "/RCON查单":
+                if len(parts) != 3 or not re.fullmatch(r"joker-[a-f0-9]{32}", parts[2]):
+                    raise RconError("用法：/RCON查单 QQ号 流水号")
+                binding = get_steam_binding(group, user_id=parts[1]) or {}
+                reply = await channel.receipt(parts[2], binding.get("steam_id"))
+            else:
+                if len(parts) != 3 or not parts[1].isdigit() or not re.fullmatch(r"[+-]?[0-9]{1,15}", parts[2]):
+                    raise RconError("用法：/熊币奖惩 QQ号 +100 或 -100，/建家授权 QQ号 分钟")
+                binding = get_steam_binding(group, user_id=parts[1]) or {}
+                value = int(parts[2])
+                action = "建家" if command == "/建家授权" else "熊币奖惩"
+                if not value or (action == "建家" and not 1 <= value <= 525600):
+                    raise RconError("数量不能为零，建家时间为 1 至 525600 分钟")
+                reply = await channel.issue(group, binding.get("steam_id", ""), action, value, self._get_event_message_id(event))
+        except RconError as exc:
+            reply = str(exc)
+        except (KeyError, TypeError, ValueError):
+            reply = "RCON 返回数据异常"
+        yield self._yield_plain(event, reply)
 
-        # Legacy/offline mode has no selected FTP profile.  Only in that mode
-        # may the local snapshot be used; its source is surfaced to callers so
-        # the UI can distinguish it from an authoritative live lookup.
-        local_result = local_snapshot_validation()
-        if local_result.get("success") is True:
-            return local_result
-        if not profile_id:
-            local_result.setdefault("message", "当前群尚未选择服务器数据库，无法校验 SteamID。")
-        return local_result
+    async def _redeem_rcon_card(self, event, message):
+        parts = message.split(maxsplit=2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            return "用法：/兑换礼品卡 群号 卡密"
+        _, group, card = parts
+        if not self._rcon(group).allows("redeem"):
+            return "该群未开启 RCON 礼品卡兑换"
+        if not self._can_send_group_message(group):
+            return "该群服务不可用"
+        user = self._get_sender_id_from_event(event)
+        client = self._get_event_action_client(event, group)
+        try:
+            member = await client.call_action(action="get_group_member_info", group_id=int(group), user_id=int(user), no_cache=True)
+            member = member.get("data", member)
+            if str(member.get("user_id")) != str(user):
+                return "无法确认群成员身份"
+        except Exception:
+            return "无法确认群成员身份"
+        binding = get_steam_binding(group, user_id=user) or {}
+        if not binding.get("steam_id"):
+            return "请先绑定 SteamID"
+        try:
+            return await self._rcon(group).issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
+        except RconError as exc:
+            return str(exc)
+
 
     @staticmethod
     def _steam_player_name_from_validation(validation: dict) -> str:
@@ -21154,22 +19880,7 @@ class MyPlugin(Star):
             return False
 
     def _steam_name_as_group_card_enabled(self, group_id: str) -> bool:
-        """Return whether this group initializes QQ cards from Steam names.
-
-        The setting is intentionally independent from the database player name:
-        disabling it only stops the QQ ``set_group_card`` action.
-        """
-        try:
-            detail = get_group_feature_detail(group_id, "group_config", self.config)
-        except Exception:
-            # Keep existing behaviour if an older local config has no field.
-            return True
-        if not isinstance(detail, dict):
-            return True
-        value = detail.get("steam_name_as_group_card", True)
-        if isinstance(value, str):
-            return value.strip().lower() not in {"", "0", "false", "off", "no"}
-        return bool(value)
+        return self._rcon(group_id).allows("sync_card")
 
     def _queue_group_card_update(
         self, group_id: str, user_id: str, game_name: str, bot=None
@@ -21185,236 +19896,24 @@ class MyPlugin(Star):
                 "expires_at": time.time() + 300,
             }
 
-    def _switch_steamid_to_random_fallback(
-        self,
-        group_id: str,
-        user_id: str,
-        *,
-        reason: str = "",
-        allowed_modes: tuple[str, ...] = ("math", "id"),
-    ) -> dict:
-        """Use a human-verification challenge whenever SteamID cannot verify.
-
-        SteamID success is a strong proof of a real game player and approves the
-        request directly. Any failure must not label the applicant a bot: the
-        request moves to an independent human-verification step instead.
-        """
-        from .qqadmin.audit import (
-            create_id_challenge,
-            create_math_challenge,
-            switch_pending_approval_mode,
-        )
-
-        # Direct approval is excluded here because it would approve a failed
-        # SteamID lookup without proving a person operates the QQ account.
-        # SteamID lookup failures must remain automatic.  Manager approval
-        # codes create a second manual gate and are deliberately excluded.
-        modes = tuple(mode for mode in allowed_modes if mode in {"math", "id"})
-        if not modes:
-            return {"success": False, "message": "没有可用的备用真人验证方式"}
-        mode = random.choice(modes)
-        challenge_info = {}
-        if mode == "math":
-            challenge_info = create_math_challenge(group_id, user_id)
-        elif mode == "id":
-            challenge_info = create_id_challenge(group_id, user_id)
-        result = switch_pending_approval_mode(
-            group_id, user_id, mode, challenge_info
-        )
-        if result.get("success"):
-            result["fallback_reason"] = str(reason or "steamid_validation_failed")
-        return result
-
-    async def _activate_steamid_request_fallback(
-        self,
-        event: AstrMessageEvent,
-        group_id: str,
-        user_id: str,
-        flag: str,
-        *,
-        reason: str,
-    ) -> bool:
-        """Switch a failed pre-join SteamID check to a real-person gate.
-
-        Applicants are not group members while a request is pending, so a
-        math/ID challenge first approves the request and then shows the
-        challenge in the group.  The pending audit record stays open until
-        that automatic human-verification fallback is completed.
-        """
-
-        fallback = self._switch_steamid_to_random_fallback(
-            group_id, user_id, reason=reason, allowed_modes=("math", "id")
-        )
-        if not fallback.get("success"):
-            await self._send_plain(
-                event,
-                self._steamid_failure_message({"code": reason})
-                + "\n备用数学/ID 人机验证创建失败，请联系管理员处理。",
-            )
-            return False
-
-        fallback_mode = str(fallback.get("approval_mode", "") or "")
-        # This path is automatic by design: a failed SteamID check may only
-        # use the math/ID human gates.  Never render or execute an approval
-        # code fallback, even if stale data or a hot-reloaded helper returns
-        # an unexpected mode.
-        if fallback_mode not in {"math", "id"}:
-            logger.error(
-                "SteamID 备用审核返回非法模式 group=%s user=%s mode=%s",
-                group_id,
-                user_id,
-                fallback_mode or "<empty>",
-            )
-            await self._send_plain(
-                event,
-                self._steamid_failure_message({"code": reason})
-                + "\n备用数学/ID 人机验证创建失败，请稍后重试。",
-            )
-            return False
-
-        try:
-            client = self._get_event_action_client(event, group_id)
-            if not client:
-                raise RuntimeError("platform_unavailable")
-            approved = await client.call_action(
-                action="set_group_add_request",
-                flag=flag,
-                sub_type="add",
-                approve=True,
-            )
-            if not self._api_result_succeeded(approved):
-                raise RuntimeError("qq_approval_rejected")
-            # Let OneBot publish the group-join notice before mentioning
-            # the applicant in the challenge message.
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            logger.warning(
-                "SteamID 备用真人验证入群批准失败 group=%s user=%s error=%s",
-                group_id, user_id, type(exc).__name__,
-            )
-            await self._send_plain(
-                event,
-                "SteamID 未确认，备用数学/ID验证已创建，但入群审批失败，请稍后重试。",
-            )
-            return False
-
-        from .qqadmin.audit import get_verification_timeout
-
-        await self._send_plain(
-            event,
-            self._steamid_fallback_prompt(
-                fallback, timeout=get_verification_timeout(group_id)
-            ),
-        )
-        logger.info(
-            "入群 SteamID 未确认，已切换真人验证 group=%s user=%s mode=%s code=%s",
-            group_id, user_id, fallback_mode, reason,
-        )
-        return True
-
     @staticmethod
-    def _steamid_failure_message(validation: dict, steam_id: str = "") -> str:
-        """Turn a SteamID/database result into an actionable user message."""
-        result = validation if isinstance(validation, dict) else {}
-        code = str(result.get("code", "") or "unknown").strip().lower()
-        submitted = str(steam_id or "").strip()
-        if code == "invalid_steam_id":
-            return "SteamID 格式错误：必须是 17 位 SteamID64 数字。"
-        if code == "not_found":
-            suffix = f"（{submitted}）" if submitted else ""
-            return (
-                f"数据库查询完成，但没有找到 SteamID{suffix}。"
-                "请确认使用的是该服务器的 17 位 SteamID64，且玩家已经进入过服务器。"
-            )
-        if code == "steam_in_use":
-            return (
-                "数据库查询成功，但该 SteamID 已绑定其他 QQ。"
-                "为防止冒用，系统没有覆盖原绑定；请管理员先删除旧绑定后再提交。"
-            )
-        if code == "user_already_bound":
-            return (
-                "数据库查询成功，但当前 QQ 已绑定其他 SteamID。"
-                "为防止覆盖，系统没有修改原绑定；请管理员先删除旧绑定。"
-            )
-        if code == "already_bound":
-            return "数据库查询成功，该 SteamID 已绑定当前 QQ，本次按重复提交处理。"
-        if code in {"schema_error", "invalid_db_response"}:
-            return "数据库已连接，但表结构不符合 SCUM 数据库格式，无法读取玩家记录。"
-        if code == "ambiguous":
-            return "数据库查询到多条相同 SteamID 记录，为避免绑定错误，本次未通过。"
-        if code in {"database_snapshot_missing", "steam_database_unavailable"}:
-            return "Windows 尚未取得当前服务器的 FTP 数据库快照，请先完成 FTP 下载并同步后重试。"
-        if code in {"group_authorization_expired", "sync_authentication"}:
-            return "网页同步授权已过期，Windows 暂时无法读取 FTP 数据库，请重新同步网页授权。"
-        if code in {"db_unavailable", "ftp_unavailable"}:
-            detail = str(result.get("message", "") or "").strip()
-            if "快照" in detail or str(result.get("validation_source", "")).startswith("windows"):
-                return "Windows 本地 FTP 数据库快照不可用，请确认数据库已下载且文件可读。"
-            return "数据库暂时不可用：Linux/FTP 未能下载或打开数据库文件，请检查 FTP 地址、端口、路径和权限。"
-        if code in {"query_error", "database_query_failed"}:
-            detail = str(result.get("message", "") or "").strip()
-            if "下载" in detail or "FTP" in detail.upper():
-                return "FTP 数据库下载或读取失败，请检查远程数据库路径和文件是否被占用。"
-            return "数据库连接成功但查询执行失败，请检查 user_list 表和 SteamID 字段。"
-        detail = str(result.get("message", "") or "").strip()
-        if detail:
-            return f"SteamID 数据库验证失败：{detail}"
-        return f"SteamID 数据库验证失败（{code}），请联系管理员检查数据库配置。"
-
-    @staticmethod
-    def _steamid_failure_label(reason: str) -> str:
-        """Short reason used in the fallback challenge heading."""
-        labels = {
-            "invalid_steam_id": "SteamID 格式不正确",
-            "not_found": "数据库查询完成，但未找到该 SteamID",
-            "db_unavailable": "数据库暂时不可用",
-            "database_snapshot_missing": "Windows 尚未取得 FTP 数据库快照",
-            "query_error": "数据库查询执行失败",
-            "schema_error": "数据库表结构不符合 SCUM 格式",
-            "ambiguous": "数据库存在重复 SteamID 记录",
-            "group_authorization_expired": "网页同步授权已过期",
+    def _steamid_failure_message(validation: dict) -> str:
+        messages = {
+            "invalid_steam_id": "请输入以 7656 开头的 17 位 SteamID64。",
+            "not_found": "本服查不到该 SteamID，请确认已进入过该服务器，再核对号码重试。",
+            "ambiguous": "本服存在多条相同的 SteamID 记录，请联系服主核对。",
+            "identity_mismatch": "本服返回的 SteamID 与提交的号码不一致，请联系服主核对。",
+            "rcon_unauthorized": "本群 RCON 认证失败，请联系管理员检查通联密钥。",
+            "db_unavailable": "本群 RCON 暂时无法查询玩家，请稍后重试或联系群管理员。",
         }
-        return labels.get(str(reason or "").strip().lower(), "数据库暂时无法确认该 SteamID")
-
-    @staticmethod
-    def _steamid_fallback_prompt(result: dict, *, timeout: int = 300) -> str:
-        """Render the selected fallback challenge without exposing answers."""
-        mode = str(result.get("approval_mode", "") or "")
-        info = result.get("challenge_info")
-        info = info if isinstance(info, dict) else {}
-        minutes = max(1, int(timeout) // 60)
-        reason = str(result.get("fallback_reason", "") or "")
-        intro = str(result.get("failure_message", "") or "").strip()
-        if not intro:
-            intro = MyPlugin._steamid_failure_label(reason)
-        if mode == "math":
-            return (
-                f"{intro}，已随机切换为数学验证。\n"
-                f"请计算：{info.get('question', '')}\n"
-                f"请在 {minutes} 分钟内使用 /回答验证 <答案> 完成验证。"
-            )
-        if mode == "id":
-            return (
-                f"{intro}，已随机切换为 ID 验证。\n"
-                f"验证 ID：{info.get('verify_id', '')}\n"
-                f"请在 {minutes} 分钟内使用 /回答验证 <验证ID> 完成验证。"
-            )
-        if mode == "code":
-            return (
-                f"{intro}，已随机切换为群内验证码。\n"
-                f"验证码：{result.get('approval_code', '')}\n"
-                f"请在 {minutes} 分钟内在群内直接发送验证码。"
-            )
-        return f"{intro}，请联系管理员完成入群审核。"
+        return messages.get(validation.get("code"), "SteamID 验证未通过，请联系群管理员。")
 
     def _steam_binding_requires_database(self, group_id: str) -> bool:
-        """Return whether any enabled Steam sign-in path needs DB validation.
-
-        WebSocket-only game sign-in does not need the local SQLite/FTP
-        snapshot just to bind a 17-digit SteamID.  Database-backed schemes do
-        need validation, including when they coexist with WebSocket schemes.
-        """
+        """Return whether any enabled Steam sign-in path needs DB validation."""
         try:
+            settings = get_group_feature_detail(group_id, "stats", self.config) or {}
+            if settings.get("reward_backend") == "rcon":
+                return True
             policy = self._get_signin_policy(group_id)
         except Exception:
             return True
@@ -21432,184 +19931,8 @@ class MyPlugin(Star):
                 return True
         return False
 
-    def _get_steam_database_adapter(
-        self,
-        group_id: str,
-        policy: dict | None = None,
-        reward_config: dict | None = None,
-    ):
-        """Build the write callback used by Steam-mode sign-in.
 
-        The callback closes over one resolved path, preventing a request from
-        switching databases between validation and reward.  Currency names
-        are allow-listed by the adapter as a second line of defence.
-        """
-        database_path = self._get_steam_database_path(group_id)
-        if database_path is None:
-            return None
-        policy = policy if isinstance(policy, dict) else {}
-        requested_currency = str(
-            policy.get("currency_column", policy.get("database_currency", "amount"))
-            or "amount"
-        ).strip().casefold()
-        currency = (
-            requested_currency
-            if requested_currency in ALLOWED_CURRENCY_COLUMNS
-            else "amount"
-        )
-        schedule_mode = str(policy.get("schedule_mode", "daily") or "daily").strip().lower()
-        if schedule_mode not in {"daily", "weekly", "monthly"}:
-            schedule_mode = "daily"
 
-        def write_reward(
-            steam_id: str,
-            reward: int,
-            *,
-            player_name: str = "",
-            sign_date: str = "",
-        ) -> dict:
-            return apply_signin_reward(
-                database_path,
-                steam_id,
-                reward,
-                player_name=player_name,
-                sign_date=sign_date,
-                currency_column=currency,
-                period_mode=schedule_mode,
-                reward_config=reward_config,
-            )
-
-        # Keep the upload metadata on the callback instead of expanding the
-        # public stats adapter contract.  The async command layer uses it to
-        # publish the committed Windows snapshot back to the matching FTP
-        # profile; legacy local databases simply have no profile metadata.
-        database_profile = str(policy.get("database_profile", "") or "").strip()
-        snapshot_revision = 0
-        snapshot_sha256 = ""
-        database_path_resolved = None
-        try:
-            database_path_resolved = Path(str(database_path)).resolve()
-        except (OSError, RuntimeError, TypeError, ValueError):
-            pass
-        for descriptor in policy.get("database_profiles", []):
-            if not isinstance(descriptor, dict):
-                continue
-            descriptor_id = str(
-                descriptor.get("id", descriptor.get("profile_id", "")) or ""
-            ).strip()
-            descriptor_path = str(
-                descriptor.get("path", descriptor.get("database_path", "")) or ""
-            ).strip()
-            if database_profile and descriptor_id != database_profile:
-                continue
-            if not database_profile and descriptor_path:
-                try:
-                    descriptor_candidate = Path(descriptor_path)
-                    if not descriptor_candidate.is_absolute():
-                        descriptor_candidate = Path(__file__).resolve().parent / descriptor_candidate
-                    descriptor_candidate = descriptor_candidate.resolve()
-                    if (
-                        database_path_resolved is None
-                        or descriptor_candidate != database_path_resolved
-                    ):
-                        continue
-                except (OSError, RuntimeError, TypeError, ValueError):
-                    continue
-            database_profile = descriptor_id
-            try:
-                snapshot_revision = int(descriptor.get("snapshot_revision", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                snapshot_revision = 0
-            snapshot_sha256 = str(descriptor.get("snapshot_sha256", "") or "").strip().lower()
-            break
-        write_reward.database_path = str(database_path)
-        write_reward.database_profile = database_profile
-        write_reward.database_snapshot_revision = snapshot_revision
-        write_reward.database_snapshot_sha256 = snapshot_sha256
-
-        return write_reward
-
-    async def _upload_database_reward_snapshot(
-        self,
-        group_id: str,
-        database_adapter: object,
-    ) -> dict:
-        """Publish a committed database reward to the group's FTP source."""
-
-        client = getattr(self, "_portal_sync_client", None)
-        profile_id = str(getattr(database_adapter, "database_profile", "") or "").strip()
-        database_path = str(getattr(database_adapter, "database_path", "") or "").strip()
-        try:
-            revision = int(getattr(database_adapter, "database_snapshot_revision", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            revision = 0
-        snapshot_sha256 = str(
-            getattr(database_adapter, "database_snapshot_sha256", "") or ""
-        ).strip().lower()
-        if client is None or not profile_id or revision <= 0 or not snapshot_sha256:
-            return {
-                "success": True,
-                "skipped": True,
-                "reason": "当前群未配置可回传的 FTP 数据库",
-            }
-        try:
-            result = await client.upload_database_snapshot(
-                group_id,
-                profile_id,
-                database_path,
-                revision,
-                snapshot_sha256,
-            )
-        except Exception as exc:
-            logger.exception(
-                "数据库签到回传 FTP 失败 group=%s profile=%s",
-                group_id,
-                profile_id,
-            )
-            reason_code = str(getattr(exc, "code", "") or "").strip().lower()
-            return {
-                "success": False,
-                "code": "database_snapshot_upload_failed",
-                "message": "数据库已在 Windows 本地更新，但回传服务器数据库失败。",
-                "reason_code": reason_code,
-                "detail": type(exc).__name__,
-            }
-        return {"success": True, "skipped": False, **(result if isinstance(result, dict) else {})}
-
-    def _get_steam_database_reset_adapter(
-        self,
-        group_id: str,
-        policy: dict | None = None,
-    ):
-        """Build the path-scoped callback used by administrator reset flows."""
-        database_path = self._get_steam_database_path(group_id)
-        if database_path is None:
-            return None
-        policy = policy if isinstance(policy, dict) else {}
-        requested_currency = str(
-            policy.get("currency_column", policy.get("database_currency", "amount"))
-            or "amount"
-        ).strip().casefold()
-        currency = requested_currency if requested_currency in ALLOWED_CURRENCY_COLUMNS else "amount"
-
-        def reset_record(
-            steam_id: str,
-            sign_date: str,
-            *,
-            reward: object = None,
-            remove_reward: bool = True,
-            **_ignored,
-        ) -> dict:
-            return reset_signin_record(
-                database_path,
-                steam_id,
-                sign_date,
-                currency_column=currency,
-                reward=reward,
-                remove_reward=remove_reward,
-            )
-
-        return reset_record
 
     def _get_steam_database_status(
         self,
@@ -21617,29 +19940,7 @@ class MyPlugin(Star):
         steam_id: str,
         policy: dict | None = None,
     ) -> dict:
-        """Read balance/sign-log status for a bound Steam player."""
-        database_path = self._get_steam_database_path(group_id)
-        if database_path is None:
-            return {
-                "success": False,
-                "code": "db_unavailable",
-                "message": "服务器数据库暂不可用。",
-            }
-        policy = policy if isinstance(policy, dict) else {}
-        requested_currency = str(
-            policy.get("currency_column", policy.get("database_currency", "amount"))
-            or "amount"
-        ).strip().casefold()
-        currency = (
-            requested_currency
-            if requested_currency in ALLOWED_CURRENCY_COLUMNS
-            else "amount"
-        )
-        return read_player_status(
-            database_path,
-            steam_id,
-            currency_column=currency,
-        )
+        return {}
 
     @staticmethod
     def _render_signin_template(template: object, values: dict[str, object]) -> str:
@@ -21693,19 +19994,12 @@ class MyPlugin(Star):
 
     @staticmethod
     def _signin_backend(policy: object) -> str:
-        """Select exactly one sign-in side-effect backend.
-
-        ``database_sync`` is retained as a legacy alias for database mode,
-        but it is intentionally ignored when a Steam profile explicitly uses
-        WebSocket rewards.  This keeps database transactions and game command
-        execution mutually exclusive and prevents a WebSocket sign-in from
-        downloading or uploading an SQLite snapshot.
-        """
+        """Select the local or database backend, or suspend a retired reward."""
         detail = policy if isinstance(policy, dict) else {}
         mode = str(detail.get("signin_mode", "basic") or "basic").strip().lower()
         if mode == "steam":
             reward_mode = MyPlugin._steam_reward_mode(detail)
-            return "database" if reward_mode == "database" else "websocket"
+            return reward_mode
         raw_sync = detail.get("database_sync", False)
         if isinstance(raw_sync, str):
             raw_sync = raw_sync.strip().lower() not in {
@@ -21724,68 +20018,7 @@ class MyPlugin(Star):
             detail.get("steam_reward_mode", detail.get("reward_mode", "database"))
             or "database"
         ).strip().lower()
-        return mode if mode in {"database", "websocket"} else "database"
-
-    async def _execute_steam_signin_reward(
-        self,
-        event: AstrMessageEvent,
-        *,
-        group_id: str,
-        user_id: str,
-        user_name: str,
-        steam_id: str,
-        reward: int,
-        policy: dict,
-    ) -> dict:
-        """Execute a Steam sign-in reward using the configured game adapter.
-
-        The adapter may be local or backed by the authenticated WebSocket
-        worker.  The command is rendered from the current group's binding;
-        callers cannot supply a different SteamID.
-        """
-        template = str(
-            policy.get("steam_reward_command", "")
-            or "#ChangeCurrencyBalance Normal {reward} {steam_id}"
-        ).strip()
-        operation = str(
-            policy.get("steam_reward_operation", "execute_game_command")
-            or "execute_game_command"
-        ).strip().lower()
-        try:
-            rendered_commands = resolve_game_commands(
-                template,
-                steam_id,
-                user_id=user_id,
-                user_name=user_name,
-                group_id=group_id,
-                reward=reward,
-            )
-        except ValueError as exc:
-            logger.warning(
-                "Steam 签到奖励指令无效 group=%s user=%s error=%s",
-                group_id,
-                user_id,
-                type(exc).__name__,
-            )
-            return {"success": False, "code": "reward_command_invalid"}
-        result = await self._execute_configured_game_commands(
-            event,
-            rendered_commands,
-            group_id=group_id,
-            user_id=user_id,
-            steam_id=steam_id,
-            operation=operation,
-            prefer_websocket=True,
-        )
-        if not isinstance(result, dict):
-            return {
-                "success": False,
-                "code": "invalid_executor_response",
-                "message": "游戏执行端未返回可确认的执行结果。",
-            }
-        result = dict(result)
-        result.setdefault("command", " | ".join(rendered_commands))
-        return result
+        return "disabled" if mode in {"disabled", "websocket"} else "database"
 
     @staticmethod
     def _database_monthly_signin_summary(
@@ -21923,6 +20156,10 @@ class MyPlugin(Star):
                     selected_profile = str(configured_profile.get("id", "") or "")
                     break
         policy = self._get_signin_policy(group_id, selected_profile)
+        if selected_profile and not policy.get("profile_id"):
+            yield self._yield_plain(event, "未找到该普通签到方案。")
+            event.stop_event()
+            return
         if selected_profile and not policy.get("enabled", True):
             yield self._yield_plain(event, "该签到方案已关闭。")
             event.stop_event()
@@ -21937,473 +20174,49 @@ class MyPlugin(Star):
         ):
             if selected_profile and reward_key in policy:
                 reward_config[reward_key] = policy[reward_key]
-        signin_mode = str(policy.get("signin_mode", "basic") or "basic").strip().lower()
-        steam_reward_mode = self._steam_reward_mode(policy)
-        signin_backend = self._signin_backend(policy)
-        database_adapter = (
-            self._get_steam_database_adapter(group_id, policy, reward_config)
-            if signin_backend == "database"
-            else None
-        )
-        database_required = signin_backend == "database"
-        database_diagnostic = ""
-        if database_required and database_adapter is None:
-            # A portal transaction operates on the live Linux database and
-            # does not need a Windows snapshot. Resolve that route first so a
-            # healthy direct database sign-in never downloads and re-uploads
-            # a stale copy of the file.
-            descriptor = self._signin_database_descriptor(policy)
-            profile_id = str(
-                descriptor.get("id", descriptor.get("profile_id", "")) or ""
-            ).strip()
-            portal_client = getattr(self, "_portal_sync_client", None)
-            if profile_id and callable(
-                getattr(portal_client, "mutate_database_signin", None)
-            ):
-                database_adapter = SimpleNamespace(
-                    database_profile=profile_id,
-                    database_path="",
-                    database_snapshot_revision=0,
-                    database_snapshot_sha256="",
-                )
-            else:
-                # A web save and the background snapshot worker are
-                # independent. Fill this timing gap synchronously only for
-                # legacy local-SQLite groups that have no direct profile.
-                _database_path, database_diagnostic = await self._ensure_signin_database_snapshot(
-                    group_id, policy
-                )
-                if _database_path is not None:
-                    database_adapter = self._get_steam_database_adapter(
-                        group_id, policy, reward_config
-                    )
-        signin_descriptor = self._signin_database_descriptor(policy)
-        selected_database_profile = str(
-            signin_descriptor.get("id", signin_descriptor.get("profile_id", "")) or ""
-        ).strip()
-        portal_database_mutation = getattr(
-            getattr(self, "_portal_sync_client", None), "mutate_database_signin", None
-        )
-        if (
-            database_required
-            and selected_database_profile
-            and not callable(portal_database_mutation)
-        ):
-            yield self._yield_plain(
-                event,
-                "当前签到数据库已绑定 FTP，但最新数据库写入服务未连接；为避免写入旧快照，本次签到未执行，请稍后重试。",
-            )
-            event.stop_event()
-            return
-        reward_result: dict = {}
-        if signin_backend == "websocket":
-            binding = get_steam_binding(group_id, user_id=user_id) or {}
-            steam_id = str(binding.get("steam_id", "") or "").strip()
-            if not steam_id:
-                bind_command = self._get_signin_command_settings(group_id)["bind"]
-                result = {
-                    "success": False,
-                    "code": "steam_id_required",
-                    "message": f"请先使用 /{bind_command} <17位SteamID> 绑定账号，再进行签到。",
-                }
-            else:
-                preview = preview_signin_reward(
-                    group_id,
-                    user_id,
-                    reward_config=reward_config,
-                    signin_policy=policy,
-                )
-                if not preview.get("success"):
-                    result = preview
-                else:
-                    planned_reward = int(preview.get("reward", 0) or 0)
-                    reward_result = await self._execute_steam_signin_reward(
-                        event,
-                        group_id=group_id,
-                        user_id=user_id,
-                        user_name=user_name,
-                        steam_id=steam_id,
-                        reward=planned_reward,
-                        policy=policy,
-                    )
-                    if reward_result.get("success") is not True:
-                        failure_message = str(
-                            policy.get(
-                                "steam_reward_failure_message",
-                                "签到奖励执行失败，未完成本次签到，请稍后重试。",
-                            )
-                            or "签到奖励执行失败，未完成本次签到，请稍后重试。"
-                        )
-                        execution_reason = self._game_execution_reply(reward_result)
-                        result = {
-                            "success": False,
-                            "code": reward_result.get("code", "steam_reward_failed"),
-                            "message": f"{failure_message}\n原因：{execution_reason}",
-                            "steam_id": steam_id,
-                            "reward": planned_reward,
-                            "reward_result": reward_result,
-                        }
-                    else:
-                        # The game command owns the external reward.  Record
-                        # the claim locally with zero QQ points so ordinary
-                        # group-management currency is never mixed with the
-                        # Steam economy.
-                        record_policy = dict(policy)
-                        record_policy["signin_mode"] = "basic"
-                        record_policy["database_sync"] = False
-                        zero_rewards = {
-                            "base_reward": 0,
-                            "reward_3_days": 0,
-                            "reward_7_days": 0,
-                            "reward_14_days": 0,
-                            "reward_30_days": 0,
-                        }
-                        result = signin(
-                            group_id,
-                            user_id,
-                            user_name,
-                            reward_config=zero_rewards,
-                            signin_policy=record_policy,
-                            database_adapter=None,
-                            backend="websocket",
-                        )
-                        if result.get("success") is True:
-                            result["reward"] = planned_reward
-                            result["reward_mode"] = "websocket"
-                            result["reward_result"] = reward_result
-                            result["steam_id"] = steam_id
-                            result["message"] = (
-                                f"签到成功！连续签到 {result.get('consecutive_days', 0)} 天，"
-                                f"已通过游戏指令发放 {planned_reward} 奖励"
-                            )
-                        else:
-                            result["reward_result"] = reward_result
-                            result["steam_id"] = steam_id
-                            result["message"] = (
-                                "游戏奖励已执行，但签到记录保存失败，请联系管理员核对后再重试。"
-                            )
-        else:
-            direct_database_result = None
-            direct_database_client = getattr(
-                getattr(self, "_portal_sync_client", None),
-                "mutate_database_signin",
-                None,
-            )
-            direct_database_enabled = bool(
-                database_required
-                and signin_backend == "database"
-                and database_adapter is not None
-                # Legacy groups may still use a local SQLite path without a
-                # portal database profile. Keep their existing local flow;
-                # the portal transaction endpoint requires an explicit
-                # profile scope to prevent writes to the wrong server file.
-                and str(getattr(database_adapter, "database_profile", "") or "").strip()
-                and callable(direct_database_client)
-            )
-            if direct_database_enabled:
-                binding = get_steam_binding(group_id, user_id=user_id) or {}
-                steam_id = str(binding.get("steam_id", "") or "").strip()
-                preview = preview_signin_reward(
-                    group_id,
-                    user_id,
-                    reward_config=reward_config,
-                    signin_policy=policy,
-                )
-                if not steam_id:
-                    result = {
-                        "success": False,
-                        "code": "steam_id_required",
-                        "message": "请先绑定 SteamID，再进行签到。",
-                    }
-                elif not preview.get("success"):
-                    result = preview
-                else:
-                    try:
-                        direct_database_result = await direct_database_client(
-                            group_id,
-                            str(getattr(database_adapter, "database_profile", "") or ""),
-                            steam_id=steam_id,
-                            reward=int(preview.get("reward", 0) or 0),
-                            player_name=user_name,
-                            sign_date=str(preview.get("sign_date", "") or ""),
-                            currency_column=str(
-                                policy.get("currency_column", policy.get("database_currency", "amount"))
-                                or "amount"
-                            ),
-                            period_mode=str(policy.get("schedule_mode", "daily") or "daily"),
-                            reward_config=reward_config,
-                        )
-                    except Exception as exc:
-                        logger.exception(
-                            "服务器数据库事务调用失败 group=%s profile=%s",
-                            group_id,
-                            getattr(database_adapter, "database_profile", ""),
-                        )
-                        portal_detail = str(getattr(exc, "detail", "") or "").strip()[:180]
-                        portal_code = str(
-                            getattr(exc, "code", "") or "database_mutation_failed"
-                        ).strip()
-                        failure_message = (
-                            portal_detail
-                            if portal_detail
-                            else "服务器数据库事务调用失败，请稍后重试。"
-                        )
-                        direct_database_result = {
-                            "success": False,
-                            "code": portal_code,
-                            "message": failure_message,
-                            "detail": type(exc).__name__,
-                        }
-                    if (
-                        isinstance(direct_database_result, dict)
-                        and direct_database_result.get("success") is True
-                    ):
-                        # The portal has already committed the authoritative
-                        # row. Reuse its response only to update the local QQ
-                        # mirror; this callable never touches SQLite or FTP.
-                        def committed_database_result(*_args, **_kwargs):
-                            return dict(direct_database_result)
-
-                        result = signin(
-                            group_id,
-                            user_id,
-                            user_name,
-                            reward_config=reward_config,
-                            signin_policy=policy,
-                            database_adapter=committed_database_result,
-                            backend="database",
-                        )
-                        result["database_direct"] = True
-                    else:
-                        result = {
-                            "success": False,
-                            "code": (direct_database_result or {}).get(
-                                "code", "database_mutation_failed"
-                            ),
-                            "message": (direct_database_result or {}).get(
-                                "message", "服务器数据库事务未完成，本次签到未发放奖励。"
-                            ),
-                            "database_result": direct_database_result,
-                            "steam_id": steam_id,
-                        }
-            elif database_required and database_adapter is None:
-                result = {
-                    "success": False,
-                    "code": "steam_database_unavailable",
-                    "message": "服务器数据库暂不可用，暂时无法发放签到奖励。",
-                    "database_diagnostic": database_diagnostic,
-                    "profile_id": policy.get("profile_id", ""),
-                }
-            else:
-                result = signin(
-                    group_id,
-                    user_id,
-                    user_name,
-                    reward_config=reward_config,
-                    signin_policy=policy,
-                    database_adapter=database_adapter,
-                    backend=signin_backend,
-                )
-        # The SQLite transaction is committed before this point.  For a
-        # portal-managed FTP database, publish the exact committed file and
-        # require the portal to acknowledge its new revision before reporting
-        # a fully successful server reward.
-        database_result = (
-            result.get("database_result")
-            if isinstance(result, dict) and isinstance(result.get("database_result"), dict)
-            else {}
-        )
-        if (
-            result.get("success") is True
-            and database_result
-            and database_adapter is not None
-            and not result.get("database_direct")
-        ):
-            upload_result = await self._upload_database_reward_snapshot(
-                group_id, database_adapter
-            )
-            result["database_upload_result"] = upload_result
-            if upload_result.get("success") is not True:
-                result["success"] = False
-                result["code"] = "database_snapshot_upload_failed"
-                result["reason_code"] = str(
-                    upload_result.get("reason_code", "") or ""
-                ).strip().lower()
-                result["message"] = (
-                    "本地数据库奖励已执行，但服务器数据库回传失败，"
-                    "本次不发送签到成功消息；请检查 FTP 权限和同步状态。"
-                )
-            elif upload_result.get("skipped"):
-                result["message"] = (
-                    f"{result.get('message', '签到成功！')}\n"
-                    "提示：当前群未关联服务器 FTP 数据库，仅更新了 Windows 本地数据库。"
-                )
-        # Never render a Steam success reply from the local sign-in record
-        # alone.  The external side effect is authoritative and must return
-        # an explicit boolean acknowledgement before the message is sent.
-        if result.get("success") is True and signin_mode == "steam":
-            external_result = (
-                result.get("reward_result")
-                if steam_reward_mode == "websocket"
-                else result.get("database_result")
-            )
-            if not isinstance(external_result, dict) or external_result.get("success") is not True:
-                result = dict(result)
-                result["success"] = False
-                result["code"] = "steam_operation_unconfirmed"
-                result["message"] = (
-                    "Steam 奖励执行结果未确认，本次不发送签到成功消息；"
-                    "请检查游戏执行端或数据库后再重试。"
-                )
-        custom_message = ""
-        if result.get("success") is True:
+        settings = get_group_feature_detail(group_id, "stats", self.config) or {}
+        channel = self._rcon(group_id)
+        mode = settings.get("reward_backend", "inherit")
+        remote = mode == "rcon" or (mode == "inherit" and channel.allows("rcon_signin"))
+        if remote:
+            from .scum.signin import deliver
+            steam = (get_steam_binding(group_id, user_id=user_id) or {}).get("steam_id", "")
+            if not channel.enabled or not steam:
+                yield self._yield_plain(event, f"请先启用 RCON 并私聊 /绑定SteamID {group_id} 17位SteamID")
+                return
+            preview = preview_signin_reward(group_id, user_id, reward_config=reward_config, signin_policy=policy)
+            if not preview["success"]:
+                yield self._yield_plain(event, preview["message"])
+                return
+            try:
+                field = settings.get("server_reward", "amount")
+                inventory = None
+                if field == "card":
+                    stock = get_group_feature_detail(group_id, "gift_stock", self.config) or {}
+                    if stock:
+                        if not stock.get("enabled"):
+                            raise RconError("本群未开启自动发卡")
+                        inventory = stock.get("cards", "")
+                receipt = await deliver(channel, group_id, user_id, steam, preview,
+                                        policy.get("schedule_mode"), field, inventory_text=inventory)
+            except (RconError, OSError, ValueError) as exc:
+                yield self._yield_plain(event, str(exc) if isinstance(exc, RconError) else "请检查礼品卡库存或服务器奖励数据")
+                return
+        result = signin(group_id, user_id, user_name, reward_config=reward_config,
+                        signin_policy=policy, backend="rcon" if remote else "local")
+        reply = result["message"]
+        if result.get("success"):
             now = time.strftime("%Y-%m-%d %H:%M:%S")
-            binding = get_steam_binding(group_id, user_id=user_id) or {}
-            database_result = (
-                result.get("database_result")
-                if isinstance(result.get("database_result"), dict)
-                else {}
-            )
-            reward_result = (
-                result.get("reward_result")
-                if isinstance(result.get("reward_result"), dict)
-                else {}
-            )
-            custom_message = self._render_signin_template(
-                policy.get("signin_message"),
-                {
-                    "name": user_name or user_id,
-                    "user_name": user_name or user_id,
-                    "qq": user_id,
-                    "user_id": user_id,
-                    "steam_id": binding.get("steam_id", ""),
-                    "count": database_result.get(
-                        "total_signins", result.get("total_days", 0)
-                    ),
-                    "streak": database_result.get(
-                        "consecutive_signins", result.get("consecutive_days", 0)
-                    ),
-                    "month_count": database_result.get(
-                        "month_signins", binding.get("monthly_count", 0)
-                    ),
-                    "week_count": database_result.get(
-                        "week_signins", binding.get("weekly_count", 0)
-                    ),
-                    "reward": result.get("reward", 0),
-                    "time": now,
-                    "date": now[:10],
-                    "group_id": group_id,
-                    "balance": result.get("database_balance", ""),
-                    "database_balance": result.get("database_balance", ""),
-                },
-            )
-            if database_result:
-                add_operation_log(
-                    group_id,
-                    user_id,
-                    user_name,
-                    "数据库签到",
-                    user_id,
-                    user_name,
-                    (
-                        f"签到 {database_result.get('sign_date', now[:10])} | "
-                        f"奖励 {result.get('reward', 0)}"
-                    ),
-                    before=database_result.get("before"),
-                    after=database_result.get("after"),
-                )
-            elif reward_result:
-                add_operation_log(
-                    group_id,
-                    user_id,
-                    user_name,
-                    "WebSocket游戏签到",
-                    user_id,
-                    user_name,
-                    (
-                        f"签到 {now[:10]} | SteamID {result.get('steam_id', '')} | "
-                        f"奖励 {result.get('reward', 0)} | 指令执行成功"
-                    ),
-                    before=reward_result.get("before"),
-                    after=reward_result.get("after"),
-                )
-            else:
-                add_operation_log(
-                    group_id,
-                    user_id,
-                    user_name,
-                    "签到",
-                    user_id,
-                    user_name,
-                    f"连续签到 {result.get('consecutive_days', 0)} 天 | 奖励 {result.get('reward', 0)}",
-                )
-        elif result.get("code") in {
-            "steam_database_unavailable",
-            "steam_database_error",
-            "db_unavailable",
-            "schema_error",
-            "query_error",
-            "not_found",
-            "ambiguous",
-            "database_mutation_failed",
-            "database_mutation_conflict",
-            "database_ftp_not_configured",
-            "remote_mode_disabled",
-            "group_not_bound",
-            "invalid_database_snapshot_scope",
-            "database_snapshot_missing",
-        }:
-            custom_message = self._render_signin_template(
-                policy.get("database_reward_error_message")
-                or policy.get("steam_database_error_message"),
-                {
-                    "name": user_name or user_id,
-                    "user_name": user_name or user_id,
-                    "qq": user_id,
-                    "user_id": user_id,
-                    "steam_id": result.get("steam_id", ""),
-                    "reward": result.get("reward", ""),
-                    "group_id": group_id,
-                },
-            )
-            reason = self._signin_database_failure_reason(result)
-            if reason and reason not in custom_message:
-                custom_message = f"{custom_message or '签到奖励未完成。'}\n原因：{reason}"
-        elif result.get("code") == "already_signed":
-            custom_message = self._render_signin_template(
-                policy.get("database_already_signed_message"),
-                {
-                    "name": user_name or user_id,
-                    "user_name": user_name or user_id,
-                    "qq": user_id,
-                    "user_id": user_id,
-                    "steam_id": result.get("steam_id", ""),
-                    "group_id": group_id,
-                },
-            )
-        reply = custom_message or result["message"]
-        if result.get("success") is not True:
-            failure_reason = self._signin_database_failure_reason(result)
-            logger.warning(
-                "签到未完成 group=%s user=%s profile=%s code=%s reason=%s",
-                group_id,
-                user_id,
-                str(policy.get("profile_id", "") or ""),
-                str(result.get("code", "signin_failed") or "signin_failed"),
-                failure_reason[:300],
-            )
-            print_group_action(
-                "签到失败",
-                group_id,
-                user_id=user_id,
-                user_name=user_name,
-                detail=f"方案 {str(policy.get('profile_name', policy.get('profile_id', '默认')) or '默认')}; {failure_reason[:300]}",
-            )
-        if result.get("success") and result.get("database_balance") is not None:
-            # Keep custom templates intact; the balance suffix is useful for
-            # the default reply and makes the database-backed reward visible.
-            if not custom_message:
-                reply = f"{reply}\n服务器余额: {result['database_balance']}"
+            reply = self._render_signin_template(policy.get("signin_message"), {
+                "name": user_name or user_id, "user_name": user_name or user_id,
+                "qq": user_id, "user_id": user_id, "group_id": group_id, "time": now,
+                "date": now[:10], "reward": result.get("reward", 0),
+                "count": result.get("total_days", 0), "streak": result.get("consecutive_days", 0),
+                "month_count": result.get("month_signins", 0), "week_count": result.get("week_signins", 0),
+            }) or reply
+            if remote:
+                reply = f"服务器签到成功，连续 {result['consecutive_days']} 天。{receipt}"
+            add_operation_log(group_id, user_id, user_name, "签到", user_id, user_name, reply)
         yield self._yield_plain(event, reply)
         event.stop_event()
 
@@ -22435,11 +20248,48 @@ class MyPlugin(Star):
         task.add_done_callback(self._remove_recall_task)
         self._recall_tasks.add(task)
 
-    async def _bind_steam_id_for_event(self, event: AstrMessageEvent, steam_id: str = ""):
+    async def _group_steam_binding_help(
+        self, group_id: str, user_id: str, policy: dict
+    ) -> str:
+        """Look up only the sender's existing binding, or explain how to submit one."""
+        binding = get_steam_binding(group_id, user_id=user_id) or {}
+        steam_id = normalize_steam_id(binding.get("steam_id"))
+        channel = self._rcon(group_id)
+        if steam_id:
+            status = f"你的 QQ 在本群已绑定 SteamID（尾号 {steam_id[-4:]}）。"
+            if not channel.enabled:
+                return status
+            validation = await self._validate_group_steam_id(group_id, steam_id)
+            if not validation["success"]:
+                return status + "\n" + validation["message"]
+            name = self._steam_player_name_from_validation(validation).replace(
+                steam_id, "****" + steam_id[-4:]
+            )
+            return status + (
+                f"\n本服角色：{name}" if name else "\n已在本服数据库核实。"
+            )
+
+        lines = [f"请私聊机器人发送：/绑定SteamID {group_id} <17位SteamID64>"]
+        if policy.get("allow_group_steam_binding"):
+            command = self._command_aliases(policy.get("bind_command"), "绑定SteamID")[
+                0
+            ]
+            lines.append(f"也可在本群发送：/{command} <17位SteamID64>")
+        if channel.enabled:
+            lines.append("机器人会通过 RCON 在本服数据库核对以 7656 开头的 17 位号码。")
+        return "\n".join(lines)
+
+    async def _bind_steam_id_for_event(
+        self, event: AstrMessageEvent, steam_id: str = ""
+    ):
         """Validate and bind a member's SteamID from group or private chat."""
         private_binding = not self._is_group_event(event)
         group_id = self._get_group_id_from_event(event) if not private_binding else ""
         submitted_value = str(steam_id or "").strip()
+        user_id = self._get_sender_id_from_event(event)
+        if not user_id:
+            yield self._yield_plain(event, "无法识别发送人的 QQ 账号，请重试。")
+            return
         private_member_info: dict = {}
         if private_binding:
             parts = submitted_value.split()
@@ -22455,9 +20305,10 @@ class MyPlugin(Star):
                 return
             group_id, submitted_value = parts
             if not self._can_send_group_message(group_id):
-                yield self._yield_plain(event, "该群未启用机器人服务或你填写的群号无效，无法私聊绑定。")
+                yield self._yield_plain(
+                    event, "该群未启用机器人服务或你填写的群号无效，无法私聊绑定。"
+                )
                 return
-            user_id = self._get_sender_id_from_event(event)
             try:
                 client = self._get_event_action_client(event, group_id)
                 if not client:
@@ -22475,14 +20326,22 @@ class MyPlugin(Star):
                     if isinstance(member_result, dict)
                     else {}
                 )
-                if not isinstance(private_member_info, dict):
-                    private_member_info = {}
+                if (
+                    not isinstance(private_member_info, dict)
+                    or str(private_member_info.get("user_id", "")) != user_id
+                    or str(private_member_info.get("group_id", group_id)) != group_id
+                ):
+                    raise RuntimeError("member_mismatch")
             except Exception as exc:
                 logger.info(
                     "私聊 SteamID 绑定成员核验失败 group=%s user=%s error=%s",
-                    group_id, user_id, type(exc).__name__,
+                    group_id,
+                    user_id,
+                    type(exc).__name__,
                 )
-                yield self._yield_plain(event, "无法确认你是该群成员；请确认群号正确且机器人已在群内。")
+                yield self._yield_plain(
+                    event, "无法确认你是该群成员；请确认群号正确且机器人已在群内。"
+                )
                 return
         else:
             access_error = self._get_scum_group_access_error(event)
@@ -22491,13 +20350,29 @@ class MyPlugin(Star):
                 return
         policy = self._get_signin_policy(group_id)
         if not private_binding:
-            # Recall sensitive group submissions before applying the group
-            # binding permission gate.
-            await self._schedule_group_steam_binding_recall(event, group_id, policy)
+            from .qqadmin.audit import get_pending_verification
+
+            if submitted_value:
+                await self._schedule_group_steam_binding_recall(event, group_id, policy)
+            pending = get_pending_verification(group_id, user_id) or {}
+            if (
+                pending.get("steamid_stage")
+                or pending.get("approval_mode") == "steamid"
+            ):
+                yield self._yield_plain(
+                    event, "你正在进行入群验证，请私聊机器人直接发送 17 位 SteamID64。"
+                )
+                return
+            if not submitted_value:
+                yield self._yield_plain(
+                    event,
+                    await self._group_steam_binding_help(group_id, user_id, policy),
+                )
+                return
             if not bool(policy.get("allow_group_steam_binding", False)):
                 yield self._yield_plain(
                     event,
-                    f"请不要在群里发送 SteamID。请私聊机器人发送：/{self._get_signin_command_settings(group_id)['bind']} {group_id} <17位SteamID64>。\n群内消息将按隐私设置自动撤回。",
+                    f"本群仅支持私聊绑定。请私聊机器人发送：/绑定SteamID {group_id} <17位SteamID64>",
                 )
                 return
             if not await self._check_feature_permission_async(
@@ -22505,11 +20380,12 @@ class MyPlugin(Star):
             ):
                 yield self._yield_plain(event, "当前签到权限不足，无法绑定 SteamID。")
                 return
-        # SteamID association is a prerequisite for the optional sign-in
-        # ledger, but it is not itself a statistics operation.  Keep binding
-        # available when a group has disabled points/statistics; otherwise an
-        # exact 17-digit ``/绑定id`` is silently swallowed by the stats gate.
-        user_id = self._get_sender_id_from_event(event)
+            parts = submitted_value.split()
+            if len(parts) == 2 and parts[0] == group_id:
+                submitted_value = parts[1]
+        if not normalize_steam_id(submitted_value):
+            yield self._yield_plain(event, "SteamID64 必须是 17 位数字，请核对后重试。")
+            return
         sender = getattr(event.message_obj, "sender", None)
         user_name = ""
         for field in ("card", "nickname", "user_name", "name"):
@@ -22524,301 +20400,104 @@ class MyPlugin(Star):
                     user_name = str(value).strip()
                     break
         user_name = user_name or get_user_name(group_id, user_id)
-        database_validator = None
-        validated_game_name = ""
-        if self._steam_binding_requires_database(group_id):
-            # Resolve the database exactly once through the same
-            # Windows-authoritative FTP snapshot path used by SteamID admission. The
-            # previous code captured one portal response and fed it to the
-            # binder, so a transient HTTP error could never recover locally.
-            resolved_validation = await self._validate_group_steam_id(
-                group_id,
-                submitted_value,
-            )
-
-            def validate_from_selected_database(_steam_id: str) -> dict:
-                return dict(resolved_validation)
-
-            database_validator = validate_from_selected_database
-            validated_game_name = self._steam_player_name_from_validation(
-                resolved_validation
-            )
-            if validated_game_name:
-                user_name = validated_game_name
-        result = bind_steam_id(
-            group_id,
-            user_id,
-            submitted_value,
-            user_name,
-            database_validator=database_validator,
-            source="command",
+        channel = self._rcon(group_id)
+        display_id = (
+            submitted_value if private_binding else "****" + submitted_value[-4:]
         )
-        if result.get("success"):
-            binding = result.get("binding", {}) if isinstance(result.get("binding"), dict) else {}
-            # A normal SteamID bind is already performed by a member who is
-            # in the group, so apply the database game name immediately. The
-            # admission flow has its own equivalent below; keeping this here
-            # fixes the gap where the binding was saved but the QQ group card
-            # stayed at the old nickname.
-            game_name = str(
-                validated_game_name
-                or binding.get("user_name", "")
-                or ""
-            ).strip()[:60]
-            card_updated = False
-            card_enabled = self._steam_name_as_group_card_enabled(group_id)
-            if card_enabled and game_name and game_name != str(user_id):
-                card_updated = await self._set_group_card_from_game_name(
-                    group_id, user_id, game_name, bot=getattr(event, "bot", None)
+        game_name = ""
+        if channel.enabled:
+            validation = await self._validate_group_steam_id(group_id, submitted_value)
+            if not validation["success"]:
+                template = {
+                    "not_found": policy.get("steam_not_found_message"),
+                    "db_unavailable": policy.get("steam_database_error_message"),
+                }.get(validation["code"])
+                message = self._render_signin_template(
+                    template or validation["message"],
+                    {
+                        "name": user_name,
+                        "user_name": user_name,
+                        "qq": user_id,
+                        "user_id": user_id,
+                        "group_id": group_id,
+                        "steam_id": display_id,
+                    },
                 )
-                if not card_updated:
-                    self._queue_group_card_update(
-                        group_id, user_id, game_name, bot=getattr(event, "bot", None)
-                    )
-                    logger.warning(
-                        "SteamID 绑定成功但 QQ 群名片暂未更新，将在成员事件重试 "
-                        "group=%s user=%s game_name=%s",
-                        group_id,
-                        user_id,
-                        game_name,
-                    )
+                yield self._yield_plain(
+                    event, message.replace(submitted_value, display_id)
+                )
+                return
+            # Channel.player checks the returned ID against the exact request.
+            submitted_value = str(validation["player"]["steam_id"])
+            game_name = self._steam_player_name_from_validation(validation)
+            user_name = game_name or user_name
+        elif channel.settings.get("enabled") or self._steam_binding_requires_database(
+            group_id
+        ):
+            yield self._yield_plain(
+                event, "本群 RCON 通联配置不完整，请联系管理员检查地址、端口和密钥。"
+            )
+            return
+
+        result = bind_steam_id(
+            group_id, user_id, submitted_value, user_name, source="command"
+        )
+        code = result.get("code")
+        values = {
+            "name": user_name or user_id,
+            "user_name": user_name or user_id,
+            "qq": user_id,
+            "user_id": user_id,
+            "group_id": group_id,
+            "steam_id": display_id,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": time.strftime("%Y-%m-%d"),
+        }
+        if result.get("success"):
             add_operation_log(
                 group_id,
                 user_id,
                 user_name,
                 "绑定SteamID",
-                binding.get("steam_id", submitted_value),
+                submitted_value,
                 user_name,
                 f"QQ {user_id} 绑定 SteamID",
             )
             message = self._render_signin_template(
-                policy.get("bind_success_message"),
-                {
-                    "name": user_name or user_id,
-                    "user_name": user_name or user_id,
-                    "qq": user_id,
-                    "user_id": user_id,
-                    "steam_id": binding.get("steam_id", submitted_value),
-                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "date": time.strftime("%Y-%m-%d"),
-                    "group_id": group_id,
-                },
+                policy.get("bind_success_message"), values
             )
-            if card_enabled and game_name:
-                card_status = (
-                    "群名片已设置为：" + game_name
-                    if card_updated
-                    else "群名片将在成员状态刷新后重试设置为：" + game_name
-                )
-                message = (message or "SteamID 绑定成功。") + "\n" + card_status
-            yield self._yield_plain(event, message or "SteamID 绑定成功。")
-        elif result.get("code") == "already_bound":
-            # Treat a repeated command for the same QQ/SteamID as an
-            # idempotent repair operation. This lets an existing binding pick
-            # up the game-name card update after an earlier QQ API failure.
-            binding = result.get("binding", {}) if isinstance(result.get("binding"), dict) else {}
-            game_name = str(
-                validated_game_name
-                or binding.get("user_name", "")
-                or ""
-            ).strip()[:60]
-            card_updated = False
-            card_enabled = self._steam_name_as_group_card_enabled(group_id)
-            if card_enabled and game_name and game_name != str(user_id):
-                card_updated = await self._set_group_card_from_game_name(
-                    group_id, user_id, game_name, bot=getattr(event, "bot", None)
-                )
-                if not card_updated:
-                    self._queue_group_card_update(
-                        group_id, user_id, game_name, bot=getattr(event, "bot", None)
-                    )
-            status = (
-                "群名片已设置为：" + game_name
-                if card_updated
-                else (
-                    "群名片将在成员状态刷新后重试设置为：" + game_name
-                    if game_name
-                    else ""
-                )
-            )
-            if not card_enabled:
-                status = ""
-            yield self._yield_plain(
-                event,
-                "该 SteamID 已经绑定当前 QQ。" + ("\n" + status if status else ""),
-            )
-        elif result.get("code") in {
-            "steam_in_use",
-            "already_bound",
-            "user_already_bound",
-        } and policy.get("duplicate_steam_message"):
-            yield self._yield_plain(event, self._render_signin_template(
-                policy["duplicate_steam_message"],
-                {"name": user_name or user_id, "user_name": user_name or user_id,
-                 "qq": user_id, "user_id": user_id, "steam_id": submitted_value,
-                 "group_id": group_id},
-            ))
-        elif result.get("code") == "not_found" and policy.get("steam_not_found_message"):
-            yield self._yield_plain(event, self._render_signin_template(
-                policy["steam_not_found_message"],
-                {"name": user_name or user_id, "user_name": user_name or user_id,
-                 "qq": user_id, "user_id": user_id, "steam_id": submitted_value,
-                 "group_id": group_id},
-            ))
-        elif result.get("code") in {"db_unavailable", "schema_error", "query_error", "ambiguous"} and policy.get("steam_database_error_message"):
-            yield self._yield_plain(event, self._render_signin_template(
-                policy["steam_database_error_message"],
-                {"name": user_name or user_id, "user_name": user_name or user_id,
-                 "qq": user_id, "user_id": user_id, "steam_id": submitted_value,
-                 "group_id": group_id},
-            ))
+            message = message or "SteamID 绑定成功。"
+        elif code == "already_bound":
+            message = "该 SteamID 已经绑定当前 QQ。"
         else:
-            failure_message = self._render_signin_template(
-                policy.get("bind_failure_message"),
-                {
-                    "name": user_name or user_id,
-                    "user_name": user_name or user_id,
-                    "qq": user_id,
-                    "user_id": user_id,
-                    "steam_id": submitted_value,
-                    "message": result.get("message", "SteamID 绑定失败。"),
-                    "code": result.get("code", "bind_failed"),
-                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "date": time.strftime("%Y-%m-%d"),
-                    "group_id": group_id,
-                },
+            template = (
+                "duplicate_steam_message"
+                if code == "steam_in_use"
+                else "bind_failure_message"
             )
-            yield self._yield_plain(event, failure_message or result.get("message", "SteamID 绑定失败。"))
-        event.stop_event()
+            values.update(
+                message=result.get("message", "SteamID 绑定失败。"), code=code
+            )
+            message = (
+                self._render_signin_template(policy.get(template), values)
+                or values["message"]
+            )
 
-    @filter.command("绑定SteamID", alias={"绑定steam", "绑定Steam", "绑定steamid"})
-    async def bind_steam_signin_id(self, event: AstrMessageEvent, steam_id: str = "") -> None:
-        """Bind a member's unique SteamID for groups that opt into Steam sign-in."""
-        # Private binding is intentionally group-scoped by an explicit
-        # ``<group_id> <steam_id>`` pair. The normal slash-prefix gate asks
-        # for a group administrator when no group id exists, which used to
-        # make private binding return an empty result before validation.
-        private_event = not self._is_group_event(event)
-        group_id = "" if private_event else self._get_group_id_from_event(event)
-        if group_id:
-            slash_allowed = await self._is_slash_prefix_allowed_async(event)
-        else:
-            slash_allowed = True
-            # AstrBot versions differ in how many positional tokens are
-            # passed to a command handler. Recover the complete private
-            # argument from the original message so both tokens reach the
-            # canonical validator.
-            raw_message = self._get_event_message_text(event)
-            if raw_message.startswith("/"):
-                raw_parts = raw_message[1:].split(maxsplit=1)
-                if len(raw_parts) > 1:
-                    steam_id = raw_parts[1].strip()
-            # Some users follow the private prompt with only the SteamID.
-            # Resolve the single pending admission group before the common
-            # validator enforces its explicit group-id format.
-            if re.fullmatch(r"[0-9]{17}", str(steam_id or "").strip()):
-                from .qqadmin.audit import get_pending_steamid_request_by_user_all_groups
-
-                pending_group, pending_request = (
-                    get_pending_steamid_request_by_user_all_groups(
-                        self._get_sender_id_from_event(event)
-                    )
-                )
-                if pending_group and isinstance(pending_request, dict):
-                    steam_id = f"{pending_group} {str(steam_id).strip()}"
-        if not slash_allowed:
-            yield self._yield_plain(event, "当前账号没有执行 SteamID 绑定的权限。")
-            event.stop_event()
-            return
-        if not self.enable_binding:
-            yield self._yield_plain(event, "SteamID 绑定功能当前未开启，请联系群管理员。")
-            event.stop_event()
-            return
-        try:
-            async for result in self._bind_steam_id_for_event(event, steam_id):
-                yield result
-        finally:
-            event.stop_event()
-
-    @filter.command("查看SteamID绑定", alias={"绑定列表", "查看绑定", "SteamID绑定列表"})
-    async def list_steam_signin_bindings(self, event: AstrMessageEvent) -> None:
-        """List the QQ/SteamID associations for administrators."""
-        if not await self._is_slash_prefix_allowed_async(event) or not self.enable_binding:
-            event.stop_event()
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event, "查看 SteamID 绑定只能在群聊中使用。")
-            event.stop_event()
-            return
-        if not await self._check_feature_permission_async(
-            event, "stats", "modify", required_sub_admin_permission="stats"
+        # Repeating the same binding can repair a failed group card update.
+        if (
+            (result.get("success") or code == "already_bound")
+            and game_name
+            and channel.allows("sync_card")
         ):
-            yield self._yield_plain(event, "当前签到管理权限不足，无法查看 SteamID 绑定。")
-            event.stop_event()
-            return
-        rows = list_steam_bindings(group_id, limit=200)
-        if not rows:
-            yield self._yield_plain(event, "本群暂无 SteamID 绑定记录。")
-            event.stop_event()
-            return
-        lines = [f"本群 SteamID 绑定（共 {len(rows)} 条）："]
-        for index, row in enumerate(rows, 1):
-            source = "入群验证" if row.get("source") == "admission" else "指令绑定"
-            display_name = str(row.get("user_name", "") or "未设置").strip()
-            lines.append(
-                f"{index}. {display_name} | QQ {row.get('user_id', '-')} | "
-                f"SteamID {row.get('steam_id', '-')} | 来源：{source}"
-            )
-        yield self._yield_plain(event, "\n".join(lines))
-        event.stop_event()
-
-    @filter.command("解绑SteamID", alias={"解绑steam", "解除SteamID", "删除SteamID", "删除绑定"})
-    async def unbind_steam_signin_id(self, event: AstrMessageEvent, target: str = "") -> None:
-        """Only the bot owner or QQ group owner may remove a SteamID binding."""
-        if not await self._is_slash_prefix_allowed_async(event) or not self.enable_binding:
-            event.stop_event()
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event, "SteamID 解绑只能在群聊中使用。")
-            event.stop_event()
-            return
-        access_error = self._get_scum_group_access_error(event)
-        if access_error:
-            yield self._yield_scum_group_access_error(event, access_error)
-            event.stop_event()
-            return
-        if not await self._check_feature_permission_async(
-            event, "stats", "modify", required_sub_admin_permission="stats"
-        ):
-            yield self._yield_plain(event, "当前签到管理权限不足，无法解绑 SteamID。")
-            return
-        result = unbind_steam_id(group_id, target)
-        if result.get("success"):
-            binding = result.get("binding", {}) if isinstance(result.get("binding"), dict) else {}
-            add_operation_log(
-                group_id,
-                self._get_sender_id_from_event(event),
-                "",
-                "解绑SteamID",
-                binding.get("steam_id", ""),
-                binding.get("user_id", ""),
-                f"QQ {binding.get('user_id', '-')} 的 SteamID 绑定已删除",
-            )
-            binding_user_id = binding.get("user_id", "-")
-            yield self._yield_plain(event, self._group_reply_template(
-                group_id, "stats", "unbind_success_message",
-                {"user_id": binding_user_id, "qq": binding_user_id,
-                 "steam_id": binding.get("steam_id", ""), "group_id": group_id},
-                "已解除 QQ {user_id} 的 SteamID 绑定。"))
-        else:
-            unbind_error = str(result.get("message") or "SteamID 解绑失败。")
-            yield self._yield_plain(event, self._group_reply_template(
-                group_id, "stats", "unbind_failure_message",
-                {"user_id": target, "qq": target, "message": unbind_error,
-                 "group_id": group_id},
-                "SteamID 解绑失败：{message}"))
+            bot = getattr(event, "bot", None)
+            if await self._set_group_card_from_game_name(
+                group_id, user_id, game_name, bot=bot
+            ):
+                message += "\n群名片已设置为：" + game_name
+            else:
+                self._queue_group_card_update(group_id, user_id, game_name, bot=bot)
+                message += "\n群名片将在成员状态刷新后重试设置为：" + game_name
+        yield self._yield_plain(event, message.replace(submitted_value, display_id))
         event.stop_event()
 
     @filter.command("签到状态", alias={"我的签到"})
@@ -22835,80 +20514,10 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "当前签到权限不足。")
             return
         user_id = self._get_sender_id_from_event(event)
-        policy = self._get_signin_policy(group_id)
-        database_authoritative = self._signin_database_is_authoritative(policy)
-        binding = get_steam_binding(group_id, user_id=user_id) or {}
-        steam_id = str(binding.get("steam_id", "") or "").strip()
-        if database_authoritative and not steam_id:
-            bind_command = self._get_signin_command_settings(group_id)["bind"]
-            yield self._yield_plain(
-                event,
-                self._signin_database_error_reply(
-                    policy,
-                    {
-                        "code": "steam_id_required",
-                        "message": f"请先使用 /{bind_command} <17位SteamID> 绑定账号，再查看数据库签到状态。",
-                    },
-                    user_id=user_id,
-                    group_id=group_id,
-                    use_custom_message=False,
-                ),
-            )
-            event.stop_event()
-            return
         status = get_signin_status(group_id, user_id)
         monthly = get_monthly_signin_summary(group_id, user_id)
-        database_status = {}
-        if steam_id and database_authoritative:
-            database_status = self._get_steam_database_status(
-                group_id,
-                steam_id,
-                policy,
-            )
-            if database_status.get("success"):
-                status = dict(status)
-                # A bound Steam/database profile uses the selected snapshot
-                # as its status source; basic profiles may retain local
-                # calendar counts when an old snapshot has no sign_log table.
-                status.update(
-                    {
-                        "points": database_status.get("balance", status.get("points", 0)),
-                        "database_balance": database_status.get("balance"),
-                    }
-                )
-                if self._database_status_has_calendar(database_status) or database_authoritative:
-                    status.update(
-                        {
-                            "signed_today": bool(database_status.get("signed_today")),
-                            "database_total_signins": database_status.get("total_signins", 0),
-                            "total_days": database_status.get(
-                                "total_signins", status.get("total_days", 0)
-                            ),
-                            "consecutive_days": database_status.get(
-                                "consecutive_signins", status.get("consecutive_days", 0)
-                            ),
-                        }
-                    )
-                    monthly = self._database_monthly_signin_summary(database_status)
-            elif database_authoritative:
-                yield self._yield_plain(
-                    event,
-                    self._signin_database_error_reply(
-                        policy,
-                        database_status,
-                        user_id=user_id,
-                        steam_id=steam_id,
-                        group_id=group_id,
-                    ),
-                )
-                event.stop_event()
-                return
         signed = "今日已签到" if status["signed_today"] else "今日未签到"
-        balance_line = (
-            f"服务器余额: {status['database_balance']}"
-            if "database_balance" in status
-            else f"当前积分: {status['points']}"
-        )
+        balance_line = f"当前积分: {status['points']}"
         yield self._yield_plain(
             event,
             f"{signed}\n连续签到: {status['consecutive_days']} 天\n"
@@ -22932,53 +20541,8 @@ class MyPlugin(Star):
             return
 
         user_id = self._get_sender_id_from_event(event)
-        policy = self._get_signin_policy(group_id)
-        database_authoritative = self._signin_database_is_authoritative(policy)
-        binding = get_steam_binding(group_id, user_id=user_id) or {}
-        steam_id = str(binding.get("steam_id", "") or "").strip()
-        if database_authoritative and not steam_id:
-            bind_command = self._get_signin_command_settings(group_id)["bind"]
-            yield self._yield_plain(
-                event,
-                self._signin_database_error_reply(
-                    policy,
-                    {
-                        "code": "steam_id_required",
-                        "message": f"请先使用 /{bind_command} <17位SteamID> 绑定账号，再查看数据库签到日历。",
-                    },
-                    user_id=user_id,
-                    group_id=group_id,
-                    use_custom_message=False,
-                ),
-            )
-            event.stop_event()
-            return
 
         monthly = get_monthly_signin_summary(group_id, user_id)
-        if steam_id and database_authoritative:
-            database_status = self._get_steam_database_status(
-                group_id,
-                steam_id,
-                policy,
-            )
-            if database_status.get("success") and (
-                self._database_status_has_calendar(database_status)
-                or database_authoritative
-            ):
-                monthly = self._database_monthly_signin_summary(database_status)
-            elif database_authoritative:
-                yield self._yield_plain(
-                    event,
-                    self._signin_database_error_reply(
-                        policy,
-                        database_status,
-                        user_id=user_id,
-                        steam_id=steam_id,
-                        group_id=group_id,
-                    ),
-                )
-                event.stop_event()
-                return
         days = "、".join(value[-2:] for value in monthly["dates"]) or "暂无"
         today_status = "已签到" if monthly["signed_today"] else "未签到"
         yield self._yield_plain(
@@ -23021,106 +20585,10 @@ class MyPlugin(Star):
             return
         remove_reward = not any(part in {"仅记录", "只删记录", "不退奖励"} for part in parts)
         policy = self._get_signin_policy(group_id)
-        signin_backend = self._signin_backend(policy)
-        database_authoritative = signin_backend == "database"
-        adapter = (
-            self._get_steam_database_reset_adapter(group_id, policy)
-            if database_authoritative
-            else None
-        )
-        direct_reset_client = getattr(
-            getattr(self, "_portal_sync_client", None),
-            "reset_database_signin",
-            None,
-        )
-        if database_authoritative and adapter is None:
-            # Reset uses the same live Linux transaction as sign-in.  A
-            # missing Windows snapshot must not disable the operation when a
-            # valid remote database profile is configured.
-            descriptor = self._signin_database_descriptor(policy)
-            profile_id = str(
-                descriptor.get("id", descriptor.get("profile_id", "")) or ""
-            ).strip()
-            if profile_id and callable(direct_reset_client):
-                adapter = SimpleNamespace(database_profile=profile_id)
-        direct_reset_enabled = bool(
-            database_authoritative
-            and adapter is not None
-            and str(getattr(adapter, "database_profile", "") or "").strip()
-            and callable(direct_reset_client)
-        )
-        if direct_reset_enabled:
-            binding = get_steam_binding(group_id, user_id=str(target_user)) or {}
-            steam_id = str(binding.get("steam_id", "") or "").strip()
-            if not steam_id:
-                result = {
-                    "success": False,
-                    "code": "steam_id_required",
-                    "message": "目标用户尚未绑定 SteamID，无法删除服务器签到记录。",
-                }
-            else:
-                try:
-                    direct_result = await direct_reset_client(
-                        group_id,
-                        str(getattr(adapter, "database_profile", "") or ""),
-                        steam_id=steam_id,
-                        sign_date=sign_date,
-                        remove_reward=remove_reward,
-                        currency_column=str(
-                            policy.get("currency_column", policy.get("database_currency", "amount"))
-                            or "amount"
-                        ),
-                    )
-                except Exception as exc:
-                    logger.exception(
-                        "服务器数据库签到重置调用失败 group=%s profile=%s",
-                        group_id,
-                        getattr(adapter, "database_profile", ""),
-                    )
-                    direct_result = {
-                        "success": False,
-                        "code": str(getattr(exc, "code", "") or "database_mutation_failed"),
-                        "message": "服务器数据库重置失败，请稍后重试。",
-                        "detail": type(exc).__name__,
-                    }
-                if isinstance(direct_result, dict) and direct_result.get("success") is True:
-                    def committed_reset_result(*_args, **_kwargs):
-                        return dict(direct_result)
-
-                    result = reset_signin(
-                        group_id,
-                        str(target_user),
-                        sign_date,
-                        signin_policy=policy,
-                        database_adapter=committed_reset_result,
-                        remove_reward=remove_reward,
-                        backend="database",
-                    )
-                    result["database_direct"] = True
-                else:
-                    result = {
-                        "success": False,
-                        "code": (direct_result or {}).get("code", "database_mutation_failed"),
-                        "message": (direct_result or {}).get(
-                            "message", "服务器数据库重置失败，本次未删除签到记录。"
-                        ),
-                        "database_result": direct_result,
-                    }
-        else:
-            result = reset_signin(
-                group_id,
-                str(target_user),
-                sign_date,
-                signin_policy=policy,
-                database_adapter=adapter,
-                remove_reward=remove_reward,
-                backend=signin_backend,
-            )
+        result = reset_signin(group_id, str(target_user), sign_date, signin_policy=policy,
+                              remove_reward=remove_reward, backend="local")
         if result.get("success"):
-            if self._steam_reward_mode(policy) == "websocket":
-                detail = "仅删除本地签到记录，WebSocket 游戏奖励不会自动回滚"
-            else:
-                detail = "并退回数据库奖励" if remove_reward else "仅删除签到记录，未退回奖励"
+            detail = "已重置群签到记录"
             database_result = (
                 result.get("database_result")
                 if isinstance(result.get("database_result"), dict)
@@ -23234,74 +20702,8 @@ class MyPlugin(Star):
             yield self._yield_plain(event, "当前统计权限不足。")
             return
         user_id = self._get_sender_id_from_event(event)
-        policy = self._get_signin_policy(group_id)
-        database_authoritative = self._signin_database_is_authoritative(policy)
-        binding = get_steam_binding(group_id, user_id=user_id) or {}
-        steam_id = str(binding.get("steam_id", "") or "").strip()
-        if database_authoritative and not steam_id:
-            bind_command = self._get_signin_command_settings(group_id)["bind"]
-            yield self._yield_plain(
-                event,
-                self._signin_database_error_reply(
-                    policy,
-                    {
-                        "code": "steam_id_required",
-                        "message": f"请先使用 /{bind_command} <17位SteamID> 绑定账号，再查看数据库资料。",
-                    },
-                    user_id=user_id,
-                    group_id=group_id,
-                    use_custom_message=False,
-                ),
-            )
-            event.stop_event()
-            return
 
         info = get_user_info(group_id, user_id)
-        database_status = {}
-        if steam_id:
-            database_status = self._get_steam_database_status(
-                group_id,
-                steam_id,
-                policy,
-            )
-            if database_status.get("success"):
-                info = dict(info)
-                player = database_status.get("player")
-                if isinstance(player, dict) and not info.get("user_name"):
-                    info["user_name"] = str(
-                        player.get("user_name")
-                        or player.get("nick_name")
-                        or player.get("name")
-                        or ""
-                    ).strip()
-                info["points"] = database_status.get("balance", info.get("points", 0))
-                info["database_balance"] = database_status.get("balance")
-                if self._database_status_has_calendar(database_status) or database_authoritative:
-                    info["total_signins"] = database_status.get(
-                        "total_signins", info.get("total_signins", 0)
-                    )
-                    info["total_signin_days"] = database_status.get(
-                        "total_signins", info.get("total_signin_days", 0)
-                    )
-                    info["consecutive_days"] = database_status.get(
-                        "consecutive_signins", info.get("consecutive_days", 0)
-                    )
-                    info["last_signin"] = database_status.get(
-                        "last_signin", info.get("last_signin", "")
-                    )
-            elif database_authoritative:
-                yield self._yield_plain(
-                    event,
-                    self._signin_database_error_reply(
-                        policy,
-                        database_status,
-                        user_id=user_id,
-                        steam_id=steam_id,
-                        group_id=group_id,
-                    ),
-                )
-                event.stop_event()
-                return
         if not info.get("user_name"):
             yield self._yield_plain(event,"暂无个人信息，请先签到")
             event.stop_event()
@@ -23310,15 +20712,7 @@ class MyPlugin(Star):
         joined_at = time.strftime("%Y-%m-%d", time.localtime(info["joined_at"])) if info["joined_at"] else "未知"
         
         monthly = get_monthly_signin_summary(group_id, user_id)
-        if database_status.get("success") and (
-            self._database_status_has_calendar(database_status) or database_authoritative
-        ):
-            monthly = self._database_monthly_signin_summary(database_status)
-        balance_label = (
-            f"服务器余额: {info['database_balance']}"
-            if "database_balance" in info
-            else f"积分: {info['points']}"
-        )
+        balance_label = f"当前积分: {info['points']}"
         text = f"""个人信息
 用户名: {info['user_name']}
 {balance_label}
@@ -24519,83 +21913,7 @@ class MyPlugin(Star):
             lines.append("若授予称号仍提示 packetBackend，请检查 NapCat 启动日志的 PacketBackend 状态。")
         yield self._yield_plain(event, "\n".join(lines))
 
-    @filter.command("设置初始化群名称", alias={"设置数据库群名称", "初始化群名称"})
-    async def set_initial_database_group_name_cmd(self, event: AstrMessageEvent) -> None:
-        """Choose the authoritative SCUM name used by Steam bindings."""
 
-        if not await self._is_group_admin_or_owner_async(event):
-            yield self._yield_plain(event, "只有群主或群管理员才能设置初始化群名称。")
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event, "此命令只能在群聊中使用。")
-            return
-        parts = (event.message_str or "").strip().lstrip("/").split(maxsplit=1)
-        name = str(parts[1] if len(parts) > 1 else "").strip()[:255]
-        if not name:
-            name = await self._get_group_display_name(group_id, event)
-        if not name or name == group_id:
-            yield self._yield_plain(event, "无法取得群名称，请在命令后填写名称。")
-            return
-        update_group_feature_config(
-            group_id,
-            "group_config",
-            "database_player_name",
-            name,
-            operator_id=self._get_sender_id_from_event(event),
-        )
-        yield self._yield_plain(event, f"已设置初始化群名称：{name}\n后续绑定 SteamID 时会同步修改服务器数据库玩家名称。")
-
-    @filter.command("批量修改群名称", alias={"批量初始化群名称", "批量修改数据库名称"})
-    async def batch_update_database_group_name_cmd(self, event: AstrMessageEvent) -> None:
-        """Rename all locally bound Steam players in one selected DB profile."""
-
-        if not await self._is_group_admin_or_owner_async(event):
-            yield self._yield_plain(event, "只有群主或群管理员才能批量修改群名称。")
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event, "此命令只能在群聊中使用。")
-            return
-        detail = get_group_feature_detail(group_id, "group_config", self.config)
-        detail = detail if isinstance(detail, dict) else {}
-        target_name = str(detail.get("database_player_name", "") or "").strip()
-        if not target_name:
-            target_name = await self._get_group_display_name(group_id, event)
-        policy = self._get_signin_policy(group_id)
-        descriptor = self._signin_database_descriptor(policy)
-        profile_id = str(descriptor.get("id", descriptor.get("profile_id", "")) or "").strip()
-        client = getattr(self, "_portal_sync_client", None)
-        rename = getattr(client, "rename_database_member", None)
-        if not profile_id or not callable(rename):
-            yield self._yield_plain(event, "当前群未配置可写入的服务器数据库。")
-            return
-        bindings = list_steam_bindings(group_id, limit=500)
-        if not bindings:
-            yield self._yield_plain(event, "当前群没有已绑定 SteamID。")
-            return
-        success = 0
-        failed = 0
-        for binding in bindings:
-            steam_id = str(binding.get("steam_id", "") or "").strip()
-            if not steam_id:
-                continue
-            try:
-                result = await rename(group_id, profile_id, steam_id, target_name)
-            except Exception as exc:
-                result = {"success": False, "message": type(exc).__name__}
-            if isinstance(result, dict) and result.get("success") is True:
-                success += 1
-            else:
-                failed += 1
-        update_group_feature_config(
-            group_id,
-            "group_config",
-            "database_player_name",
-            target_name,
-            operator_id=self._get_sender_id_from_event(event),
-        )
-        yield self._yield_plain(event, f"批量修改服务器数据库玩家名称完成：成功 {success} 条，失败 {failed} 条；名称：{target_name}")
 
     async def _bulk_apply_group_member_names(
         self, group_id: str, *, strip_prefix: str = "", client=None
@@ -25646,11 +22964,7 @@ class MyPlugin(Star):
 /设置过期回复间隔 <秒>
 /网页绑定状态
 /测试网页连接
-/拉取网页群配置
-/生成游戏卡密 [群号] <天数>
-/激活游戏卡密 <卡密>
-/添加游戏授权时间 [群号] <天数>
-/查看游戏授权"""
+/拉取网页群配置"""
         yield self._yield_plain(event,help_text)
 
     @filter.command("网页绑定状态", alias={"网页同步状态", "Linux网页状态"})
@@ -25815,6 +23129,8 @@ class MyPlugin(Star):
             "关键词过滤": self._show_keyword_filter_help,
             "分群管理员": self._show_sub_admin_help,
             "自动回复": self._show_reply_help,
+            "AI回复": self._show_ai_reply_help,
+            "AI 回复": self._show_ai_reply_help,
             "用户专属回复": self._show_player_reply_help,
             "定时消息": self._show_timed_msg_help,
             "文转图": self._show_text_to_image_help,
@@ -26844,91 +24160,6 @@ class MyPlugin(Star):
         async for result in self._handle_answer_verification(event):
             yield result
 
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11000)
-    async def handle_group_steamid_privacy(self, event: AstrMessageEvent) -> None:
-        """Recall group-posted SteamIDs before message archival/other handlers."""
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            return
-        if not self._event_allows_primary_group_bot(event, group_id):
-            event.stop_event()
-            return
-        message = self._get_event_message_text(event)
-        user_id = self._get_sender_id_from_event(event)
-        # Avoid loading sign-in policy/audit state for the bot's own echoed
-        # outbound message. The echo is not a member binding attempt.
-        self_id = self._get_event_self_id(event)
-        if user_id and self_id and user_id == self_id:
-            event.stop_event()
-            return
-        policy = self._get_signin_policy(group_id)
-        from .qqadmin.audit import get_pending_verification
-        pending = get_pending_verification(group_id, user_id) or {}
-        pending_steamid = (
-            bool(pending.get("steamid_stage", False))
-            or str(pending.get("approval_mode", "") or "") == "steamid"
-        )
-        if await self._is_event_from_bot(event, user_id):
-            return
-        # Only an explicit binding command is a group-side binding attempt.
-        # A bare 17-digit value is ordinary chat unless this member is in the
-        # private-only SteamID admission stage; never turn every numeric post
-        # into an unsolicited binding prompt.
-        try:
-            bind_aliases = self._get_signin_command_settings(group_id).get(
-                "bind_aliases", ("绑定SteamID",)
-            )
-        except Exception:
-            bind_aliases = ("绑定SteamID", "绑定steam", "绑定Steam", "绑定steamid")
-        alias_pattern = "|".join(
-            re.escape(str(alias)) for alias in bind_aliases if str(alias).strip()
-        ) or r"绑定(?:\s*(?:steamid|steam))"
-        server_binding_command = self._is_server_binding_command(message)
-        binding_command = bool(
-            not server_binding_command
-            and (
-                re.match(rf"^/?(?:{alias_pattern})(?:\s|$)", message, re.IGNORECASE)
-                or re.match(
-                    r"^/?绑定(?:\s*(?:steam\s*id|steam))(?:\s|$)",
-                    message,
-                    re.IGNORECASE,
-                )
-            )
-        )
-        if not binding_command:
-            return
-        submitted_steam_id = re.search(r"(?<!\d)\d{17}(?!\d)", message)
-        message_id = self._get_event_message_id(event)
-        if message_id is not None and bool(policy.get("recall_group_steam_binding_message", True)):
-            recalled = await self._delete_msg(
-                message_id,
-                context=self.context,
-                group_id=group_id,
-                bot=self._get_event_action_client(event, group_id),
-            )
-            if not recalled:
-                logger.warning(
-                    "群内 SteamID 绑定命令撤回失败 group=%s user=%s message_id=%s",
-                    group_id,
-                    user_id,
-                    message_id,
-                )
-        # Always try the private prompt first, including when the group
-        # binding switch is disabled and there is no pending audit record.
-        # The helper never exposes a SteamID instruction or value in group
-        # chat when private delivery is unavailable.
-        await self._prompt_steamid_submission(
-            event,
-            group_id,
-            user_id,
-            steam_id=submitted_steam_id.group(0) if submitted_steam_id else "",
-        )
-        logger.info(
-            "已在高优先级处理群内 SteamID 并撤回 group=%s user=%s",
-            group_id,
-            user_id,
-        )
-        event.stop_event()
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11900)
     async def handle_direct_verification(self, event: AstrMessageEvent) -> None:
@@ -26936,7 +24167,6 @@ class MyPlugin(Star):
                                      remove_pending_request, remove_challenge,
                                      get_max_verify_attempts, increment_pending_attempts,
                                      get_group_data, get_verification_timeout,
-                                     mark_pending_steamid_warning,
                                      is_verification_expired,
                                      normalize_verification_answer,
                                      restore_pending_challenge,
@@ -26969,7 +24199,7 @@ class MyPlugin(Star):
             return
         
         # 跳过命令格式的消息（让专门的命令处理器处理）
-        if self._is_command_message(event):
+        if self._is_command_message(event) or _STEAM_BIND_COMMAND.fullmatch(message_str):
             return
         
         # 如果消息包含"帮助"、"菜单"、"专属回复"等关键词，跳过（让命令处理器处理）
@@ -27162,8 +24392,10 @@ class MyPlugin(Star):
         
         logger.debug(f"检测到待验证用户 {user_id} 发送消息: {message_str}")
         
-        # 从 pending 中获取实际的 approval_mode（与入群时一致）
+        # A second event may have changed the pending stage during processing.
         approval_mode = pending.get("approval_mode", "direct")
+        if approval_mode == "steamid" or pending.get("steamid_stage"):
+            return
         max_attempts = get_max_verify_attempts(group_id)
         if approval_mode in {"math", "id"} and restore_pending_challenge(group_id, pending):
             logger.warning(
@@ -27181,141 +24413,7 @@ class MyPlugin(Star):
         }.get(str(approval_mode or "").strip().lower(), "入群验证")
         
         # 处理不同验证模式
-        steamid_failure_message = ""
-        steamid_failure_code = ""
-        game_player_name = ""
-        if approval_mode == "steamid":
-            if not re.fullmatch(r"[0-9]{17}", answer):
-                is_correct = False
-                correct_code = ""
-                steamid_failure_code = "invalid_steam_id"
-                steamid_failure_message = self._steamid_failure_message(
-                    {"code": steamid_failure_code}, answer
-                )
-                add_operation_log(
-                    group_id,
-                    "system",
-                    "自动系统",
-                    "验证失败",
-                    user_id,
-                    str(pending.get("user_name", "") or user_id).strip()[:80],
-                    f"{verification_mode_label}格式无效，保留验证记录",
-                )
-                # A malformed value is a correctable input error, not a failed
-                # human check. Keep the SteamID stage active and warn once.
-                if mark_pending_steamid_warning(group_id, user_id, "format"):
-                    await self._send_group_msg(
-                        group_id,
-                        steamid_failure_message + "请重新私聊发送，不要在群里公开 SteamID。",
-                        context=self.context,
-                        bot=getattr(event, "bot", None),
-                    )
-                event.stop_event()
-                return
-            else:
-                # Reuse the same Windows-authoritative FTP snapshot path used
-                # by sign-in and database rewards.
-                validation = await self._validate_group_steam_id(group_id, answer)
-                is_correct = validation.get("success") is True
-                correct_code = ""
-                if is_correct:
-                    game_player_name = self._steam_player_name_from_validation(validation)
-                    binding_result = bind_steam_id(
-                        group_id,
-                        user_id,
-                        answer,
-                        game_player_name or str(pending.get("user_name", "") or user_id),
-                        database_validator=lambda _steam_id: dict(validation),
-                        source="admission",
-                    )
-                    is_correct = binding_result.get("success") is True
-                    if not is_correct:
-                        validation = binding_result
-                if not is_correct:
-                    steamid_failure_code = str(
-                        validation.get("code", "") or ""
-                    ).strip().lower()
-                    steamid_failure_message = self._steamid_failure_message(
-                        validation, answer
-                    )
-
-            if not is_correct:
-                add_operation_log(
-                    group_id,
-                    "system",
-                    "自动系统",
-                    "验证失败",
-                    user_id,
-                    str(pending.get("user_name", "") or user_id).strip()[:80],
-                    f"SteamID验证失败：{steamid_failure_code or 'unknown'}；准备备用验证",
-                )
-                if steamid_failure_code in {"steam_in_use", "user_already_bound"}:
-                    await self._send_group_msg(
-                        group_id,
-                        self._steamid_failure_message(validation, answer),
-                        context=self.context,
-                        bot=getattr(event, "bot", None),
-                    )
-                    event.stop_event()
-                    return
-                fallback = self._switch_steamid_to_random_fallback(
-                    group_id, user_id, reason=steamid_failure_code, allowed_modes=("math", "id")
-                )
-                if fallback.get("success"):
-                    fallback["failure_message"] = steamid_failure_message
-                    fallback_mode = str(fallback.get("approval_mode", "") or "")
-                    if fallback_mode not in {"math", "id"}:
-                        logger.error(
-                            "SteamID 验证返回非法备用模式 group=%s user=%s mode=%s",
-                            group_id,
-                            user_id,
-                            fallback_mode or "<empty>",
-                        )
-                        await self._send_group_msg(
-                            group_id,
-                            steamid_failure_message
-                            + "\n备用数学/ID 人机验证创建失败，请稍后重试。",
-                            context=self.context,
-                            bot=getattr(event, "bot", None),
-                        )
-                    else:
-                        from .qqadmin.audit import get_verification_timeout
-
-                        fallback_msg_id = await self._send_group_msg_with_id(
-                            group_id,
-                            self._steamid_fallback_prompt(
-                                fallback,
-                                timeout=get_verification_timeout(group_id),
-                            ),
-                            context=self.context,
-                            bot=getattr(event, "bot", None),
-                            console_force_output=True,
-                        )
-                        if fallback_msg_id:
-                            self._remember_verification_message(
-                                group_id, user_id, fallback_msg_id, bot=getattr(event, "bot", None)
-                            )
-                        logger.info(
-                            "SteamID 验证未通过，已切换备用真人验证 group=%s user=%s mode=%s code=%s",
-                            group_id,
-                            user_id,
-                            fallback_mode,
-                            steamid_failure_code,
-                        )
-                else:
-                    await self._send_group_msg(
-                        group_id,
-                        steamid_failure_message
-                        + "\n备用数学/ID 人机验证创建失败，请联系管理员处理。",
-                        context=self.context,
-                        bot=getattr(event, "bot", None),
-                    )
-                # The SteamID attempt has now been converted into a new
-                # challenge. Prevent lower-priority handlers from consuming
-                # the same message and leaving the fallback challenge idle.
-                event.stop_event()
-                return
-        elif approval_mode == "math":
+        if approval_mode == "math":
             challenge_id = pending.get("challenge_id", "")
             is_correct, should_reject = verify_answer(
                 group_id, challenge_id, answer, max_attempts=max_attempts
@@ -27344,12 +24442,6 @@ class MyPlugin(Star):
             logger.debug(f"验证码比对(默认): 用户输入='{answer}', approval_code='{correct_code}', 结果={is_correct}")
         
         if is_correct:
-            # A standalone math/ID challenge is a complete admission flow.
-            # SteamID admission has its own explicit stage above, and a failed
-            # SteamID lookup marks the fallback with ``steamid_fallback``.
-            # Do not force a database-backed group configured for math/ID into
-            # a second SteamID step: that left the pending row alive until the
-            # timeout even after the human verification was answered correctly.
             approve_join_request(group_id, user_id, "system", "验证通过")
             # Keep the admission state explicit even when an older audit
             # implementation only changed the status instead of removing the
@@ -27373,26 +24465,6 @@ class MyPlugin(Star):
             # 验证成功后延迟撤回验证消息（等待撤回功能设置的时间）
             self._schedule_verification_recall(group_id, user_id, context=self.context)
 
-            if (
-                approval_mode == "steamid"
-                and game_player_name
-                and self._steam_name_as_group_card_enabled(group_id)
-            ):
-                if not await self._set_group_card_from_game_name(
-                    group_id, user_id, game_player_name
-                ):
-                    self._queue_group_card_update(
-                        group_id,
-                        user_id,
-                        game_player_name,
-                        bot=getattr(event, "bot", None),
-                    )
-                    logger.warning(
-                        "SteamID 已验证但 QQ 群名片设置失败 group=%s user=%s",
-                        group_id,
-                        user_id,
-                    )
-
             from astrbot.core.message.components import At, Plain
             from .qqadmin.welcome import (
                 format_welcome_message,
@@ -27403,7 +24475,7 @@ class MyPlugin(Star):
                 group_id,
                 user_id,
                 event=event,
-                fallback=game_player_name or pending.get("user_name", ""),
+                fallback=pending.get("user_name", ""),
             )
             welcome_enabled = bool(self.qqadmin_enable_welcome or is_welcome_enabled(group_id))
             if welcome_enabled:
@@ -27417,21 +24489,6 @@ class MyPlugin(Star):
                     )
             else:
                 success_msg = f"验证成功！欢迎 {display_name} 加入本群！"
-            if approval_mode == "steamid":
-                success_msg = self._group_reply_template(
-                    group_id,
-                    "audit",
-                    "steamid_success_message",
-                    {
-                        "user_name": display_name,
-                        "name": display_name,
-                        "user_id": user_id,
-                        "qq": user_id,
-                        "steam_id": answer,
-                        "group_id": group_id,
-                    },
-                    "SteamID 验证成功，欢迎 {user_name} 加入本群！",
-                )
             # 使用一次直接 call_action 发送，避免验证成功提示和欢迎语
             # 各发一条；Plain 前的空格保证艾特后文字不会粘连。
             success_chain = [At(qq=int(user_id)), Plain(" " + success_msg)]
@@ -27749,9 +24806,7 @@ class MyPlugin(Star):
                 elapsed_time = int(time.time()) - requested_at
                 remaining_time = max(0, timeout - elapsed_time)
                 
-                if approval_mode == "steamid":
-                    hint = steamid_failure_message or "请发送服务器数据库中存在的 17 位 SteamID64。"
-                elif approval_mode == "math":
+                if approval_mode == "math":
                     # Keep the active expression in the retry response.  The
                     # answer is deliberately not exposed; only the question
                     # stored with this user's challenge is shown again.
@@ -27909,111 +24964,42 @@ class MyPlugin(Star):
         # here so the group privacy handler remains the sole group path.
         if self._is_group_event(event):
             return
+        if message.strip() and message.split(maxsplit=1)[0] == "/兑换礼品卡":
+            await self._send_plain(event, await self._redeem_rcon_card(event, message))
+            event.stop_event()
+            return
+        binding = self._steam_binding_match(event, message, private=True)
+        if binding:
+            submitted = (binding.group(1) or "").strip()
+            if re.fullmatch(r"[0-9]{17}", submitted):
+                from .qqadmin.audit import (
+                    get_pending_steamid_request_by_user_all_groups,
+                )
+
+                pending_group, _ = get_pending_steamid_request_by_user_all_groups(
+                    self._get_sender_id_from_event(event)
+                )
+                if pending_group:
+                    submitted = f"{pending_group} {submitted}"
+            async for result in self._bind_steam_id_for_event(event, submitted):
+                # Newer adapters expect a MessageChain on direct sends.
+                chain = getattr(result, "chain", None)
+                if chain:
+                    from astrbot.core.message.message_event_result import MessageChain
+
+                    await event.send(MessageChain(chain=list(chain)))
+                elif result is not None and chain is None:
+                    await event.send(result)
+            event.stop_event()
+            return
         if not message:
             return
-        logger.info(
-            "SteamID 私聊兼容入口已接收消息 type=%s user=%s command=%s",
-            str(getattr(getattr(event, "get_message_type", lambda: None)(), "value", "") or "private"),
-            self._get_sender_id_from_event(event) or "-",
-            message.split(maxsplit=1)[0][:40],
-        )
-        # A few adapters expose the complete command only in raw_message while
-        # message_str contains the command name without its arguments. Read
-        # both shapes before deciding that the command is empty.
-        binding_payload = ""
-        binding_command_seen = False
-        binding_candidates = [message]
-        raw_message = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        if isinstance(raw_message, dict):
-            binding_candidates.extend(
-                value
-                for value in (raw_message.get("raw_message"), raw_message.get("message"))
-                if isinstance(value, str)
-            )
-            segment_text = self._moderation_segments_to_text(raw_message.get("message"))
-            if segment_text:
-                binding_candidates.append(segment_text)
-        elif isinstance(raw_message, str):
-            binding_candidates.append(raw_message)
-        else:
-            for attr in ("raw_message", "message"):
-                value = getattr(raw_message, attr, None)
-                if isinstance(value, str):
-                    binding_candidates.append(value)
-                else:
-                    segment_text = self._moderation_segments_to_text(value)
-                    if segment_text:
-                        binding_candidates.append(segment_text)
-        for candidate in binding_candidates:
-            candidate = str(candidate or "").strip()
-            if not candidate:
-                continue
-            match = re.search(
-                r"/\s*绑定\s*(?:steam\s*id|steam|id)?\s+(.+)$",
-                candidate,
-                re.IGNORECASE,
-            )
-            if match:
-                binding_command_seen = True
-                binding_payload = match.group(1).strip()
-                break
-            if re.fullmatch(r"/\s*绑定\s*(?:steam\s*id|steam|id)?", candidate, re.IGNORECASE):
-                binding_command_seen = True
-        if binding_command_seen:
-                user_id = self._get_sender_id_from_event(event)
-                from .qqadmin.audit import get_pending_steamid_request_by_user_all_groups
-
-                submitted = binding_payload
-                # A single SteamID after the private prompt uses the one
-                # pending admission group; explicit group + SteamID remains
-                # supported for ordinary private binding.
-                if re.fullmatch(r"[0-9]{17}", submitted):
-                    pending_group, pending_request = (
-                        get_pending_steamid_request_by_user_all_groups(user_id)
-                    )
-                    if pending_group and isinstance(pending_request, dict):
-                        submitted = f"{pending_group} {submitted}"
-                    else:
-                        await self._send_plain(
-                            event,
-                            "请私聊发送：/绑定SteamID <群号> <17位SteamID64>。\n"
-                            "例如：/绑定SteamID 1102579807 76561198000000000",
-                        )
-                        event.stop_event()
-                        return
-                if not submitted:
-                    await self._send_plain(
-                        event,
-                        "请私聊发送：/绑定SteamID <群号> <17位SteamID64>。\n"
-                        "例如：/绑定SteamID 1102579807 76561198000000000",
-                    )
-                    event.stop_event()
-                    return
-                logger.info(
-                    "私聊 SteamID 绑定兜底入口 group_arg=%s user=%s",
-                    submitted.split(maxsplit=1)[0] if submitted else "-",
-                    user_id,
-                )
-                async for result in self._bind_steam_id_for_event(event, submitted):
-                    if result is not None:
-                        # ``_bind_steam_id_for_event`` yields a framework
-                        # MessageEventResult.  Direct ``event.send`` expects
-                        # a MessageChain on newer AstrBot versions, so unwrap
-                        # the result before sending the private reply.
-                        chain = getattr(result, "chain", None)
-                        if chain is not None:
-                            from astrbot.core.message.message_event_result import MessageChain
-
-                            if chain:
-                                await event.send(MessageChain(chain=list(chain)))
-                        else:
-                            await event.send(result)
-                event.stop_event()
-                return
         user_id = self._get_sender_id_from_event(event)
         from .qqadmin.audit import (
             get_pending_steamid_request_by_user_all_groups,
+            get_pending_verification,
             approve_join_request,
+            is_verification_expired,
             mark_pending_steamid_warning,
         )
 
@@ -28053,7 +25039,25 @@ class MyPlugin(Star):
             return
 
         steam_id = match.group(0)
+        if not self._rcon(group_id).enabled:
+            await self._send_plain(event, "本群 RCON 通联尚未启用，请联系群管理员后重试。")
+            event.stop_event()
+            return
+        # A new join can replace this request while the player lookup is in flight.
+        request_fields = (
+            "flag", "approval_code", "requested_at", "steamid_requested_at", "approval_mode", "steamid_stage"
+        )
+        original = tuple(pending.get(key) for key in request_fields)
         validation = await self._validate_group_steam_id(group_id, steam_id)
+        current = get_pending_verification(group_id, user_id)
+        if (
+            not current
+            or tuple(current.get(key) for key in request_fields) != original
+            or is_verification_expired(group_id, user_id)
+        ):
+            await self._send_plain(event, "本次入群验证已结束，请联系群管理员。")
+            event.stop_event()
+            return
         game_name = self._steam_player_name_from_validation(validation)
         if validation.get("success") is True:
             binding = bind_steam_id(
@@ -28083,7 +25087,7 @@ class MyPlugin(Star):
                     group_id,
                     user_id,
                     "system",
-                    "SteamID 私聊数据库验证通过",
+                    "SteamID 私聊 RCON 验证通过",
                 )
                 card_enabled = self._steam_name_as_group_card_enabled(group_id)
                 if game_name and card_enabled:
@@ -28098,7 +25102,7 @@ class MyPlugin(Star):
                         )
                 await self._send_plain(
                     event,
-                    f"SteamID 数据库验证成功，已完成入群验证。"
+                    f"已在本服查到该 SteamID，入群验证通过。"
                     f"{('群名片已设置为：' + game_name) if game_name and card_enabled else ''}",
                 )
                 display_name = await self._get_welcome_display_name(
@@ -28134,7 +25138,7 @@ class MyPlugin(Star):
                 )
                 self._update_invite_status_if_enabled(group_id, user_id, "joined")
                 logger.info(
-                    "私聊 SteamID 数据库验证成功 group=%s user=%s game_name=%s",
+                    "私聊 SteamID 通过 RCON 验证 group=%s user=%s game_name=%s",
                     group_id,
                     user_id,
                     game_name or "-",
@@ -28160,65 +25164,14 @@ class MyPlugin(Star):
                 )
             await self._send_plain(event, message)
             logger.info(
-                "私聊 SteamID 绑定冲突，未切换人机验证 group=%s user=%s reason=%s",
+                "私聊 SteamID 绑定冲突 group=%s user=%s reason=%s",
                 group_id,
                 user_id,
                 reason,
             )
             event.stop_event()
             return
-        # A correctly shaped but unknown SteamID gets one explicit private
-        # explanation.  Repeated retries must not create duplicate fallback
-        # challenges or flood the group with identical notices.
-        if not mark_pending_steamid_warning(group_id, user_id, "not_found"):
-            return
-        fallback = self._switch_steamid_to_random_fallback(
-            group_id,
-            user_id,
-            reason=reason or "not_found",
-            allowed_modes=("math", "id"),
-        )
-        if fallback.get("success") and str(fallback.get("approval_mode", "")) in {"math", "id"}:
-            fallback["failure_message"] = self._steamid_failure_message(validation, steam_id)
-            from .qqadmin.audit import get_verification_timeout
-            fallback_msg_id = await self._send_group_msg_with_id(
-                group_id,
-                self._steamid_fallback_prompt(
-                    fallback,
-                    timeout=get_verification_timeout(group_id),
-                ),
-                context=self.context,
-                bot=getattr(event, "bot", None),
-                console_force_output=True,
-            )
-            if fallback_msg_id:
-                self._remember_verification_message(
-                    group_id, user_id, fallback_msg_id, bot=getattr(event, "bot", None)
-                )
-            await self._send_plain(
-                event,
-                self._steamid_failure_message(validation, steam_id)
-                + "\n已切换为群内数学/ID 人机验证，请回到群里完成验证。",
-            )
-            logger.info(
-                "私聊 SteamID 未确认，已切换人机验证 group=%s user=%s mode=%s reason=%s",
-                group_id,
-                user_id,
-                fallback.get("approval_mode"),
-                reason,
-            )
-        else:
-            await self._send_plain(
-                event,
-                self._steamid_failure_message(validation, steam_id)
-                + "\n备用数学/ID 人机验证创建失败，请联系管理员处理。",
-            )
-            logger.error(
-                "私聊 SteamID 备用人机验证创建失败 group=%s user=%s reason=%s",
-                group_id,
-                user_id,
-                reason,
-            )
+        await self._send_plain(event, self._steamid_failure_message(validation))
         event.stop_event()
 
     # ==================== 撤回系统命令 ====================
@@ -29152,9 +26105,8 @@ class MyPlugin(Star):
 
         # ========== 授权到期提醒（全局配置） ==========
         if self.enable_auth and self.enable_auth_expire_reminder:
-            at_owner_str = "艾特群主"if self.auth_expire_reminder_at_owner else "不艾特"
             interval_min = self.auth_expire_reminder_check_interval // 60
-            result_parts.append(f"到期提醒:  | 提前 {self.auth_expire_reminder_hours}h | {at_owner_str} | 每 {interval_min}分钟检查")
+            result_parts.append(f"到期提醒: 私聊激活人 | 提前 {self.auth_expire_reminder_hours}h | 每 {interval_min}分钟检查")
         else:
             result_parts.append(f"到期提醒: ")
         # 自动删除过期授权
@@ -29567,35 +26519,6 @@ class MyPlugin(Star):
             "/设置抽奖成功文案 内容｜/设置抽奖未中奖文案 内容",
         )
 
-    async def _show_game_commands_help(self, event: AstrMessageEvent) -> None:
-        group_id = self._get_group_id_from_event(event)
-        if not group_id:
-            yield self._yield_plain(event, "游戏指令只能在群聊中使用。")
-            return
-        detail = get_group_feature_detail(group_id, "game_commands", self.config)
-        commands = normalize_game_commands(detail.get("commands", []) if isinstance(detail, dict) else [])
-        lines = [
-            f"游戏指令｜{'开启' if detail.get('enabled') else '关闭'}",
-            "所有指令只使用当前发言人的本群 SteamID，不接受手动填写其他玩家 ID。",
-            "支持完整 SCUM 代码；同一模板中的多段代码可用逗号或 | 分隔，执行时逐条发送。",
-            "代码含 location 时自动在其后放入绑定 ID；没有 location 时自动追加绑定 ID。",
-        ]
-        if commands:
-            lines.append("可用指令：")
-            for item in commands:
-                lines.extend(
-                    [
-                        f"  二级：#{item['trigger']}",
-                        f"    名称：{item['name']}｜权限：{item['permission']}",
-                        f"    模板：{item['template']}",
-                    ]
-                )
-        else:
-            lines.append("当前群尚未配置游戏指令，请在网页的“游戏指令”中添加模板。")
-        bind_command = self._get_signin_command_settings(group_id)["bind"]
-        lines.append(f"使用前：/{bind_command} <17位SteamID>")
-        lines.append("管理员：/重置游戏配置 恢复默认模板，不会删除绑定或服务器配置。")
-        yield self._yield_plain(event, "\n".join(lines))
 
     async def _show_mute_help(self, event: AstrMessageEvent) -> None:
         ok, group_id, err = await self._check_admin_group(
@@ -29679,7 +26602,7 @@ class MyPlugin(Star):
         approval_mode = get_audit_approval_mode(group_id)
         timeout = get_verification_timeout(group_id)
 
-        mode_names = {"direct": "直接审批", "code": "群内验证码", "math": "算数验证", "id": "ID验证", "steamid": "SteamID查库"}
+        mode_names = {"direct": "直接审批", "code": "群内验证码", "math": "算数验证", "id": "ID验证", "steamid": "SteamID 私聊验证"}
         runtime_reason = self._group_runtime_gate_reason(group_id)
         runtime_text = {
             "ready": "可执行",
@@ -29714,8 +26637,7 @@ class MyPlugin(Star):
             f"统计与签到｜{'开' if enabled else '关'}｜基础奖励 {rewards['base_reward']}分",
             "玩家指令：",
             f"  /{commands['signin']}：执行签到",
-            f"  /{commands['bind']} 17位SteamID：绑定游戏账号",
-            f"  /{commands['unbind']} QQ号或SteamID：解绑（管理员/群主）",
+            f"  /{commands['bind']}：查看 SteamID 绑定状态或用法",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看签到数据",
             "独立方案 / 多签到方案：",
         ]
@@ -29805,9 +26727,8 @@ class MyPlugin(Star):
             f"签到｜今日{today}｜连签 {status.get('consecutive_days', 0)}天｜{status.get('points', 0)}积分",
             "玩家指令：",
             f"  /{commands['signin']}：执行签到",
+            f"  /{commands['bind']}：查看 SteamID 绑定状态或用法",
             f"  /{commands['status']}、/{commands['calendar']}、/{commands['ranking']}：查看数据",
-            f"  /{commands['bind']} 17位SteamID：绑定账号",
-            f"  /{commands['unbind']} QQ号或SteamID：管理员解绑",
         ]
         if profile_lines:
             lines.append("多签到方案：")
@@ -30179,16 +27100,8 @@ class MyPlugin(Star):
                 and not is_owner
                 and not is_whitelist_group
                 and not self._is_entertainment_control_command(message)
+                and (message.startswith("/") or not _STEAM_BIND_COMMAND.fullmatch(message))
             ):
-                if bool(getattr(event, "is_at_or_wake_command", False)) and (
-                    self._match_scum_dynamic_command(event, message.lstrip("/"))
-                    is not None
-                ):
-                    yield self._yield_plain(
-                        event,
-                        "本群未启用斜杠命令，SCUM 查询指令暂不可用；请在分群设置中允许斜杠前缀后重试。",
-                    )
-                    event.stop_event()
                 return
 
         # ==================== 步骤1: 命令预处理 ====================
@@ -30211,84 +27124,78 @@ class MyPlugin(Star):
             event.stop_event()
             return
 
+        bunker_images = []
+        try:
+            from astrbot.core.message.components import Image, Plain
+            bunker_components = event.get_messages()
+            bunker_images = [component for component in bunker_components if isinstance(component, Image)]
+            if bunker_images:
+                bunker_plain = "".join(component.text for component in bunker_components if isinstance(component, Plain)).strip().lstrip("/")
+                if bunker_plain.split(maxsplit=1) and bunker_plain.split(maxsplit=1)[0] in {"地堡计算", "地堡计算器"}:
+                    cmd = bunker_plain
+        except Exception:
+            pass
+        bunker_parts = cmd.split(maxsplit=1)
+        calculator = getattr(self, "_bunker_calculator_chat", None)
+        bunker_scope = (
+            self._get_event_platform_id(event), self._get_event_self_id(event),
+            group_id, self._get_sender_id_from_event(event),
+        )
+        bunker_requested = bool(bunker_parts and bunker_parts[0] in {"地堡计算", "地堡计算器"})
+        if bunker_requested or calculator is not None and (calculator.accepts(bunker_scope, cmd) or bunker_images and calculator.pending(bunker_scope)):
+            from .qqadmin.audit import get_pending_verification
+            if get_pending_verification(group_id, bunker_scope[3]):
+                if calculator is not None:
+                    calculator.clear(bunker_scope)
+                if bunker_requested:
+                    yield self._yield_plain(event, "请先完成入群验证，再使用地堡计算。")
+                    event.stop_event()
+                return
+            if not self._claim_group_event_action(event, "bunker_calculator", cmd):
+                event.stop_event()
+                return
+            settings = get_group_feature_detail(group_id, "bunker_calculator", self.config)
+            if not settings.get("enabled", True):
+                if calculator is not None:
+                    calculator.clear(bunker_scope)
+                active = getattr(self, "_bunker_vision_tasks", {}).pop(bunker_scope, None)
+                if active is not None:
+                    active.cancel()
+                if bunker_requested:
+                    yield self._yield_plain(event, "本群地堡计算器已关闭。")
+                    event.stop_event()
+                    return
+            else:
+                if calculator is None:
+                    from .bunker_calculator import BunkerCalculatorChat
+                    calculator = BunkerCalculatorChat()
+                    self._bunker_calculator_chat = calculator
+                if bunker_images:
+                    if not calculator.pending(bunker_scope):
+                        calculator.handle(bunker_scope, "地堡计算")
+                    answer = self._start_bunker_image(event, bunker_scope, bunker_images, settings)
+                else:
+                    answer = calculator.handle(bunker_scope, cmd)
+                    if bunker_requested or cmd in {"重来", "重新计算"} or not calculator.pending(bunker_scope):
+                        active = getattr(self, "_bunker_vision_tasks", {}).pop(bunker_scope, None)
+                        if active is not None:
+                            active.cancel()
+                if answer is not None:
+                    yield self._yield_plain(event, answer)
+                    event.stop_event()
+                    return
+
         # ==================== 步骤1.5: SCUM 动态命令 ====================
         # 查询命令名称可由 Linux 网页按分群修改。装饰器命令只能在
         # 插件加载时注册固定字符串，因此必须在这里按当前配置路由。
         # SCUM commands are intentionally usable without a slash.  The matcher
         # compares the first token against the configured command names, so
         # ordinary messages still fall through to replies/other handlers.
-        scum_route = self._match_scum_dynamic_command(event, cmd)
-        if scum_route is not None:
-            route_kind, route_argument = scum_route
-            try:
-                if route_kind == "disabled":
-                    yield self._yield_plain(
-                        event,
-                        f"本群已将该 SCUM 指令停用，请使用 /{route_argument}。"
-                        "旧指令不会再执行，避免重复查询。",
-                    )
-                elif route_kind == "feature_disabled":
-                    yield self._yield_plain(
-                        event,
-                        "本群 SCUM 查询功能已停用，请在 Linux 网页分群设置中启用后再试。",
-                    )
-                elif route_kind == "online_disabled":
-                    yield self._yield_plain(
-                        event,
-                        "本群在线查询已关闭，请在分群 SCUM 设置中开启。",
-                    )
-                elif route_kind == "keyword_restricted":
-                    yield self._yield_plain(
-                        event,
-                        "本群只允许绑定服务器ID并查询在线状态；关键词搜索仅机器人主人或白名单群可用。",
-                    )
-                elif route_kind == "keyword_missing_separator":
-                    yield self._yield_plain(
-                        event,
-                        f"关键词查询请在指令和关键词之间添加空格，例如：/{route_argument} 855。",
-                    )
-                elif route_kind == "online":
-                    async for result in self._query_online(event):
-                        yield result
-                else:
-                    async for result in self._query_keyword(event, route_argument):
-                        yield result
-            finally:
-                # Dynamic SCUM commands are handled before AstrBot's static
-                # decorators.  Always terminate propagation, including when
-                # an injected/provider query raises unexpectedly.
-                event.stop_event()
-            return
-
         # ==================== 步骤1.6: 签到动态命令 ====================
-        signin_route = (
-            self._match_signin_dynamic_command(event, cmd)
-            if message.startswith("/")
-            else None
-        )
+        signin_route = self._signin_message_route(event, message)
         if signin_route is not None:
-            route_kind, route_target, route_argument = signin_route
-            try:
-                if route_kind == "disabled_signin":
-                    yield self._yield_plain(
-                        event,
-                        f"本群已将该签到指令停用，请使用 /{route_target}。",
-                    )
-                elif route_kind == "disabled_bind":
-                    yield self._yield_plain(
-                        event,
-                        f"本群已将该 SteamID 绑定指令停用，请使用 /{route_target}。",
-                    )
-                elif route_kind == "bind":
-                    async for result in self._bind_steam_id_for_event(
-                        event, route_argument
-                    ):
-                        yield result
-                else:
-                    async for result in self.do_signin(event, route_target):
-                        yield result
-            finally:
-                event.stop_event()
+            async for result in self._dispatch_signin_route(event, signin_route):
+                yield result
             return
 
         # Entertainment commands are event handlers rather than static
@@ -32600,6 +29507,9 @@ class MyPlugin(Star):
             return
         
         approval_mode = pending.get("approval_mode", "")
+        if approval_mode == "steamid" or pending.get("steamid_stage"):
+            yield self._yield_plain(event, "请私聊机器人，直接发送 17 位 SteamID64 完成入群验证。")
+            return
         max_attempts = get_max_verify_attempts(group_id)
         timeout = get_verification_timeout(group_id)
         attempts = pending.get("attempts", 0)
@@ -32721,7 +29631,7 @@ class MyPlugin(Star):
             user_id = req.get('user_id', '')
             user_name = req.get('user_name', '') or '未知'
             approval_mode = req.get('approval_mode', 'direct')
-            mode_name = {'direct': '直接审批', 'code': '群内验证码', 'math': '算数验证', 'id': 'ID验证', 'steamid': 'SteamID查库'}.get(approval_mode, approval_mode)
+            mode_name = {'direct': '直接审批', 'code': '群内验证码', 'math': '算数验证', 'id': 'ID验证', 'steamid': 'SteamID 私聊验证'}.get(approval_mode, approval_mode)
             verification_question = req.get('verification_question', '')
             approval_code = req.get('approval_code', '')
             
@@ -32807,8 +29717,8 @@ class MyPlugin(Star):
             yield err
             return
 
-        set_verification_settings(group_id, "verification_enabled", True)
-        yield self._yield_plain(event,"✅️ 已开启入群验证功能\n 可用验证类型: math(算数验证)、id(ID验证)、steamid(SteamID查库)")
+        set_feature_enabled(group_id, "audit_enabled", True, self.config)
+        yield self._yield_plain(event,"✅️ 已开启入群验证功能\n 可用验证类型: math(算数验证)、id(ID验证)、steamid(SteamID 私聊验证)")
 
     async def _handle_disable_verification(self, event: AstrMessageEvent) -> None:
         ok, group_id, err = await self._check_admin_group(event)
@@ -32816,7 +29726,7 @@ class MyPlugin(Star):
             yield err
             return
 
-        set_verification_settings(group_id, "verification_enabled", False)
+        set_feature_enabled(group_id, "audit_enabled", False, self.config)
         yield self._yield_plain(event,"❌️ 已关闭入群验证功能")
 
     async def _handle_set_verification_type(self, event: AstrMessageEvent) -> None:
@@ -32833,11 +29743,14 @@ class MyPlugin(Star):
 
         vtype = parts[1].lower()
         if vtype not in ["math", "id", "steamid"]:
-            yield self._yield_plain(event,"验证类型只能是: math(算数验证)、id(ID验证) 或 steamid(SteamID查库)")
+            yield self._yield_plain(event,"验证类型只能是: math(算数验证)、id(ID验证) 或 steamid(SteamID 私聊验证)")
             return
 
-        set_verification_settings(group_id, "verification_type", vtype)
-        type_name = {"math": "算数验证", "id": "ID验证", "steamid": "SteamID查库"}[vtype]
+        if vtype == "steamid" and not self._rcon(group_id).enabled:
+            yield self._yield_plain(event, "请先在「SCUM → RCON 通联」启用本群服务器连接。")
+            return
+        set_verification_settings(group_id, "approval_mode", vtype)
+        type_name = {"math": "算数验证", "id": "ID验证", "steamid": "SteamID 私聊验证"}[vtype]
         yield self._yield_plain(event,f"已设置验证类型为: {type_name}")
 
     async def _handle_set_approval_mode(self, event: AstrMessageEvent) -> None:
@@ -32857,6 +29770,9 @@ class MyPlugin(Star):
 
         # 有参数，设置审批模式
         mode = parts[1].lower()
+        if mode == "steamid" and not self._rcon(group_id).enabled:
+            yield self._yield_plain(event, "请先在「SCUM → RCON 通联」启用本群服务器连接。")
+            return
         if mode not in ["direct", "code", "math", "id", "steamid"]:
             yield self._yield_plain(event,"审批模式只能是: direct, code, math, id, steamid")
             return
@@ -32927,7 +29843,7 @@ class MyPlugin(Star):
             yield self._yield_plain(event,"超时时间必须是数字")
             return
 
-        set_verification_settings(group_id, "verification_timeout", timeout)
+        set_verification_settings(group_id, "timeout", timeout)
         yield self._yield_plain(event,f"已设置验证超时时间为: {timeout}秒")
 
     async def _handle_view_verification_settings(self, event: AstrMessageEvent) -> None:
@@ -32949,7 +29865,7 @@ class MyPlugin(Star):
 
         result = f"""入群审核设置:
 
-审批模式: {approval_mode} (直接审批/code/群内验证码/math/算数验证/id/ID验证/steamid/SteamID查库)
+审批模式: {approval_mode} (直接审批/code/群内验证码/math/算数验证/id/ID验证/steamid/SteamID 私聊验证)
 超时时间: {timeout}秒
 最大尝试: {max_attempts}次
 验证失败后踢出: {'是' if should_kick_on_verification_failure(group_id) else '否'}"""
@@ -32969,7 +29885,8 @@ class MyPlugin(Star):
                                     should_kick_on_verification_failure)
 
         pending = None
-        if not group_id or group_id == "None":
+        private_message = not group_id or group_id == "None"
+        if private_message:
             group_id, pending = get_pending_request_by_user_all_groups(user_id)
         if not group_id or group_id == "None":
             return
@@ -32990,7 +29907,11 @@ class MyPlugin(Star):
             pending.get("steamid_stage", False)
             or str(pending.get("approval_mode", "") or "") == "steamid"
         )
-        if group_id and steamid_pending:
+        if steamid_pending:
+            if private_message:
+                yield self._yield_plain(event, "请直接发送 17 位 SteamID64，无需附加命令。")
+                event.stop_event()
+                return
             # SteamID is private data. A group-side /回答验证 command must be
             # removed and must never echo the submitted value or an error into
             # the group. The private prompt is the only allowed next step.
@@ -33087,19 +30008,7 @@ class MyPlugin(Star):
 
         max_attempts = get_max_verify_attempts(group_id)
         
-        # A completed math/ID gate can intentionally advance to a SteamID
-        # stage. Keep that stage when refreshing the pending record instead
-        # of reverting to the original math/ID mode for the submitted ID.
-        steamid_stage = bool(pending.get("steamid_stage", False))
-        approval_mode = "steamid" if steamid_stage else pending.get("approval_mode", "direct")
-        # A direct/math/ID request may have passed its first gate but still
-        # require the authoritative database SteamID lookup.  Keep the
-        # private-command path in the same second-stage mode as group input.
-        if pending.get("steamid_stage"):
-            approval_mode = "steamid"
-        game_player_name = ""
-        steamid_failure_message = ""
-
+        approval_mode = pending.get("approval_mode", "direct")
         answer = normalize_verification_answer(raw_answer, approval_mode)
         if approval_mode in {"math", "id"} and restore_pending_challenge(group_id, pending):
             logger.warning(
@@ -33112,32 +30021,7 @@ class MyPlugin(Star):
         logger.debug(f"验证回答: user_id={user_id}, approval_mode={approval_mode}")
         
         # 处理不同验证模式
-        if approval_mode == "steamid":
-            answer = raw_answer
-            validation = {"success": False, "code": "invalid_steam_id"}
-            if re.fullmatch(r"[0-9]{17}", answer):
-                validation = await self._validate_group_steam_id(group_id, answer)
-            is_correct = isinstance(validation, dict) and validation.get("success") is True
-            if is_correct:
-                game_player_name = self._steam_player_name_from_validation(validation)
-                binding_result = bind_steam_id(
-                    group_id,
-                    user_id,
-                    answer,
-                    game_player_name or str(pending.get("user_name", "") or user_id),
-                    database_validator=lambda _steam_id: dict(validation),
-                    source="admission",
-                )
-                is_correct = binding_result.get("success") is True
-                if not is_correct:
-                    validation = binding_result
-            steamid_failure_code = str(
-                validation.get("code", "") or ""
-            ).strip().lower()
-            steamid_failure_message = self._steamid_failure_message(
-                validation, answer
-            )
-        elif approval_mode == "math":
+        if approval_mode == "math":
             # 算数验证：使用 challenge_id 验证
             if not pending.get("challenge_id"):
                 yield self._yield_plain(event,"验证信息错误")
@@ -33183,95 +30067,7 @@ class MyPlugin(Star):
             is_correct = (answer == correct_code)
             logger.debug(f"验证码比对(默认): is_correct={is_correct}")
 
-        if approval_mode == "steamid" and not is_correct:
-            add_operation_log(
-                str(group_id),
-                "system",
-                "自动系统",
-                "验证失败",
-                user_id,
-                "",
-                f"SteamID验证失败：{steamid_failure_code or '格式或数据库校验失败'}",
-            )
-            if steamid_failure_code in {"steam_in_use", "user_already_bound"}:
-                yield self._yield_plain(
-                    event,
-                    self._steamid_failure_message(validation, answer),
-                )
-                event.stop_event()
-                return
-            fallback = self._switch_steamid_to_random_fallback(
-                group_id, user_id, reason=steamid_failure_code, allowed_modes=("math", "id")
-            )
-            if not fallback.get("success"):
-                yield self._yield_plain(
-                    event,
-                    steamid_failure_message
-                    + "\n备用数学/ID 人机验证创建失败，请联系管理员处理。",
-                )
-                event.stop_event()
-                return
-            fallback_mode = str(fallback.get("approval_mode", "") or "")
-            fallback["failure_message"] = steamid_failure_message
-            if fallback_mode not in {"math", "id"}:
-                logger.error(
-                    "SteamID 验证返回非法备用模式 group=%s user=%s mode=%s",
-                    group_id,
-                    user_id,
-                    fallback_mode or "<empty>",
-                )
-                yield self._yield_plain(
-                    event,
-                    steamid_failure_message
-                    + "\n备用数学/ID 人机验证创建失败，请稍后重试。",
-                )
-                event.stop_event()
-                return
-            from .qqadmin.audit import get_verification_timeout
-
-            yield self._yield_plain(
-                event,
-                self._steamid_fallback_prompt(
-                    fallback,
-                    timeout=get_verification_timeout(group_id),
-                ),
-            )
-            logger.info(
-                "SteamID 验证未通过，已切换备用真人验证 group=%s user=%s mode=%s code=%s",
-                group_id,
-                user_id,
-                fallback_mode,
-                steamid_failure_code,
-            )
-            event.stop_event()
-            return
-        
         if is_correct:
-            # Math/ID admission is complete when its answer is correct. Only
-            # the explicit SteamID admission mode performs database validation;
-            # a normal math/ID group must not remain pending until timeout.
-            if approval_mode == "steamid" and pending.get("flag"):
-                try:
-                    client = self._get_event_action_client(event, group_id)
-                    if not client:
-                        raise RuntimeError("platform_unavailable")
-                    result = await client.call_action(
-                        action="set_group_add_request",
-                        flag=str(pending.get("flag", "")),
-                        sub_type="add",
-                        approve=True,
-                    )
-                    if not self._api_result_succeeded(result):
-                        raise RuntimeError("qq_approval_rejected")
-                except Exception as exc:
-                    yield self._yield_plain(event, "SteamID 已验证，但 QQ 入群审批失败，请联系管理员。")
-                    logger.warning(
-                        "SteamID 数据库验证成功但审批失败 group=%s user=%s error=%s",
-                        group_id,
-                        user_id,
-                        type(exc).__name__,
-                    )
-                    return
             approve_join_request(group_id, user_id, "system", "验证通过")
             # Explicitly clear the pending row so a duplicate adapter event or
             # a second answer cannot enter the verification handler again.
@@ -33302,29 +30098,9 @@ class MyPlugin(Star):
                 group_id,
                 user_id,
                 event=event,
-                fallback=game_player_name or user_name,
+                fallback=user_name,
             )
 
-            if (
-                approval_mode == "steamid"
-                and game_player_name
-                and self._steam_name_as_group_card_enabled(group_id)
-            ):
-                if not await self._set_group_card_from_game_name(
-                    group_id, user_id, game_player_name, bot=getattr(event, "bot", None)
-                ):
-                    self._queue_group_card_update(
-                        group_id,
-                        user_id,
-                        game_player_name,
-                        bot=getattr(event, "bot", None),
-                    )
-                    logger.warning(
-                        "SteamID 已验证但 QQ 群名片设置失败 group=%s user=%s",
-                        group_id,
-                        user_id,
-                    )
-            
             # 检查是否启用欢迎功能（全局开关 + 群组设置）
             welcome_enabled = self.qqadmin_enable_welcome or is_welcome_enabled(group_id)
             
@@ -33531,9 +30307,7 @@ class MyPlugin(Star):
                 elapsed_time = max(0, int(time.time()) - int(requested_at or 0))
                 remaining_time = max(0, timeout - elapsed_time)
                 
-                if approval_mode == "steamid":
-                    hint = "请输入存在于当前服务器数据库中的 17 位 SteamID64"
-                elif approval_mode == "math":
+                if approval_mode == "math":
                     # Repeat the active expression without revealing its
                     # answer so /回答验证 has the same retry behavior as a
                     # plain group-message answer.
@@ -34394,12 +31168,6 @@ class MyPlugin(Star):
         ):
             yield result
 
-    @filter.command("重置游戏配置", alias={"恢复默认游戏配置", "重置游戏功能"})
-    async def reset_game_configuration_command(self, event: AstrMessageEvent) -> None:
-        if not self._is_slash_prefix_allowed(event):
-            return
-        async for result in self._handle_reset_game_configuration(event):
-            yield result
 
     async def _handle_view_group_messages(self, event: AstrMessageEvent) -> None:
         async for result in self._handle_view_cached_messages(event, recalled_only=False):
@@ -35637,7 +32405,6 @@ class MyPlugin(Star):
             "group_config": "群设置",
             "scum": "SCUM 查询",
             "game_commands": "游戏指令",
-            "game_servers": "游戏服务器",
         }
 
         result = f"""{feature_names.get(feature, feature)}
@@ -35718,7 +32485,7 @@ class MyPlugin(Star):
 签到奖励: 基础 {rewards['base_reward']} | 3天 {rewards['reward_3_days']} | 7天 {rewards['reward_7_days']} | 14天 {rewards['reward_14_days']} | 30天 {rewards['reward_30_days']}
 签到模式: {feature_detail.get('signin_mode', 'basic')} | 周期: {feature_detail.get('schedule_mode', 'daily')}
 签到命令: /{signin_commands['signin']}
-绑定命令: /{signin_commands['bind']} 17位SteamID
+绑定查询: /{signin_commands['bind']} | 群内提交: {'允许' if feature_detail.get('allow_group_steam_binding') else '仅私聊'}
 Steam 奖励: {feature_detail.get('steam_reward_mode', 'database')} | 数据库方案: {len(feature_detail.get('database_profiles', []) or [])}个
 独立签到方案: {len(feature_detail.get('signin_profiles', []) or [])}个
 方案指令: {'、'.join(profile_commands) if profile_commands else '未配置'}"""
@@ -35747,18 +32514,6 @@ Steam 奖励: {feature_detail.get('steam_reward_mode', 'database')} | 数据库�
             result += f"""模板数量: {len(commands)}个
 可用模板: {'、'.join(command_names) if command_names else '未配置'}
 说明: 运行时会自动填充当前发言人的绑定 SteamID，不允许成员覆盖 location/steam_id 参数。"""
-
-        elif feature == "game_servers":
-            profiles = feature_detail.get("profiles", [])
-            profiles = profiles if isinstance(profiles, list) else []
-            profile_names = []
-            for profile in profiles[:8]:
-                if isinstance(profile, dict):
-                    status = "开" if profile.get("enabled", True) else "关"
-                    profile_names.append(f"{profile.get('name') or profile.get('id') or '未命名'}({status})")
-            result += f"""服务器: {len(profiles)}台
-服务器列表: {'、'.join(profile_names) if profile_names else '未配置'}
-说明: API Key 不会显示；连接检测和实际 WebSocket 游戏执行均由 Windows 端确认完成。"""
 
         elif feature == "message_cache":
             result += f"""保留原始消息: {'✅️是' if feature_detail.get('cache_raw_message', True) else '❌️否'}
@@ -35866,7 +32621,7 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                 "max_messages_per_user": ("max_messages_per_user", int)
             },
             "audit": {
-                "mode": ("approval_mode", ["math", "direct", "id", "steamid"]),
+                "mode": ("approval_mode", ["math", "direct", "id"]),
                 "timeout": ("verification_timeout", int),
                 "attempts": ("max_attempts", int),
                 "admin_bypass": ("admin_bypass", lambda x: x == "1"),
@@ -36106,21 +32861,6 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
         reset_group_config(group_id)
         yield self._yield_plain(event,"✅ 已恢复默认群组配置")
 
-    async def _handle_reset_game_configuration(self, event: AstrMessageEvent) -> None:
-        if not await self._check_feature_permission_async(event, "game_commands", "modify"):
-            yield self._yield_plain(event, "权限不足，无法恢复游戏配置。")
-            return
-        group_id = self._get_group_id_from_event(event)
-        if not group_id or group_id == "None":
-            yield self._yield_plain(event, "仅限群聊使用。")
-            return
-        reset_game_configuration(group_id)
-        yield self._yield_plain(
-            event,
-            "✅ 已恢复默认游戏配置\n"
-            "已启用：#ChangeCurrencyBalance（成员）、#spawnzombie（管理员）\n"
-            "已保留：Steam 绑定、签到记录、数据库和游戏服务器配置。",
-        )
 
     async def _handle_clone_group_config(self, event: AstrMessageEvent) -> None:
         # 使用异步权限检查确保正确识别管理员身份
@@ -37644,32 +34384,34 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
 
     async def terminate(self):
         """插件卸载时取消所有待撤回任务和定时任务"""
+        vision_tasks = tuple(getattr(self, "_bunker_vision_tasks", {}).values())
+        for task in vision_tasks:
+            task.cancel()
+        await asyncio.gather(*vision_tasks, return_exceptions=True)
+        getattr(self, "_bunker_vision_tasks", {}).clear()
+        vision_client = getattr(self, "_bunker_vision_client", None)
+        if vision_client is not None:
+            await vision_client.aclose()
+        calculator = getattr(self, "_bunker_calculator_chat", None)
+        if calculator is not None:
+            calculator.clear()
+        ollama_tasks = getattr(self, "_group_ai_reply_tasks", set())
+        for task in ollama_tasks:
+            task.cancel()
+        await asyncio.gather(*ollama_tasks, return_exceptions=True)
+        ollama_client = getattr(self, "_group_ai_reply_service", None)
+        if ollama_client is not None:
+            await ollama_client.aclose()
         self._clear_console_event_sync_listener()
         self._clear_group_config_sync_listener()
         self._cancel_portal_console_sync()
         self._portal_sync_loop = None
-        game_websocket_client = getattr(self, "_game_websocket_client", None)
-        if game_websocket_client is not None:
-            try:
-                await game_websocket_client.close()
-            except Exception as exc:
-                logger.debug("关闭游戏 WebSocket 执行端失败：%s", type(exc).__name__)
-            self._game_websocket_client = None
-        im3_socketio_client = getattr(self, "_im3_socketio_client", None)
-        if im3_socketio_client is not None:
-            try:
-                im3_socketio_client.stop()
-            except Exception as exc:
-                logger.debug("关闭 im3 Socket.IO 失败：%s", type(exc).__name__)
-            self._im3_socketio_client = None
-        im3_socketio_clients = getattr(self, "_im3_socketio_clients", {})
-        if isinstance(im3_socketio_clients, dict):
-            for client in im3_socketio_clients.values():
-                try:
-                    client.stop()
-                except Exception as exc:
-                    logger.debug("关闭用户小程序 Socket.IO 失败：%s", type(exc).__name__)
-            self._im3_socketio_clients = {}
+        message_uploads = tuple(getattr(self, "_message_cache_upload_tasks", ()))
+        for task in message_uploads:
+            task.cancel()
+        if message_uploads:
+            await asyncio.gather(*message_uploads, return_exceptions=True)
+        getattr(self, "_message_cache_upload_tasks", set()).clear()
         await self._flush_message_cache_queue()
         await self._flush_message_image_queue()
         await self._background_tasks.stop_all()

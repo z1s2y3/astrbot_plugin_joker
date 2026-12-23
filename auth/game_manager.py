@@ -1,4 +1,4 @@
-"""Independent game/WebSocket authorization for the local AstrBot client.
+"""Independent game authorization for the local AstrBot client.
 
 Game access is intentionally separate from QQ group-management cards.  One
 group may have one generated game card; the card is never regenerated while

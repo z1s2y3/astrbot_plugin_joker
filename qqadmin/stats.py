@@ -216,7 +216,7 @@ def preview_signin_reward(
 ) -> dict:
     """Calculate the next claim without changing local or game state.
 
-    WebSocket-backed rewards need the final amount before the game command is
+    Externally applied rewards need the final amount before the transaction is
     sent.  Keeping this preview next to ``signin`` ensures it uses the same
     profile record and daily/weekly/monthly claim window.
     """
@@ -254,165 +254,8 @@ def preview_signin_reward(
     }
 
 
-def _call_database_reward_adapter(
-    adapter: object,
-    steam_id: str,
-    reward: int,
-    *,
-    player_name: str,
-    sign_date: str,
-    period_mode: str = "daily",
-) -> dict:
-    """Call the injected SCUM database writer using a small stable contract.
-
-    The stats module deliberately does not import SQLite or know how a group
-    database is located.  ``adapter`` may be a callable or an object exposing
-    ``apply_signin_reward``.  Supporting both forms keeps the business layer
-    easy to test and lets the Windows runtime inject the path-scoped adapter.
-    """
-    target = getattr(adapter, "apply_signin_reward", None)
-    if not callable(target):
-        target = adapter if callable(adapter) else None
-    if target is None:
-        return {
-            "success": False,
-            "code": "steam_database_unavailable",
-            "message": "服务器数据库暂不可用，暂时无法发放签到奖励，请稍后重试。",
-        }
-
-    # Build the call shape before invoking the target.  It is important that
-    # an exception raised *by* the target is never treated as a signature
-    # mismatch: an adapter may have committed its SQLite transaction and then
-    # raised while constructing its response.  Retrying in that case could
-    # credit the same reward twice.
-    call_kwargs: dict[str, object] = {
-        "player_name": player_name,
-        "sign_date": sign_date,
-        "period_mode": period_mode,
-    }
-    try:
-        import inspect
-
-        signature = inspect.signature(target)
-    except (TypeError, ValueError):
-        # Some C-extension/mocked callables do not expose a signature.  Their
-        # compatibility contract is the simple positional form; if that call
-        # fails, surface the failure without attempting a second write.
-        call_kwargs = {}
-    else:
-        parameters = signature.parameters
-        accepts_kwargs = any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters.values()
-        )
-        if not accepts_kwargs:
-            call_kwargs = {
-                name: value
-                for name, value in call_kwargs.items()
-                if (
-                    name in parameters
-                    and parameters[name].kind
-                    in {
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        inspect.Parameter.KEYWORD_ONLY,
-                    }
-                )
-            }
-
-    try:
-        response = target(steam_id, reward, **call_kwargs)
-    except Exception as exc:
-        return {
-            "success": False,
-            "code": "steam_database_error",
-            "message": "服务器数据库操作失败，请稍后重试。",
-            "detail": type(exc).__name__,
-        }
-
-    if isinstance(response, Mapping):
-        result = dict(response)
-    else:
-        result = {
-            "success": False,
-            "code": "invalid_database_response",
-            "message": "数据库奖励接口未返回可确认的执行结果，未发放奖励。",
-        }
-    # The caller is allowed to announce a reward only after the adapter has
-    # explicitly confirmed success.  Do not accept truthy strings such as
-    # ``"false"`` from a loosely typed FTP/database bridge.
-    if result.get("success") is not True:
-        result["success"] = False
-        result.setdefault("code", "steam_database_error")
-        result.setdefault("message", "服务器数据库操作失败，请稍后重试。")
-    else:
-        result["success"] = True
-    return result
 
 
-def _call_database_reset_adapter(
-    adapter: object,
-    steam_id: str,
-    sign_date: str,
-    *,
-    currency_column: str = "amount",
-    reward: object = None,
-    remove_reward: bool = True,
-) -> dict:
-    """Invoke the SCUM reset writer without ever retrying a mutation."""
-    target = getattr(adapter, "reset_signin_record", None)
-    if not callable(target):
-        target = adapter if callable(adapter) else None
-    if target is None:
-        return {
-            "success": False,
-            "code": "steam_database_unavailable",
-            "message": "服务器数据库暂不可用，暂时无法重置签到记录。",
-        }
-    kwargs: dict[str, object] = {
-        "currency_column": currency_column,
-        "remove_reward": bool(remove_reward),
-    }
-    if reward is not None:
-        kwargs["reward"] = reward
-    try:
-        import inspect
-
-        signature = inspect.signature(target)
-        if not any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
-        ):
-            kwargs = {
-                key: value
-                for key, value in kwargs.items()
-                if key in signature.parameters
-                and signature.parameters[key].kind
-                in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
-            }
-    except (TypeError, ValueError):
-        kwargs = {}
-    try:
-        response = target(steam_id, sign_date, **kwargs)
-    except Exception as exc:
-        return {
-            "success": False,
-            "code": "steam_database_error",
-            "message": "服务器数据库操作失败，未执行签到重置。",
-            "detail": type(exc).__name__,
-        }
-    if isinstance(response, Mapping):
-        result = dict(response)
-    else:
-        result = {
-            "success": False,
-            "code": "invalid_database_response",
-            "message": "数据库重置接口未返回可确认的执行结果，未修改签到记录。",
-        }
-    if result.get("success") is not True:
-        result["success"] = False
-        result.setdefault("code", "steam_database_error")
-        result.setdefault("message", "服务器数据库操作失败，未执行签到重置。")
-    return result
 
 
 def reset_signin(
@@ -427,12 +270,7 @@ def reset_signin(
     currency_column: str = "amount",
     backend: str | None = None,
 ) -> dict:
-    """Reset one sign-in claim and reconcile the local mirror.
-
-    In Steam/database mode the adapter is called first.  Local JSON is changed
-    only after that transaction succeeds, so a failed or unavailable game DB
-    cannot silently create a second claim window.
-    """
+    """Reset a local sign-in claim and optionally deduct its reward."""
     date_value = str(sign_date or "").strip()[:32]
     try:
         parsed_date = date.fromisoformat(date_value[:10])
@@ -440,59 +278,8 @@ def reset_signin(
         return {"success": False, "code": "invalid_sign_date", "message": "签到日期无效。"}
     date_value = parsed_date.isoformat()
     policy = signin_policy if isinstance(signin_policy, dict) else {}
-    requested_backend = str(backend or "").strip().lower()
-    if requested_backend not in {"local", "database", "websocket"}:
-        raw_sync = policy.get("database_sync", False)
-        if isinstance(raw_sync, str):
-            raw_sync = raw_sync.strip().lower() not in {"", "0", "false", "off", "no"}
-        signin_mode = str(policy.get("signin_mode", "basic") or "basic").strip().lower()
-        reward_mode = str(
-            policy.get("steam_reward_mode", policy.get("reward_mode", "database"))
-            or "database"
-        ).strip().lower()
-        requested_backend = (
-            "local"
-            if signin_mode == "steam" and reward_mode == "websocket"
-            else "database"
-            if bool(raw_sync) or (signin_mode == "steam" and reward_mode == "database")
-            else "local"
-        )
-    database_sync = requested_backend == "database"
-    steam_binding = None
-    database_result: dict = {}
-    if database_sync:
-        from .steam_signin import get_steam_binding
-
-        steam_binding = get_steam_binding(group_id, user_id=user_id)
-        if not steam_binding:
-            return {
-                "success": False,
-                "code": "steam_id_required",
-                "message": "请先绑定 SteamID，再重置签到记录。",
-            }
-        if database_adapter is None:
-            return {
-                "success": False,
-                "code": "steam_database_unavailable",
-                "message": "服务器数据库暂不可用，未执行签到重置。",
-            }
-        database_result = _call_database_reset_adapter(
-            database_adapter,
-            str(steam_binding.get("steam_id", "")),
-            date_value,
-            currency_column=currency_column,
-            reward=reward,
-            remove_reward=remove_reward,
-        )
-        if database_result.get("success") is not True:
-            return {
-                "success": False,
-                "code": database_result.get("code", "steam_database_error"),
-                "message": database_result.get("message", "服务器数据库操作失败，未执行签到重置。"),
-                "database_result": database_result,
-                "steam_id": steam_binding.get("steam_id", ""),
-            }
-
+    requested_backend = "local"
+    database_result = {}
     signin_data = load_signin_data(group_id)
     stats = load_stats(group_id)
     aggregate = normalize_daily_signin_record(signin_data.get(user_id, {}))
@@ -504,7 +291,7 @@ def reset_signin(
     record = normalize_daily_signin_record(profile_records.get(profile_id, {}) if profile_id else aggregate)
     history = [value for value in record.get("signin_history", []) if str(value)[:10] != date_value]
     had_record = len(history) != len(record.get("signin_history", [])) or str(record.get("last_signin", ""))[:10] == date_value
-    if not database_sync and not had_record:
+    if not had_record:
         return {"success": False, "code": "sign_not_found", "message": "未找到该日期的签到记录。"}
     record["signin_history"] = history
     record["total_days"] = max(0, _as_non_negative_int(record.get("total_days", 0)) - (1 if had_record else 0))
@@ -527,12 +314,7 @@ def reset_signin(
     if had_record:
         user_stats["signin_count"] = max(0, _as_non_negative_int(user_stats.get("signin_count", 0)) - 1)
         user_stats["total_signins"] = max(0, _as_non_negative_int(user_stats.get("total_signins", 0)) - 1)
-    if database_result.get("balance") is not None:
-        try:
-            user_stats["points"] = int(database_result["balance"])
-        except (TypeError, ValueError, OverflowError):
-            pass
-    elif reward is not None and remove_reward:
+    if reward is not None and remove_reward:
         try:
             user_stats["points"] = max(0, _as_int(user_stats.get("points", 0)) - int(reward))
         except (TypeError, ValueError, OverflowError):
@@ -545,20 +327,18 @@ def reset_signin(
         return {
             "success": False,
             "code": "local_write_failed",
-            "message": "服务器签到记录已重置，但本地镜像保存失败。",
+            "message": "群签到记录保存失败。",
             "database_result": database_result,
         }
     result = {
         "success": True,
-        "code": database_result.get("code", "reset") if database_result else "reset",
+        "code": "reset",
         "sign_date": date_value,
         "removed_local_record": bool(had_record),
         "database_result": database_result,
         "before_points": before_points,
         "after_points": _as_int(user_stats.get("points", before_points)),
     }
-    if steam_binding:
-        result["steam_id"] = steam_binding.get("steam_id", "")
     return result
 
 def signin(
@@ -594,55 +374,7 @@ def signin(
     user_data = normalize_daily_signin_record(
         profile_records.get(profile_id, {}) if profile_id else aggregate_user_data
     )
-    requested_backend = str(backend or "").strip().lower()
-    if requested_backend not in {"local", "database", "websocket"}:
-        signin_mode = str(policy.get("signin_mode", "basic") or "basic").strip().lower()
-        reward_mode = str(
-            policy.get("steam_reward_mode", policy.get("reward_mode", "database"))
-            or "database"
-        ).strip().lower()
-        require_steam = signin_mode == "steam" and reward_mode != "websocket"
-        raw_database_sync = policy.get("database_sync", False)
-        if isinstance(raw_database_sync, str):
-            raw_database_sync = raw_database_sync.strip().lower() not in {
-                "",
-                "0",
-                "false",
-                "off",
-                "no",
-            }
-        # An explicit WebSocket Steam reward always wins over an inherited
-        # ``database_sync`` flag from an older global policy.  Otherwise a
-        # database flag preserves the old database-sign-in behaviour.
-        requested_backend = (
-            "local"
-            if signin_mode == "steam" and reward_mode == "websocket"
-            else "database" if require_steam or bool(raw_database_sync) else "local"
-        )
-    # New callers select the backend explicitly.  A WebSocket reward records
-    # only the local claim and can never accidentally demand a database
-    # adapter because the policy still says ``signin_mode=steam``.
-    database_sync = requested_backend == "database"
-    require_steam = database_sync
-    steam_binding = None
-    if database_sync:
-        from .steam_signin import get_steam_binding
-
-        steam_binding = get_steam_binding(group_id, user_id=user_id)
-        if not steam_binding:
-            return {
-                "success": False,
-                "code": "steam_id_required",
-                "message": "请先使用 /绑定SteamID <17位SteamID> 绑定账号，再进行签到。",
-            }
-        if database_adapter is None:
-            # A Steam sign-in without a writable game database would award a
-            # local JSON-only balance and drift from the server economy.
-            return {
-                "success": False,
-                "code": "steam_database_unavailable",
-                "message": "服务器数据库暂不可用，暂时无法发放签到奖励，请稍后重试。",
-            }
+    requested_backend = "rcon" if backend == "rcon" else "local"
     # Sender display-name fields differ between adapters.  Prefer the current
     # event value, then retain an administratively stored name from either
     # persistence store instead of replacing it with an empty string.
@@ -660,7 +392,7 @@ def signin(
     # In Steam/database mode the SQLite sign_log is authoritative.  A stale
     # local mirror must not suppress a legitimate reward; the adapter performs
     # the duplicate check under the same write transaction.
-    if period_signed and not database_sync:
+    if period_signed:
         period_label = {"weekly": "本周", "monthly": "本月"}.get(schedule_mode, "今天")
         return {
             "success": False,
@@ -674,63 +406,14 @@ def signin(
     consecutive_days = calculate_next_consecutive_days(user_data, current_date)
     reward = get_signin_reward(consecutive_days, reward_config)
 
-    # The game database is authoritative for Steam-mode rewards.  Complete
-    # its transaction before touching either local JSON store so a failed
-    # SQLite write cannot be reported as a successful sign-in.
-    database_result: dict = {}
-    if database_sync:
-        database_result = _call_database_reward_adapter(
-            database_adapter,
-            steam_binding.get("steam_id", "") if steam_binding else "",
-            reward,
-            player_name=resolved_user_name,
-            sign_date=today,
-            period_mode=schedule_mode,
-        )
-        if database_result.get("success") is not True:
-            return {
-                "success": False,
-                "code": database_result.get("code", "steam_database_error"),
-                "message": database_result.get(
-                    "message", "服务器数据库操作失败，请稍后重试。"
-                ),
-                "database_result": database_result,
-                "reward": reward,
-                "steam_id": steam_binding.get("steam_id", "") if steam_binding else "",
-                "profile_id": profile_id,
-            }
-        database_reward = database_result.get("change", reward)
-        try:
-            database_reward = int(database_reward)
-        except (TypeError, ValueError, OverflowError):
-            database_reward = reward
-        if not 0 <= database_reward <= MAX_SIGNIN_REWARD:
-            database_reward = reward
-        reward = database_reward
-        consecutive_days = _as_non_negative_int(
-            database_result.get("consecutive_signins", consecutive_days),
-            consecutive_days,
-        ) or 1
-
-    database_history = (
-        _normalize_signin_history(database_result.get("sign_dates"))
-        if database_result
-        else []
-    )
-    database_total_days = (
-        _as_non_negative_int(
-            database_result.get("total_signins", daily_status["total_days"] + 1)
-        )
-        if database_result
-        else daily_status["total_days"] + 1
-    )
-
+    database_result = {}
+    database_total_days = daily_status["total_days"] + 1
     updated_signin = dict(user_data)
     updated_signin.update({
         "last_signin": today,
         "consecutive_days": consecutive_days,
         "total_days": database_total_days,
-        "signin_history": database_history or _append_signin_history(user_data, current_date),
+        "signin_history": _append_signin_history(user_data, current_date),
         "user_name": resolved_user_name
     })
     if profile_id:
@@ -741,17 +424,7 @@ def signin(
         profile_records[profile_id] = updated_signin
         updated_aggregate = dict(aggregate_user_data)
         aggregate_status = get_daily_signin_status(aggregate_user_data, current_date)
-        if database_result:
-            updated_aggregate.update(
-                {
-                    "last_signin": today,
-                    "consecutive_days": consecutive_days,
-                    "total_days": database_total_days,
-                    "signin_history": database_history
-                    or _append_signin_history(aggregate_user_data, current_date),
-                }
-            )
-        elif not aggregate_status["signed_today"]:
+        if not aggregate_status["signed_today"]:
             aggregate_consecutive = calculate_next_consecutive_days(
                 aggregate_user_data, current_date
             )
@@ -772,23 +445,10 @@ def signin(
         signin_data[user_id] = updated_signin
 
     updated_stats = dict(user_stats)
-    database_balance = database_result.get("balance") if database_result else None
-    try:
-        mirrored_points = int(database_balance) if database_balance is not None else None
-    except (TypeError, ValueError, OverflowError):
-        mirrored_points = None
     updated_stats.update({
-        "points": (
-            mirrored_points
-            if mirrored_points is not None
-            else _as_int(user_stats.get("points", 0)) + reward
-        ),
+        "points": _as_int(user_stats.get("points", 0)) + (0 if requested_backend == "rcon" else reward),
         "signin_count": _as_non_negative_int(user_stats.get("signin_count", 0)) + 1,
-        "total_signins": (
-            database_total_days
-            if database_result
-            else _as_non_negative_int(user_stats.get("total_signins", 0)) + 1
-        ),
+        "total_signins": _as_non_negative_int(user_stats.get("total_signins", 0)) + 1,
         "user_name": resolved_user_name,
         "joined_at": user_stats.get("joined_at", now)
     })
@@ -798,51 +458,19 @@ def signin(
         save_signin_data(group_id, signin_data)
         save_stats(group_id, stats)
     except Exception:
-        # SQLite has already committed at this point.  Surface the split-store
-        # state explicitly instead of claiming that the local mirror is in
-        # sync; the next status read can still recover from the DB source.
         return {
             "success": False,
             "code": "local_write_failed",
-            "message": "签到奖励已写入服务器，但本地签到记录保存失败，请稍后重试。",
+            "message": "群签到记录保存失败，请稍后重试。",
             "database_result": database_result,
             "reward": reward,
-            "steam_id": steam_binding.get("steam_id", "") if steam_binding else "",
             "profile_id": profile_id,
         }
 
-    if steam_binding:
-        from .steam_signin import record_steam_signin
-
-        steam_record = record_steam_signin(group_id, user_id, resolved_user_name)
-        if (
-            not isinstance(steam_record, dict)
-            or (
-                "success" in steam_record
-                and steam_record.get("success") is not True
-            )
-        ):
-            # The database reward may already have committed.  Do not report
-            # a completed Steam sign-in while its local binding mirror cannot
-            # be updated; this is a recoverable, auditable partial failure.
-            return {
-                "success": False,
-                "code": "steam_binding_record_failed",
-                "message": "签到奖励已执行，但 SteamID 关联记录保存失败，请联系管理员核对后重试。",
-                "database_result": database_result,
-                "reward": reward,
-                "steam_id": steam_binding.get("steam_id", ""),
-                "profile_id": profile_id,
-            }
-    
     result = {
         "success": True,
         "backend": requested_backend,
-        "message": (
-            f"签到成功！连续签到 {consecutive_days} 天，获得 {reward} 数据库奖励"
-            if database_result
-            else f"签到成功！连续签到 {consecutive_days} 天，获得 {reward} 积分"
-        ),
+        "message": f"签到成功！连续签到 {consecutive_days} 天，获得 {reward} 积分",
         "consecutive_days": consecutive_days,
         "total_days": updated_signin["total_days"],
         "points": stats["users"][user_id]["points"],
@@ -850,13 +478,6 @@ def signin(
         "profile_id": profile_id,
         "profile_name": str(policy.get("profile_name", "") or "")[:80],
     }
-    if database_result:
-        result["database_result"] = database_result
-        result["database_balance"] = database_result.get(
-            "balance", database_result.get("after")
-        )
-    if steam_binding:
-        result["steam_id"] = steam_binding.get("steam_id", "")
     return result
 
 def get_signin_status(group_id: str, user_id: str) -> dict:

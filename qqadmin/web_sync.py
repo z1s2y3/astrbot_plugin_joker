@@ -19,7 +19,6 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import aiohttp
 import httpx
 from astrbot.api import logger
 
@@ -349,7 +348,7 @@ _SYNC_ERROR_MESSAGES = {
     ),
     "invalid_database_snapshot_path": "网页数据库路径无效，已拒绝写入插件目录外的文件。",
     "game_card_heartbeat_inactive": (
-        "本群游戏卡密心跳未激活，游戏 WebSocket 功能会暂缓使用；"
+        "本群游戏卡密心跳未激活，游戏数据库功能会暂缓使用；"
         "数据库快照同步不再依赖此心跳。通常是 Windows 尚未完成本群同步、"
         "卡密已过期，或当前客户端身份与授权不一致。请启动并登录 Windows 端后等待下一次心跳。"
     ),
@@ -400,9 +399,6 @@ _SERIALIZED_PORTAL_WRITE_ENDPOINTS = frozenset({
     "/api/sync/v1/message-cache",
 })
 _HTTP_KEEPALIVE_SECONDS = 60.0
-_CONTROL_WEBSOCKET_PATH = "/api/sync/v1/control-ws"
-_CONTROL_WEBSOCKET_PROTOCOL = "joker-sync-control-v1"
-_CONTROL_WEBSOCKET_RECONNECT_SECONDS = 5.0
 
 
 def _persistent_client_id() -> str:
@@ -1031,21 +1027,32 @@ def _message_cache_upload_payloads(
 
     payloads: list[dict[str, Any]] = []
     current_rows: list[dict[str, Any]] = []
+    base_size = _json_payload_size({**base_payload, "messages": []})
+    current_size = base_size
     for raw_row in rows:
         if not isinstance(raw_row, dict):
             continue
         row = raw_row
-        candidate = {**base_payload, "messages": current_rows + [row]}
-        if current_rows and _json_payload_size(candidate) > _MAX_MESSAGE_CACHE_UPLOAD_BYTES:
+        row_size = _json_payload_size(row)
+        if base_size + row_size > _MAX_MESSAGE_CACHE_UPLOAD_BYTES:
+            row = _compact_message_cache_media(row)
+            row_size = _json_payload_size(row)
+        if base_size + row_size > _MAX_MESSAGE_CACHE_UPLOAD_BYTES:
+            raise _PortalSyncProtocolError("message_cache_row_too_large")
+        candidate_size = current_size + row_size + int(bool(current_rows))
+        if current_rows and (candidate_size > _MAX_MESSAGE_CACHE_UPLOAD_BYTES or len(current_rows) >= 100):
             payloads.append({**base_payload, "messages": current_rows})
             current_rows = []
-            candidate = {**base_payload, "messages": [row]}
-        if _json_payload_size(candidate) > _MAX_MESSAGE_CACHE_UPLOAD_BYTES:
-            row = _compact_message_cache_media(row)
+            current_size = base_size
+        current_size += row_size + int(bool(current_rows))
         current_rows.append(row)
     if current_rows or not rows:
         payloads.append({**base_payload, "messages": current_rows})
     return payloads
+
+
+def _project_message_cache_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for raw in records if (row := _message_cache_projection(raw)) is not None]
 
 
 def build_runtime_summary(
@@ -1372,7 +1379,6 @@ def build_runtime_summary(
 
     try:
         from .stats import get_group_stats, get_ranking
-        from .steam_signin import list_steam_bindings
 
         raw_group = get_group_stats(str(group_id))
         raw_group = raw_group if isinstance(raw_group, dict) else {}
@@ -1407,35 +1413,9 @@ def build_runtime_summary(
                         "signin_count": _count("signin_count"),
                     }
                 )
-        steam_bindings: list[dict[str, Any]] = []
-        for raw in list_steam_bindings(str(group_id), limit=100):
-            if not isinstance(raw, dict):
-                continue
-            steam_id = str(raw.get("steam_id", "")).strip()
-            user_id = str(raw.get("user_id", "")).strip()
-            if not steam_id or not user_id:
-                continue
-            def _binding_count(name: str) -> int:
-                try:
-                    return max(0, int(raw.get(name, 0) or 0))
-                except (TypeError, ValueError, OverflowError):
-                    return 0
-            steam_bindings.append(
-                {
-                    "steam_id": steam_id,
-                    "user_id": user_id[:32],
-                    "user_name": str(raw.get("user_name", ""))[:80],
-                    "bound_at": _binding_count("bound_at"),
-                    "last_signin": str(raw.get("last_signin", ""))[:16],
-                    "signin_count": _binding_count("signin_count"),
-                    "monthly_count": _binding_count("monthly_count"),
-                    "weekly_count": _binding_count("weekly_count"),
-                }
-            )
         summary["stats"] = {
             "group": group,
             "ranking": ranking,
-            "steam_bindings": steam_bindings,
         }
     except Exception:
         logger.debug("Unable to build Windows statistics runtime summary", exc_info=True)
@@ -1808,9 +1788,6 @@ class PortalSyncClient:
         # The portal never dials Windows.  This authenticated outbound channel
         # lets a web save wake an already connected Windows worker immediately;
         # the normal HTTPS exchange still transfers the authoritative config.
-        self._control_stop_event = asyncio.Event()
-        self._control_task: asyncio.Task[None] | None = None
-        self._control_connected = False
         # ``None`` means the server scope has not been negotiated yet.  The
         # first request is deliberately auth-only and contains no group config,
         # runtime summary or message log.  A new portal returns the bound IDs;
@@ -1842,6 +1819,7 @@ class PortalSyncClient:
         # local runtime queries before it can pull one requested web config.
         self._runtime_summary_cursor = 0
         self._next_runtime_summary_at = 0.0
+        self._runtime_summary_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._uploaded_console_event_ids: set[str] = set()
         # A successful HTTP exchange is not by itself a console-event ACK:
         # the portal deliberately discards events while its console switch is
@@ -1890,7 +1868,6 @@ class PortalSyncClient:
         # Restore this small queue from disk so a plugin restart during an
         # update cannot strand a committed local reward.
         self._database_snapshot_upload_pending: dict[str, dict[str, Any]] = {}
-        self._restore_pending_database_snapshot_uploads()
         self._database_snapshot_recovery_checked = False
         # Reuse one keep-alive pool per request class.  Creating an
         # AsyncClient for every heartbeat/asset fetch repeats DNS, TCP and
@@ -1964,6 +1941,25 @@ class PortalSyncClient:
                     "读取本机机器人账号列表失败 group=%s", group_id, exc_info=True
                 )
         return build_runtime_summary(group_id, bot_accounts=bot_accounts)
+
+    def _collect_runtime_summaries(self, group_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Collect ready panels without blocking configuration or socket I/O."""
+        summaries: dict[str, dict[str, Any]] = {}
+        for group_id in group_ids:
+            task = self._runtime_summary_tasks.get(group_id)
+            if task is not None and task.done():
+                self._runtime_summary_tasks.pop(group_id, None)
+                if not task.cancelled():
+                    try:
+                        summaries[group_id] = task.result()
+                    except Exception:
+                        logger.debug("读取本地运行数据失败 group=%s", group_id, exc_info=True)
+                continue
+            if task is None and len(self._runtime_summary_tasks) < _MAX_RUNTIME_SUMMARY_GROUPS_PER_EXCHANGE:
+                task = asyncio.create_task(asyncio.to_thread(self._build_runtime_summary, group_id))
+                self._runtime_summary_tasks[group_id] = task
+                task.add_done_callback(lambda done: self.request_sync() if not done.cancelled() else None)
+        return summaries
 
     @property
     def configuration_error(self) -> str:
@@ -2460,6 +2456,20 @@ class PortalSyncClient:
         avoiding an unbounded request storm.
         """
         if endpoint in _SERIALIZED_PORTAL_WRITE_ENDPOINTS and not _serialized:
+            if (
+                endpoint in {"/api/sync/v1/member-directory", "/api/sync/v1/message-cache"}
+                and self._server_scope_supported is None
+            ):
+                raise _PortalSyncProtocolError("sync_scope_pending")
+            if (
+                endpoint in {"/api/sync/v1/member-directory", "/api/sync/v1/message-cache"}
+                and self._server_scope_supported is True
+                and (group_id := self._valid_failure_group_id(payload.get("group_id")))
+                and group_id not in (self._server_managed_group_ids or ())
+            ):
+                # Retain the local data for a later binding, without repeatedly
+                # posting a group the portal already excluded from this client.
+                raise _PortalSyncProtocolError("group_client_not_bound")
             lock_keys = self._portal_write_lock_keys(endpoint, payload)
             async with self._portal_locks_for_keys(lock_keys):
                 return await self._post_json(
@@ -2492,7 +2502,7 @@ class PortalSyncClient:
                     if isinstance(error_payload, dict):
                         error_code = str(error_payload.get("code", "")).strip().lower()
                     retryable_protocol = (
-                        status_code >= 500
+                        status_code == 429 or status_code >= 500
                         or error_code
                         in {
                             "sync_storage_busy",
@@ -2501,8 +2511,15 @@ class PortalSyncClient:
                         }
                     )
                     if retryable_protocol and attempt < _SYNC_RETRY_ATTEMPTS - 1:
-                        await self._discard_http_client(client_kind, client)
-                        await asyncio.sleep(self._sync_retry_delay(attempt))
+                        try:
+                            retry_after = float(response.headers.get("Retry-After", "0"))
+                        except (AttributeError, TypeError, ValueError):
+                            retry_after = 0.0
+                        delay = self._sync_retry_delay(attempt)
+                        if status_code in {429, 503}:
+                            offset = (sum(ord(char) for char in self.client_id) % 13) / 10
+                            delay = max(delay, min(30.0, max(2.0, retry_after)) + offset)
+                        await asyncio.sleep(delay)
                         continue
                     if re.fullmatch(r"[a-z][a-z0-9_]{2,63}", error_code):
                         raise _PortalSyncProtocolError(error_code)
@@ -2628,14 +2645,9 @@ class PortalSyncClient:
         # every 30-second exchange rebuild and upload the same 846 rows.
         self._runtime_pending_ack_group_ids.discard(normalized_group)
         self._runtime_dirty_group_ids.discard(normalized_group)
-        try:
-            self._last_runtime_summaries[normalized_group] = self._build_runtime_summary(
-                normalized_group
-            )
-        except Exception:
-            # The fast path has succeeded; a summary cache miss must not cause
-            # the member directory to be resent indefinitely.
-            self._last_runtime_summaries.pop(normalized_group, None)
+        # Do not rebuild all local stores on this network callback. The normal
+        # background summary pass will update the remaining read-only panels.
+        self._last_runtime_summaries.pop(normalized_group, None)
         return result
 
     async def upload_message_cache(
@@ -2655,11 +2667,17 @@ class PortalSyncClient:
         is_private = bool(private_rows) and not normalized_group
         if not normalized_group and not is_private:
             raise _PortalSyncProtocolError("invalid_message_cache_scope")
-        rows: list[dict[str, Any]] = []
-        for raw in list(records or []):
-            projected = _message_cache_projection(raw)
-            if projected is not None:
-                rows.append(projected)
+        # Negotiate the scope before reading potentially large cached images.
+        # A fresh client starts with a compact auth-only exchange; retained
+        # history waits locally until the server has identified its groups.
+        if self._server_scope_supported is None:
+            raise _PortalSyncProtocolError("sync_scope_pending")
+        if (
+            not is_private and self._server_scope_supported is True
+            and normalized_group not in (self._server_managed_group_ids or ())
+        ):
+            raise _PortalSyncProtocolError("group_client_not_bound")
+        rows = await asyncio.to_thread(_project_message_cache_rows, list(records or []))
         normalized_complete_user = str(complete_user_id or "").strip()
         has_completed_member = bool(
             normalized_complete_user.isdigit()
@@ -2688,7 +2706,8 @@ class PortalSyncClient:
                 or ""
             )[:32]
         result: dict[str, Any] = {"status": "ok", "stored_count": 0}
-        for payload in _message_cache_upload_payloads(base_payload, rows):
+        payloads = await asyncio.to_thread(_message_cache_upload_payloads, base_payload, rows)
+        for payload in payloads:
             result = await self._post_json(
                 "/api/sync/v1/message-cache",
                 payload,
@@ -2789,133 +2808,6 @@ class PortalSyncClient:
                 raise
         raise _PortalSyncProtocolError("reply_asset_retry_exhausted")
 
-    async def fetch_database_snapshot(
-        self,
-        group_id: object,
-        profile_id: object,
-        expected_revision: int = 0,
-        expected_sha256: str = "",
-        *,
-        max_bytes: int = _MAX_PORTAL_DATABASE_SNAPSHOT_BYTES,
-    ) -> tuple[bytes, int, str]:
-        """Fetch and integrity-check one portal-retained SQLite snapshot."""
-
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_profile = str(profile_id or "").strip()
-        if not normalized_group:
-            raise _PortalSyncProtocolError("invalid_database_snapshot_scope")
-        if not _DATABASE_PROFILE_ID_RE.fullmatch(normalized_profile):
-            raise _PortalSyncProtocolError("invalid_database_snapshot_scope")
-        try:
-            revision = int(expected_revision or 0)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise _PortalSyncProtocolError("invalid_database_snapshot_revision") from exc
-        if revision < 0 or revision > 2**31 - 1:
-            raise _PortalSyncProtocolError("invalid_database_snapshot_revision")
-        expected_hash = str(expected_sha256 or "").strip().lower()
-        if expected_hash and not _DATABASE_SNAPSHOT_SHA256_RE.fullmatch(expected_hash):
-            raise _PortalSyncProtocolError("invalid_database_snapshot_hash")
-        maximum = _bounded_integer(
-            max_bytes,
-            _MAX_PORTAL_DATABASE_SNAPSHOT_BYTES,
-            1,
-            _MAX_PORTAL_DATABASE_SNAPSHOT_BYTES,
-        )
-        endpoint = f"/api/sync/v1/database-snapshots/{normalized_group}/{normalized_profile}"
-        timeout = httpx.Timeout(60.0, connect=8.0)
-        client = self._get_http_client("database_snapshot", timeout)
-
-        for attempt in range(2):
-            try:
-                async with client.stream(
-                    "GET", f"{self.base_url}{endpoint}", headers=self.headers
-                ) as response:
-                    status_code = getattr(response, "status_code", None)
-                    if status_code in {401, 403, 404, 409}:
-                        # ``client.stream`` has not read the body yet.  Calling
-                        # ``response.json()`` at this point raises
-                        # httpx.ResponseNotRead in production, which used to
-                        # hide the portal's useful 409 ``code`` and leave only
-                        # the misleading generic ``http_status_409`` in CMD.
-                        error_payload = await self._read_stream_error_payload(response)
-                        if isinstance(error_payload, dict):
-                            code = str(error_payload.get("code", "")).strip().lower()
-                            if re.fullmatch(r"[a-z0-9_]{1,64}", code):
-                                raise _PortalSyncProtocolError(code)
-                        if status_code == 401:
-                            raise _PortalSyncProtocolError("database_snapshot_http_401")
-                        if status_code == 403:
-                            raise _PortalSyncProtocolError("database_snapshot_http_403")
-                        if status_code == 409:
-                            raise _PortalSyncProtocolError("database_snapshot_http_409")
-                    if isinstance(status_code, int) and status_code >= 500:
-                        if attempt == 0:
-                            await asyncio.sleep(_SYNC_RETRY_DELAY_SECONDS)
-                            continue
-                    response.raise_for_status()
-                    headers = getattr(response, "headers", {})
-                    try:
-                        declared_size = int(headers.get("content-length", 0) or 0)
-                    except (TypeError, ValueError, OverflowError):
-                        declared_size = 0
-                    if declared_size > maximum:
-                        raise _PortalSyncProtocolError("database_snapshot_too_large")
-                    chunks: list[bytes] = []
-                    received = 0
-                    async for chunk in response.aiter_bytes():
-                        if not isinstance(chunk, bytes):
-                            raise _PortalSyncProtocolError(
-                                "invalid_database_snapshot_body"
-                            )
-                        received += len(chunk)
-                        if received > maximum:
-                            raise _PortalSyncProtocolError("database_snapshot_too_large")
-                        chunks.append(chunk)
-                    if declared_size and declared_size != received:
-                        raise _PortalSyncProtocolError(
-                            "database_snapshot_size_mismatch"
-                        )
-                    try:
-                        response_revision = int(
-                            headers.get(
-                                "x-database-snapshot-revision",
-                                headers.get("x-snapshot-revision", 0),
-                            )
-                            or 0
-                        )
-                    except (TypeError, ValueError, OverflowError):
-                        response_revision = 0
-                    response_etag = str(headers.get("etag", "") or "").strip()
-                    response_etag = response_etag.strip('"')
-                data = b"".join(chunks)
-                if response_revision <= 0:
-                    raise _PortalSyncProtocolError("invalid_database_snapshot_revision")
-                if revision and response_revision != revision:
-                    raise _PortalSyncProtocolError("database_snapshot_revision_mismatch")
-                digest = hashlib.sha256(data).hexdigest()
-                if expected_hash and not hmac.compare_digest(digest, expected_hash):
-                    raise _PortalSyncProtocolError("database_snapshot_hash_mismatch")
-                if response_etag and _DATABASE_SNAPSHOT_SHA256_RE.fullmatch(response_etag):
-                    if not hmac.compare_digest(response_etag.lower(), digest):
-                        raise _PortalSyncProtocolError("database_snapshot_hash_mismatch")
-                if data[:16] != b"SQLite format 3\x00":
-                    raise _PortalSyncProtocolError("invalid_database_snapshot_body")
-                return data, response_revision, digest
-            except _PortalSyncProtocolError:
-                raise
-            except Exception as exc:
-                error_response = getattr(exc, "response", None)
-                error_status = getattr(error_response, "status_code", None)
-                retryable_status = isinstance(error_status, int) and error_status >= 500
-                if attempt == 0 and (
-                    retryable_status
-                    or self._is_retryable_transport_error(exc)
-                    or self._exception_has_tls_signal(exc)
-                ):
-                    await asyncio.sleep(_SYNC_RETRY_DELAY_SECONDS)
-                    continue
-                raise
-        raise _PortalSyncProtocolError("database_snapshot_retry_exhausted")
 
     @staticmethod
     async def _read_stream_error_payload(response: object) -> dict[str, Any] | None:
@@ -3080,490 +2972,12 @@ class PortalSyncClient:
             self._database_snapshot_upload_pending.pop(pending_key, None)
             self._persist_pending_database_snapshot_uploads()
 
-    async def validate_database_steam_id(
-        self,
-        group_id: object,
-        profile_id: object,
-        steam_id: str,
-    ) -> dict[str, Any]:
-        """Validate one SteamID against the latest FTP database on Linux."""
 
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_profile = str(profile_id or "").strip()
-        normalized_steam = str(steam_id or "").strip()
-        if (
-            not normalized_group
-            or not _DATABASE_PROFILE_ID_RE.fullmatch(normalized_profile)
-            or not re.fullmatch(r"[0-9]{17}", normalized_steam)
-        ):
-            raise _PortalSyncProtocolError("invalid_steam_id")
-        endpoint = f"/api/sync/v1/database-members/{normalized_group}/{normalized_profile}/{normalized_steam}"
-        client = self._get_http_client(
-            "database_member_lookup", httpx.Timeout(60.0, connect=8.0)
-        )
-        try:
-            response = await client.get(f"{self.base_url}{endpoint}", headers=self.headers)
-            if getattr(response, "status_code", None) in {400, 401, 403, 404, 409, 502, 503}:
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = {}
-                code = str(payload.get("code", "") if isinstance(payload, dict) else "").strip().lower()
-                if code:
-                    raise _PortalSyncProtocolError(
-                        code,
-                        payload.get("message", payload.get("detail", "")) if isinstance(payload, dict) else "",
-                    )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                raise _PortalSyncProtocolError("query_error")
-            return result
-        except _PortalSyncProtocolError:
-            raise
-        except Exception as exc:
-            raise _PortalSyncProtocolError("db_unavailable") from exc
 
-    async def query_scum(
-        self,
-        group_id: object,
-        operation: str,
-        argument: object = "",
-    ) -> dict[str, Any]:
-        """Run one SCUM query on Linux instead of the Windows host."""
 
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_operation = str(operation or "").strip().lower()
-        if not normalized_group or normalized_operation not in {"search", "detail"}:
-            raise _PortalSyncProtocolError("invalid_scum_query")
-        value = str(argument or "").strip()
-        query_base_url = self.scum_query_url or self.base_url
-        if not query_base_url:
-            raise _PortalSyncProtocolError("scum_query_failed", "SCUM 中转地址未配置")
-        try:
-            parsed_query_url = urlsplit(query_base_url)
-            query_hostname = (parsed_query_url.hostname or "").strip().lower()
-            query_port = parsed_query_url.port
-            valid_query_url = (
-                parsed_query_url.scheme.lower() == "https"
-                and bool(parsed_query_url.netloc)
-                and bool(query_hostname)
-                and parsed_query_url.username is None
-                and parsed_query_url.password is None
-                and not parsed_query_url.query
-                and not parsed_query_url.fragment
-                and (query_port is None or 1 <= query_port <= 65535)
-            )
-        except ValueError:
-            valid_query_url = False
-            query_hostname = ""
-        if valid_query_url:
-            try:
-                ipaddress.ip_address(query_hostname)
-                valid_query_url = False
-            except ValueError:
-                valid_query_url = bool(
-                    re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", query_hostname)
-                ) and "." in query_hostname and ".." not in query_hostname
-        if not valid_query_url:
-            raise _PortalSyncProtocolError(
-                "invalid_scum_relay_url",
-                "SCUM 中转地址必须是 HTTPS 域名，不能包含账号、密码、查询参数或 IP 地址",
-            )
-        endpoint = f"/api/sync/v1/scum/query/{normalized_group}"
-        client = self._get_http_client(
-            "scum_query", httpx.Timeout(75.0, connect=8.0)
-        )
-        headers = dict(self.headers)
-        headers["Content-Type"] = "application/json"
-        try:
-            response = await client.post(
-                f"{query_base_url}{endpoint}",
-                headers=headers,
-                json={
-                    "client_id": self.client_id,
-                    "operation": normalized_operation,
-                    "argument": value[:128],
-                },
-            )
-            if getattr(response, "status_code", None) in {
-                400,
-                401,
-                403,
-                404,
-                409,
-                502,
-                503,
-            }:
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = {}
-                code = str(
-                    payload.get("code", "") if isinstance(payload, dict) else ""
-                ).strip().lower()
-                if code:
-                    detail = (
-                        payload.get("detail", payload.get("message", ""))
-                        if isinstance(payload, dict)
-                        else ""
-                    )
-                    raise _PortalSyncProtocolError(code, detail)
-                status_code = getattr(response, "status_code", None)
-                if status_code == 404:
-                    raise _PortalSyncProtocolError(
-                        "group_not_synced",
-                        "网页尚未收到本群最新配置，请等待 Windows 同步完成后重试",
-                    )
-                if status_code in {401, 403}:
-                    raise _PortalSyncProtocolError(
-                        "sync_authentication",
-                        "网页同步令牌或 Card Pepper 校验失败",
-                    )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict) or not result.get("success", True):
-                raise _PortalSyncProtocolError("scum_query_failed")
-            return result
-        except _PortalSyncProtocolError:
-            raise
-        except Exception as exc:
-            raise _PortalSyncProtocolError("scum_query_failed") from exc
 
-    async def rename_database_member(
-        self,
-        group_id: object,
-        profile_id: object,
-        steam_id: str,
-        player_name: str,
-    ) -> dict[str, Any]:
-        """Rename a validated player on Linux without downloading the DB."""
 
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_profile = str(profile_id or "").strip()
-        normalized_steam = str(steam_id or "").strip()
-        if (
-            not normalized_group
-            or not _DATABASE_PROFILE_ID_RE.fullmatch(normalized_profile)
-            or not re.fullmatch(r"[0-9]{17}", normalized_steam)
-        ):
-            raise _PortalSyncProtocolError("invalid_rename")
-        endpoint = f"/api/sync/v1/database-members/{normalized_group}/{normalized_profile}/{normalized_steam}/rename"
-        client = self._get_http_client("database_member_rename", httpx.Timeout(120.0, connect=8.0))
-        headers = dict(self.headers)
-        headers["Content-Type"] = "application/json"
-        try:
-            response = await client.post(
-                f"{self.base_url}{endpoint}",
-                headers=headers,
-                json={"player_name": str(player_name or "")[:255]},
-            )
-            if getattr(response, "status_code", None) in {400, 401, 403, 404, 409, 502, 503}:
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = {}
-                code = str(payload.get("code", "") if isinstance(payload, dict) else "").strip().lower()
-                if code:
-                    raise _PortalSyncProtocolError(
-                        code,
-                        payload.get("message", payload.get("detail", "")) if isinstance(payload, dict) else "",
-                    )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                raise _PortalSyncProtocolError("database_mutation_failed")
-            return result
-        except _PortalSyncProtocolError:
-            raise
-        except Exception as exc:
-            raise _PortalSyncProtocolError("database_mutation_failed") from exc
 
-    async def mutate_database_signin(
-        self,
-        group_id: object,
-        profile_id: object,
-        *,
-        steam_id: str,
-        reward: int,
-        player_name: str = "",
-        sign_date: str = "",
-        currency_column: str = "amount",
-        period_mode: str = "daily",
-        reward_config: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Apply one sign-in transaction on the Linux portal database.
-
-        Only the mutation intent crosses the Windows boundary. The portal
-        reads the latest FTP SQLite file and performs a compare-and-swap write,
-        so another user's change is never replaced by a stale Windows file.
-        """
-
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_profile = str(profile_id or "").strip()
-        if not normalized_group or not _DATABASE_PROFILE_ID_RE.fullmatch(normalized_profile):
-            raise _PortalSyncProtocolError("invalid_database_snapshot_scope")
-        body = {
-            "steam_id": str(steam_id or "").strip(),
-            "reward": int(reward),
-            "player_name": str(player_name or "")[:128],
-            "sign_date": str(sign_date or "")[:32],
-            "currency_column": str(currency_column or "amount")[:32],
-            "period_mode": str(period_mode or "daily")[:16],
-            "reward_config": dict(reward_config) if isinstance(reward_config, Mapping) else {},
-        }
-        endpoint = f"/api/sync/v1/database-mutations/{normalized_group}/{normalized_profile}"
-        client = self._get_http_client(
-            "database_mutation", httpx.Timeout(120.0, connect=8.0)
-        )
-        headers = dict(self.headers)
-        headers["Content-Type"] = "application/json"
-        try:
-            response = await client.post(
-                f"{self.base_url}{endpoint}", headers=headers, json=body
-            )
-            status_code = getattr(response, "status_code", None)
-            if status_code in {400, 401, 403, 404, 409, 502, 503}:
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = {}
-                code = str(payload.get("code", "") if isinstance(payload, dict) else "").strip().lower()
-                if code:
-                    raise _PortalSyncProtocolError(
-                        code,
-                        payload.get("message", payload.get("detail", "")) if isinstance(payload, dict) else "",
-                    )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                raise _PortalSyncProtocolError("database_mutation_failed")
-            return result
-        except _PortalSyncProtocolError:
-            raise
-        except Exception as exc:
-            raise _PortalSyncProtocolError("database_mutation_failed") from exc
-
-    async def reset_database_signin(
-        self,
-        group_id: object,
-        profile_id: object,
-        *,
-        steam_id: str,
-        sign_date: str,
-        reward: int | None = None,
-        remove_reward: bool = True,
-        currency_column: str = "amount",
-    ) -> dict[str, Any]:
-        """Remove one authoritative server sign-in row without a Windows snapshot upload."""
-
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_profile = str(profile_id or "").strip()
-        if not normalized_group or not _DATABASE_PROFILE_ID_RE.fullmatch(normalized_profile):
-            raise _PortalSyncProtocolError("invalid_database_snapshot_scope")
-        body = {
-            "steam_id": str(steam_id or "").strip(),
-            "sign_date": str(sign_date or "")[:32],
-            "reward": reward,
-            "remove_reward": bool(remove_reward),
-            "currency_column": str(currency_column or "amount")[:32],
-        }
-        endpoint = f"/api/sync/v1/database-mutations/{normalized_group}/{normalized_profile}/reset"
-        client = self._get_http_client(
-            "database_mutation", httpx.Timeout(120.0, connect=8.0)
-        )
-        headers = dict(self.headers)
-        headers["Content-Type"] = "application/json"
-        try:
-            response = await client.post(f"{self.base_url}{endpoint}", headers=headers, json=body)
-            if getattr(response, "status_code", None) in {400, 401, 403, 404, 409, 502, 503}:
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = {}
-                code = str(payload.get("code", "") if isinstance(payload, dict) else "").strip().lower()
-                if code:
-                    raise _PortalSyncProtocolError(
-                        code,
-                        payload.get("message", payload.get("detail", "")) if isinstance(payload, dict) else "",
-                    )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                raise _PortalSyncProtocolError("database_mutation_failed")
-            return result
-        except _PortalSyncProtocolError:
-            raise
-        except Exception as exc:
-            raise _PortalSyncProtocolError("database_mutation_failed") from exc
-
-    async def _recover_unacknowledged_local_database_snapshots(
-        self, groups: object
-    ) -> None:
-        """Recover a committed local reward left by an older client build.
-
-        Before 1.11.112 failed uploads lived only in memory. On the first
-        heartbeat after an upgrade, compare each configured local SQLite file
-        with its last portal hash and enqueue one safe, base-hash-protected
-        upload when the local file is newer. A remote revision conflict is
-        discarded so the normal pull path can replace the stale local copy.
-        """
-
-        if self._database_snapshot_recovery_checked:
-            return
-        self._database_snapshot_recovery_checked = True
-        if not isinstance(groups, dict):
-            return
-        for group_id, config in groups.items():
-            safe_group_id = self._valid_failure_group_id(group_id)
-            if not safe_group_id:
-                continue
-            for item in self._database_snapshot_requests(config):
-                pending_key = f"{safe_group_id}:{item['profile_id']}"
-                if pending_key in self._database_snapshot_upload_pending:
-                    continue
-                local_path = self._local_database_snapshot_path(item["path"])
-                if local_path is None or not local_path.is_file():
-                    continue
-                try:
-                    data = local_path.read_bytes()
-                except OSError:
-                    continue
-                if (
-                    not data
-                    or len(data) > _MAX_PORTAL_DATABASE_SNAPSHOT_BYTES
-                    or data[:16] != b"SQLite format 3\x00"
-                ):
-                    continue
-                digest = hashlib.sha256(data).hexdigest()
-                if hmac.compare_digest(digest, item["sha256"]):
-                    continue
-                self._remember_pending_database_snapshot_upload(
-                    pending_key,
-                    {
-                        "group_id": safe_group_id,
-                        "profile_id": item["profile_id"],
-                        "path": item["path"],
-                        "revision": item["revision"],
-                        "sha256": item["sha256"],
-                    },
-                )
-                _print_sync_group_action(
-                    "网页数据库快照补传",
-                    safe_group_id,
-                    detail=(
-                        f"数据库 {item['profile_name']}；检测到 Windows 本地 SQLite 已更新，"
-                        "正在按网页版本和基础哈希安全回传"
-                    ),
-                )
-
-    async def upload_database_snapshot(
-        self,
-        group_id: object,
-        profile_id: object,
-        path: object,
-        expected_revision: object,
-        expected_sha256: object,
-        *,
-        _record_pending: bool = True,
-    ) -> dict[str, Any]:
-        """Upload one changed local SQLite snapshot through the portal."""
-
-        normalized_group = self._valid_failure_group_id(group_id)
-        normalized_profile = str(profile_id or "").strip()
-        try:
-            revision = int(expected_revision or 0)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise _PortalSyncProtocolError("invalid_database_snapshot_revision") from exc
-        expected = str(expected_sha256 or "").strip().lower()
-        local_path = self._local_database_snapshot_path(path)
-        if (
-            not normalized_group
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", normalized_profile)
-            or revision <= 0
-            or not _DATABASE_SNAPSHOT_SHA256_RE.fullmatch(expected)
-            or local_path is None
-            or not local_path.is_file()
-        ):
-            raise _PortalSyncProtocolError("invalid_database_snapshot")
-        try:
-            data = local_path.read_bytes()
-        except OSError as exc:
-            raise _PortalSyncProtocolError("database_snapshot_read_failed") from exc
-        if (
-            len(data) > _MAX_PORTAL_DATABASE_SNAPSHOT_BYTES
-            or data[:16] != b"SQLite format 3\x00"
-        ):
-            raise _PortalSyncProtocolError("invalid_database_snapshot_body")
-        digest = hashlib.sha256(data).hexdigest()
-        # ``expected`` is the hash of the revision used to download the
-        # local snapshot.  A successful reward necessarily changes the file,
-        # so the current body hash must be sent separately.
-        pending_key = f"{normalized_group}:{normalized_profile}"
-        endpoint = f"/api/sync/v1/database-snapshots/{normalized_group}/{normalized_profile}"
-        headers = dict(self.headers)
-        headers.update(
-            {
-                "Content-Type": "application/vnd.sqlite3",
-                "X-Database-Snapshot-Revision": str(revision),
-                "X-Database-Snapshot-SHA256": digest,
-                "X-Database-Snapshot-Base-SHA256": expected,
-            }
-        )
-        client = self._get_http_client(
-            "database_snapshot_upload", httpx.Timeout(120.0, connect=8.0)
-        )
-        try:
-            response = await client.post(
-                f"{self.base_url}{endpoint}", headers=headers, content=data
-            )
-            status_code = getattr(response, "status_code", None)
-            if status_code in {401, 403, 404, 409, 413, 502}:
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = {}
-                code = str(payload.get("code", "") if isinstance(payload, dict) else "").strip()
-                if code:
-                    raise _PortalSyncProtocolError(code)
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict) or result.get("success") is not True:
-                raise _PortalSyncProtocolError("database_snapshot_upload_failed")
-            new_revision = int(result.get("revision", 0) or 0)
-            new_sha256 = str(result.get("sha256", "") or "").strip().lower()
-            if new_revision <= revision or not hmac.compare_digest(new_sha256, digest):
-                raise _PortalSyncProtocolError("database_snapshot_upload_unconfirmed")
-            self._forget_pending_database_snapshot_upload(pending_key)
-            self._database_snapshot_local_cache.pop(str(local_path), None)
-            self._update_local_database_snapshot_metadata(
-                normalized_group,
-                normalized_profile,
-                str(path),
-                new_revision,
-                new_sha256,
-            )
-            return result
-        except _PortalSyncProtocolError:
-            if _record_pending:
-                self._remember_pending_database_snapshot_upload(pending_key, {
-                    "group_id": normalized_group,
-                    "profile_id": normalized_profile,
-                    "path": str(path),
-                    "revision": revision,
-                    "sha256": expected,
-                })
-            raise
-        except Exception as exc:
-            if _record_pending:
-                self._remember_pending_database_snapshot_upload(pending_key, {
-                    "group_id": normalized_group,
-                    "profile_id": normalized_profile,
-                    "path": str(path),
-                    "revision": revision,
-                    "sha256": expected,
-                })
-            raise _PortalSyncProtocolError("database_snapshot_upload_failed") from exc
 
     @staticmethod
     def _update_local_database_snapshot_metadata(
@@ -3601,39 +3015,6 @@ class PortalSyncClient:
                 profile_id,
             )
 
-    async def _retry_pending_database_snapshot_uploads(self) -> None:
-        """Retry at most one pending database write per heartbeat."""
-
-        pending = next(iter(self._database_snapshot_upload_pending.values()), None)
-        if not isinstance(pending, dict):
-            return
-        try:
-            await self.upload_database_snapshot(
-                pending.get("group_id", ""),
-                pending.get("profile_id", ""),
-                pending.get("path", ""),
-                pending.get("revision", 0),
-                pending.get("sha256", ""),
-                _record_pending=False,
-            )
-        except Exception as exc:
-            code = str(getattr(exc, "code", "") or "").strip().lower()
-            if code in {
-                "database_snapshot_conflict",
-                "database_snapshot_missing",
-                "database_ftp_not_configured",
-            }:
-                # The portal has a newer source state or no writable FTP
-                # binding. Do not retry the old local body forever; the normal
-                # snapshot pull path will reconcile a newer remote revision.
-                pending_key = f"{pending.get('group_id', '')}:{pending.get('profile_id', '')}"
-                self._forget_pending_database_snapshot_upload(pending_key)
-            logger.warning(
-                "网页数据库快照补传失败：群=%s 数据库=%s 错误=%s",
-                pending.get("group_id", ""),
-                pending.get("profile_id", ""),
-                self._sync_error_summary(exc),
-            )
 
     @staticmethod
     def _database_profile_label(item: object) -> str:
@@ -3763,135 +3144,7 @@ class PortalSyncClient:
         except (OSError, RuntimeError, ValueError):
             return False
 
-    def _queue_database_snapshot_cache(
-        self,
-        group_id: object,
-        config: object,
-        *,
-        force: bool = False,
-    ) -> bool:
-        """Schedule one non-blocking database snapshot cache pass."""
 
-        safe_group_id = self._valid_failure_group_id(group_id)
-        requests = self._database_snapshot_requests(config)
-        if not safe_group_id or not requests:
-            if safe_group_id:
-                self._database_snapshot_retry_at.pop(safe_group_id, None)
-            return False
-        pending_upload_keys = set(self._database_snapshot_upload_pending)
-        pending = [
-            item
-            for item in requests
-            if f"{safe_group_id}:{item['profile_id']}" not in pending_upload_keys
-            and (force
-            or not self._database_snapshot_local_matches(item["path"], item["sha256"])
-            )
-        ]
-        if not pending:
-            self._database_snapshot_retry_at.pop(safe_group_id, None)
-            return False
-        active = self._database_snapshot_tasks.get(safe_group_id)
-        if active is not None and not active.done():
-            return False
-        now = int(time.time())
-        if not force and now < self._database_snapshot_retry_at.get(safe_group_id, 0):
-            return False
-        try:
-            task = asyncio.create_task(
-                self._cache_database_snapshots_for_group(safe_group_id, pending),
-                name=f"joker-portal-database-snapshots-{safe_group_id}",
-            )
-        except RuntimeError:
-            return False
-        self._database_snapshot_tasks[safe_group_id] = task
-        task.add_done_callback(
-            lambda finished, current_group_id=safe_group_id: self._finish_database_snapshot_cache(
-                current_group_id, finished
-            )
-        )
-        return True
-
-    async def _cache_database_snapshots_for_group(
-        self, group_id: str, requests: list[dict[str, Any]]
-    ) -> None:
-        failed = 0
-        try:
-            for item in requests:
-                profile_id = str(item.get("profile_id", "") or "")
-                profile_label = self._database_profile_label(item)
-                _print_sync_group_action(
-                    "网页数据库快照拉取",
-                    group_id,
-                    detail=(
-                        f"数据库 {profile_label}；版本 {item.get('revision', 0)}；"
-                        "配置已应用，正在从网页关联的远程 FTP 获取数据库"
-                    ),
-                )
-                try:
-                    data, revision, digest = await self.fetch_database_snapshot(
-                        group_id,
-                        item["profile_id"],
-                        expected_revision=item["revision"],
-                        expected_sha256=item["sha256"],
-                    )
-                    if revision != item["revision"] or digest != item["sha256"]:
-                        raise _PortalSyncProtocolError("database_snapshot_metadata_mismatch")
-                    materialize_database_snapshot(item["path"], data, digest)
-                    self._database_snapshot_last_errors.pop(
-                        f"{group_id}:{profile_id}", None
-                    )
-                    self._database_snapshot_local_cache.pop(
-                        str((Path(__file__).resolve().parent.parent / item["path"]).resolve()),
-                        None,
-                    )
-                    _print_sync_group_action(
-                        "网页数据库快照已写入本地",
-                        group_id,
-                        detail=(
-                            f"数据库 {profile_label}；版本 {revision}；"
-                            "Windows 本地缓存已更新，签到将使用该远程 FTP 数据库"
-                        ),
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    failed += 1
-                    summary = self._sync_error_summary(exc)
-                    self._database_snapshot_last_errors[
-                        f"{group_id}:{profile_id}"
-                    ] = summary
-                    logger.warning(
-                        "网页数据库快照缓存失败：群=%s 数据库=%s 错误=%s 详细=%s",
-                        group_id,
-                        profile_id,
-                        summary,
-                        str(getattr(exc, "detail", "") or "")[:240] or "-",
-                    )
-                    _print_sync_group_action(
-                        "网页数据库快照拉取失败",
-                        group_id,
-                        detail=f"数据库 {profile_label}；原因：{summary}",
-                    )
-            if failed:
-                retry_seconds = _DEFAULT_DATABASE_SNAPSHOT_RETRY_SECONDS
-                if any(
-                    str(value) == "game_card_heartbeat_inactive"
-                    for key, value in self._database_snapshot_last_errors.items()
-                    if key.startswith(f"{group_id}:")
-                ):
-                    retry_seconds = _INACTIVE_GAME_CARD_RETRY_SECONDS
-                self._database_snapshot_retry_at[group_id] = int(time.time()) + retry_seconds
-            else:
-                self._database_snapshot_retry_at[group_id] = int(time.time()) + _DEFAULT_DATABASE_SNAPSHOT_RETRY_SECONDS
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._database_snapshot_retry_at[group_id] = int(time.time()) + _DEFAULT_DATABASE_SNAPSHOT_RETRY_SECONDS
-            logger.warning(
-                "网页数据库快照缓存任务异常：群=%s 错误=%s",
-                group_id,
-                self._sync_error_summary(exc),
-            )
 
     def _finish_database_snapshot_cache(self, group_id: str, task: asyncio.Task) -> None:
         if self._database_snapshot_tasks.get(group_id) is task:
@@ -4012,12 +3265,12 @@ class PortalSyncClient:
 
     async def aclose(self) -> None:
         """Cancel portal asset/database work when sync is reconfigured."""
-        await self._close_control_websocket()
         tasks = tuple(self._reply_asset_tasks.values()) + tuple(
             self._database_snapshot_tasks.values()
-        )
+        ) + tuple(self._runtime_summary_tasks.values())
         self._reply_asset_tasks.clear()
         self._database_snapshot_tasks.clear()
+        self._runtime_summary_tasks.clear()
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -4224,128 +3477,10 @@ class PortalSyncClient:
             # a heartbeat failure alone must never discard local data.
             logger.debug("网页轻量心跳失败", exc_info=True)
 
-    def _control_websocket_url(self) -> str:
-        """Build the portal-owned outbound control socket URL."""
-
-        try:
-            parsed = urlsplit(self.base_url)
-        except ValueError:
-            return ""
-        if parsed.scheme.lower() != "https" or not parsed.netloc:
-            return ""
-        base_path = parsed.path.rstrip("/")
-        return parsed._replace(
-            scheme="wss",
-            path=f"{base_path}{_CONTROL_WEBSOCKET_PATH}",
-            query="",
-            fragment="",
-        ).geturl()
-
-    async def _close_control_websocket(self) -> None:
-        """Stop the optional notification socket without affecting HTTPS sync."""
-
-        self._control_stop_event.set()
-        task = self._control_task
-        self._control_task = None
-        self._control_connected = False
-        if task is None or task.done() or task is asyncio.current_task():
-            return
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    async def _run_control_websocket(self) -> None:
-        """Wake the sync loop immediately after Linux saves a group revision."""
-
-        endpoint = self._control_websocket_url()
-        if not endpoint:
-            return
-        timeout = aiohttp.ClientTimeout(total=None, connect=10.0, sock_read=None)
-        connector = aiohttp.TCPConnector(limit=1, ttl_dns_cache=300)
-        async with aiohttp.ClientSession(
-            timeout=timeout,
-            connector=connector,
-            trust_env=False,
-        ) as session:
-            while not self._control_stop_event.is_set():
-                try:
-                    headers = {
-                        "Authorization": f"Bearer {self.token}",
-                        "X-Joker-Client": self.client_id,
-                    }
-                    async with session.ws_connect(
-                        endpoint,
-                        headers=headers,
-                        heartbeat=20.0,
-                        max_msg_size=64 * 1024,
-                    ) as websocket:
-                        self._control_connected = True
-                        await websocket.send_json(
-                            {
-                                "type": "hello",
-                                "protocol": _CONTROL_WEBSOCKET_PROTOCOL,
-                                "client_id": self.client_id,
-                            }
-                        )
-                        async for incoming in websocket:
-                            if incoming.type == aiohttp.WSMsgType.TEXT:
-                                try:
-                                    message = json.loads(incoming.data)
-                                except (TypeError, ValueError, json.JSONDecodeError):
-                                    continue
-                                if not isinstance(message, dict):
-                                    continue
-                                message_type = str(message.get("type", "")).strip().lower()
-                                if message_type == "config_changed":
-                                    group_id = self._valid_failure_group_id(
-                                        message.get("group_id")
-                                    )
-                                    try:
-                                        revision = int(message.get("revision", 0) or 0)
-                                    except (TypeError, ValueError, OverflowError):
-                                        revision = 0
-                                    if group_id and revision > 0:
-                                        # Do not accept a config payload on the
-                                        # socket. The normal token-authenticated
-                                        # exchange remains the only source.
-                                        self.request_sync()
-                                        logger.debug(
-                                            "收到网页分群配置通知 group=%s revision=%s",
-                                            group_id,
-                                            revision,
-                                        )
-                                elif message_type == "ping":
-                                    await websocket.send_json({"type": "ping"})
-                            elif incoming.type in {
-                                aiohttp.WSMsgType.CLOSE,
-                                aiohttp.WSMsgType.CLOSED,
-                                aiohttp.WSMsgType.ERROR,
-                            }:
-                                break
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # The periodic HTTPS exchange is the durable fallback.
-                    # Keep control-channel failures out of user-facing sync
-                    # errors because this optional latency optimization cannot
-                    # make existing saved data unavailable.
-                    logger.debug("网页配置通知通道暂不可用", exc_info=True)
-                finally:
-                    self._control_connected = False
-                try:
-                    await asyncio.wait_for(
-                        self._control_stop_event.wait(),
-                        timeout=_CONTROL_WEBSOCKET_RECONNECT_SECONDS,
-                    )
-                except asyncio.TimeoutError:
-                    pass
-
     async def run_forever(self) -> None:
         if not self.configured:
             logger.warning("网页同步未启动：%s", self.configuration_error)
             return
-        self._control_stop_event.clear()
-        if self._control_task is None or self._control_task.done():
-            self._control_task = asyncio.create_task(self._run_control_websocket())
         logger.debug("网页数据同步已启动：%s（间隔 %ss）", self.base_url, self.interval_seconds)
         try:
             while True:
@@ -4386,19 +3521,8 @@ class PortalSyncClient:
 
     async def sync_once(self) -> dict[str, Any]:
         groups, configs_complete, configs_readable = _load_group_configs_for_sync()
-        if configs_readable:
-            await self._recover_unacknowledged_local_database_snapshots(groups)
-        # FTP snapshot writes are maintenance work, not the Windows heartbeat.
-        # Keep them bounded so a slow/locked SQLite file cannot make the portal
-        # mark this client offline before the normal exchange updates last_seen.
-        try:
-            await asyncio.wait_for(
-                self._retry_pending_database_snapshot_uploads(), timeout=1.0
-            )
-        except asyncio.TimeoutError:
-            logger.debug("网页数据库快照补传仍在后台重试，本轮优先保持网页心跳")
         authorizations, auth_complete = _load_authorizations_for_sync()
-        game_authorizations, game_auth_complete = _load_game_authorizations_for_sync()
+        game_authorizations, game_auth_complete = {}, False
         # Configuration and authorization are two independent local sources.
         # A damaged auth.json must not block a readable group configuration
         # (otherwise every web pull remains stuck at "等待连接"), but it must
@@ -4687,6 +3811,7 @@ class PortalSyncClient:
         } & scoped_config_group_ids
         runtime_pending_group_ids = (
             self._runtime_dirty_group_ids | self._runtime_pending_ack_group_ids
+            | set(self._runtime_summary_tasks)
         ) & scoped_config_group_ids
         runtime_immediate = bool(
             runtime_priority_group_ids
@@ -4696,19 +3821,22 @@ class PortalSyncClient:
             runtime_immediate
             or time.monotonic() >= self._next_runtime_summary_at
         )
+        config_upload_pending = any(isinstance(item.get("config"), dict) for item in changed_groups)
         runtime_group_ids = (
             self._runtime_summary_group_ids(
                 scoped_config_group_ids,
                 changed_groups,
                 runtime_pending_group_ids,
             )
-            if config_source_complete and not scope_probe and runtime_refresh_due
+            if config_source_complete and not scope_probe and runtime_refresh_due and not config_upload_pending
             else []
         )
-        current_runtime_summaries = {
-            group_id: self._build_runtime_summary(group_id)
-            for group_id in runtime_group_ids
-        }
+        if config_upload_pending and runtime_refresh_due:
+            # Configuration must not wait for full member/message summaries.
+            # Send those in the immediate follow-up after this upload is ACKed.
+            self.request_sync()
+        current_runtime_summaries = self._collect_runtime_summaries(runtime_group_ids)
+        runtime_group_ids = list(current_runtime_summaries)
         runtime_summaries = {
             group_id: summary
             for group_id, summary in current_runtime_summaries.items()
@@ -5090,6 +4218,7 @@ class PortalSyncClient:
             # exchange instead.
             for group_id in refresh_group_ids:
                 self._last_uploaded.pop(group_id, None)
+                self._forced_config_group_ids.add(group_id)
             self.request_sync()
             logger.debug(
                 "网页登录请求补传 %s 个本地群快照，已安排立即同步",
@@ -5282,8 +4411,6 @@ class PortalSyncClient:
                 acknowledged_config_cache[group_id] = applied[-1]["config"]
                 if _config_has_portal_reply_assets(merged):
                     reply_asset_configs[group_id] = merged
-                if self._database_snapshot_requests(merged):
-                    database_snapshot_configs[group_id] = merged
             except Exception as exc:
                 summary = self._failure_summary("local_apply_failed", exc)
                 self._remember_failure(group_id, revision, summary)
@@ -5383,6 +4510,8 @@ class PortalSyncClient:
         # Do not revive a cache entry the scope negotiation intentionally
         # invalidated for a newly bound/released group.
         for group_id in acknowledged_group_ids:
+            if group_id in refresh_group_ids:
+                continue
             if group_id in scope_cache_invalidations:
                 continue
             cached_payload = current_groups.get(group_id)
@@ -5407,13 +4536,6 @@ class PortalSyncClient:
         # Database snapshots follow the same post-ACK, non-blocking pattern as
         # reply assets.  The descriptor carries only a local relative path,
         # revision and checksum; FTP credentials remain portal-side.
-        for group_id, merged in database_snapshot_configs.items():
-            queued_database_snapshot_caches += int(
-                # A portal save is an authoritative revision change. Force one
-                # fresh fetch now so a stale local SQLite file cannot be used
-                # between ACK and the next periodic retry.
-                self._queue_database_snapshot_cache(group_id, merged, force=True)
-            )
         # A Windows restart can occur after the portal configuration was ACKed
         # but before a previous image cache finished.  Reconsider local rules
         # on each heartbeat; the per-group next-at map above makes this a
@@ -5422,9 +4544,6 @@ class PortalSyncClient:
             for group_id, config in groups.items():
                 queued_reply_asset_caches += int(
                     self._queue_reply_asset_cache(group_id, config)
-                )
-                queued_database_snapshot_caches += int(
-                    self._queue_database_snapshot_cache(group_id, config)
                 )
 
         self.last_success_at = int(time.time())

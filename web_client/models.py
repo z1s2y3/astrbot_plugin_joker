@@ -50,7 +50,9 @@ class User(Base):
     can_view_console: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     groups: Mapped[list["GroupAccess"]] = relationship(
@@ -77,7 +79,9 @@ class GroupAccess(Base):
     role: Mapped[str] = mapped_column(String(16), default="owner", nullable=False)
     card_fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     card_mask: Mapped[str] = mapped_column(String(64), nullable=False)
-    activated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    activated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="groups")
@@ -116,7 +120,9 @@ class GroupConfigSnapshot(Base):
         String(64), default="", index=True, nullable=False
     )
     auth_card_mask: Mapped[str] = mapped_column(String(64), default="", nullable=False)
-    auth_activated_at: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    auth_activated_at: Mapped[int] = mapped_column(
+        BigInteger, default=0, nullable=False
+    )
     auth_user_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
     # A customer login can ask the next Windows heartbeat to re-upload the
     # current projection.  The portal never initiates a connection to the
@@ -125,13 +131,17 @@ class GroupConfigSnapshot(Base):
     refresh_requested: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False
     )
+    refresh_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
+    refresh_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
     # Read-only runtime projection sent by the Windows bot.  It is kept
     # separate from config_json so a web save can never erase blacklist,
     # statistics, kick counters, or other live records.
     runtime_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
-    runtime_updated_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True
-    )
+    runtime_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class GroupClientSync(Base):
@@ -145,7 +155,9 @@ class GroupClientSync(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     group_id: Mapped[str] = mapped_column(String(32), index=True)
     client_id: Mapped[str] = mapped_column(String(64), index=True)
-    applied_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    applied_revision: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     sync_error: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     pull_requested: Mapped[bool] = mapped_column(
@@ -155,9 +167,7 @@ class GroupClientSync(Base):
     # group configuration. Keeping it here prevents a second Windows bot from
     # replacing the first Windows bot's observed accounts or live panels.
     runtime_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
-    runtime_updated_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True
-    )
+    runtime_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class GameAuthorization(Base):
@@ -167,7 +177,9 @@ class GameAuthorization(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     group_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
-    client_id: Mapped[str] = mapped_column(String(64), default="", index=True, nullable=False)
+    client_id: Mapped[str] = mapped_column(
+        String(64), default="", index=True, nullable=False
+    )
     state: Mapped[str] = mapped_column(
         String(16), default="missing", server_default="missing", nullable=False
     )
@@ -178,13 +190,8 @@ class GameAuthorization(Base):
     card_mask: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     activated_at: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     user_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
-    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True
-    )
-    # These columns were used by older releases for the IM3 card.  They remain
-    # nullable-in-practice compatibility storage so an upgrade can migrate
-    # existing rows without losing a credential.  New code must use
-    # ``Im3Authorization`` and must never write these fields.
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Existing tables require values for these retired, non-null columns.
     websocket_key_ciphertext: Mapped[str] = mapped_column(
         String(2048), default="", nullable=False
     )
@@ -198,36 +205,6 @@ class GameAuthorization(Base):
         BigInteger, default=0, nullable=False
     )
     websocket_validation_version: Mapped[str] = mapped_column(
-        String(16), default="", nullable=False
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=utcnow, onupdate=utcnow, nullable=False
-    )
-
-
-class Im3Authorization(Base):
-    """One group's externally issued IM3 website card.
-
-    This is intentionally separate from :class:`GameAuthorization`: the IM3
-    card belongs to another service and grants no game permission by itself.
-    The owner-generated game card and its heartbeat are checked independently
-    before game features or IM3-backed game operations are allowed.
-    """
-
-    __tablename__ = "portal_im3_authorizations"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    group_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
-    client_id: Mapped[str] = mapped_column(String(64), default="", index=True, nullable=False)
-    key_ciphertext: Mapped[str] = mapped_column(
-        String(2048), default="", nullable=False
-    )
-    key_mask: Mapped[str] = mapped_column(String(80), default="", nullable=False)
-    state: Mapped[str] = mapped_column(
-        String(16), default="missing", server_default="missing", nullable=False
-    )
-    verified_at: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
-    validation_version: Mapped[str] = mapped_column(
         String(16), default="", nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
@@ -406,7 +383,9 @@ class PortalConsoleEvent(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     event_id: Mapped[str] = mapped_column(String(80), unique=True, index=True)
-    client_id: Mapped[str] = mapped_column(String(64), default="", index=True, nullable=False)
+    client_id: Mapped[str] = mapped_column(
+        String(64), default="", index=True, nullable=False
+    )
     group_id: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     action: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     user_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
@@ -429,8 +408,12 @@ class PortalConsoleEvent(Base):
     # counters). Keeping it separate from message_content lets the
     # member-history API render a full record without storing media bytes.
     message_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    occurred_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, index=True, nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, index=True, nullable=False
+    )
 
 
 class PortalReplyAsset(Base):
@@ -498,6 +481,46 @@ class PortalDatabaseSnapshot(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class PortalDatabaseArchive(Base):
+    """Immutable game database versions, independent of live profile deletion."""
+
+    __tablename__ = "portal_database_archives"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id",
+            "group_id",
+            "profile_id",
+            "sha256",
+            name="uq_portal_database_archive_hash",
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_user_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    group_id: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(48), index=True, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    database_data: Mapped[bytes] = mapped_column(
+        LargeBinary().with_variant(LONGBLOB, "mysql"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, nullable=False
+    )
+
+
+class PortalDatabaseArchiveChunk(Base):
+    """Compressed content blocks shared by one owner's archived versions."""
+
+    __tablename__ = "portal_database_archive_chunks"
+    owner_user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    compressed_data: Mapped[bytes] = mapped_column(
+        LargeBinary().with_variant(MEDIUMBLOB, "mysql"), nullable=False
     )
 
 

@@ -22,7 +22,7 @@
       <td><span class="pill {{ 'active' if item.auth.active else 'expired' }}">{{ item.auth.expire_text }}</span></td>
       <td><span class="pill {{ 'active' if item.sync.online else 'expired' }}" title="{{ item.sync.detail|default('') }}">{{ item.sync.badge|default(item.sync.text) }}</span></td>
       <td>{{ '✅️ 开机' if item.powered_on else '❌️ 关机' }}</td><td>{{ item.enabled_count }} 项</td><td>{{ '存在' if item.configured else '未创建' }}</td>
-      <td class="table-actions"><a class="button ghost small" href="/admin/groups/{{ item.group_id }}">配置</a>{% if item.access %}<form method="post" action="/admin/groups/{{ item.group_id }}/unbind" data-confirm="确定移除这个网页群组登记吗？Windows 授权和本地群配置会保留。"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button danger small">删除网页登记</button></form>{% endif %}</td>
+      <td class="table-actions"><a class="button ghost small" href="/admin/groups/{{ item.group_id }}">配置</a><a class="button ghost small" href="/admin/groups/{{ item.group_id }}#group-message-history">聊天记录</a>{% if item.access %}<form method="post" action="/admin/groups/{{ item.group_id }}/unbind" data-confirm="确定移除这个网页群组登记吗？Windows 授权和本地群配置会保留。"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button danger small">删除网页登记</button></form>{% endif %}</td>
     </tr>{% else %}<tr><td colspan="9" class="muted">暂无分群记录</td></tr>{% endfor %}</tbody>
   </table></div>
   {% set pagination = group_pagination %}{% include "_pagination.html" %}

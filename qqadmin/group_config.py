@@ -253,6 +253,12 @@ def _atomic_write_json(path: Path | str, data: dict) -> None:
         raise
 
 
+try:
+    from ..feature_catalog import retire_server_config
+except ImportError:
+    from feature_catalog import retire_server_config
+
+
 def _read_group_config_unlocked(group_id: str) -> dict:
     """Load a config while the caller holds _cache_lock."""
     config_file = get_group_config_file(group_id)
@@ -261,7 +267,13 @@ def _read_group_config_unlocked(group_id: str) -> dict:
     try:
         with open(config_file, "r", encoding="utf-8") as f:
             config = json.load(f)
-        return config if isinstance(config, dict) else {}
+        if isinstance(config, dict):
+            cleaned = deepcopy(config)
+            retire_server_config(cleaned)
+            if cleaned != config:
+                _atomic_write_json(config_file, cleaned)
+            return cleaned
+        return {}
     except Exception as e:
         logger.error(f"加载群组 {group_id} 配置失败: {e}")
         return {}
@@ -270,6 +282,7 @@ def _read_group_config_unlocked(group_id: str) -> dict:
 def _save_group_config_unlocked(group_id: str, config: dict) -> None:
     """Save a config while the caller holds _cache_lock."""
     config_file = get_group_config_file(group_id)
+    retire_server_config(config)
     _atomic_write_json(config_file, config)
     _config_cache[group_id] = (config, config_file.stat().st_mtime, time.monotonic())
     _mark_portal_sync_source_initialized()
@@ -312,52 +325,10 @@ def get_groups_config_dir():
     return config_dir
 
 
-def _default_game_commands():
-    """Load starter templates without coupling config migration to runtime."""
-    try:
-        from .game_commands import get_default_game_commands
-
-        return get_default_game_commands()
-    except Exception:
-        # Older standalone migrations remain usable if the optional game
-        # command module is temporarily unavailable.
-        return []
 
 
-def _default_steam_signin_profiles() -> list[dict]:
-    """Return safe, disabled starter rows for the web Steam sign-in editor.
-
-    These rows are examples only: they make the required command, schedule,
-    reward and SteamID flow visible on a fresh group without silently enabling
-    a game reward command before the owner has selected a database/server.
-    """
-
-    return [
-        {
-            "id": "steam-daily-example",
-            "name": "Steam 每日签到示例（修改后启用）",
-            "command": "签到游戏",
-            "mode": "steam",
-            "schedule": "daily",
-            "enabled": False,
-            "base_reward": 10,
-            "reward_3_days": 30,
-            "reward_7_days": 100,
-            "reward_14_days": 200,
-            "reward_30_days": 500,
-            "steam_reward_mode": "database",
-            "steam_reward_operation": "execute_game_command",
-            "steam_reward_command": "#ChangeCurrencyBalance Normal {reward} {steam_id}",
-            "steam_reward_failure_message": "签到奖励执行失败，未完成本次签到，请稍后重试。",
-            "signin_message": "{name} 的 Steam 签到成功，第 {count} 次，奖励 {reward}。",
-        }
-    ]
 
 
-def _default_database_profiles() -> list[dict]:
-    """Database profiles are created from a group FTP/server archive."""
-
-    return []
 
 def get_group_config_file(group_id: str):
     """获取指定群组的配置文件路径"""
@@ -466,66 +437,52 @@ def get_default_feature_config():
             "signin_reward_7_days": 100,
             "signin_reward_14_days": 200,
             "signin_reward_30_days": 500,
-            # Sign-in records and SteamID bindings are runtime-only root data;
-            # these fields are the editable policy projected to the web.
-            "signin_mode": "basic",
             "schedule_mode": "daily",
             "signin_command": "签到",
-            "bind_command": "绑定SteamID",
-            "steamid_verification_required": False,
-            "unverified_mute_duration": 300,
-            "unverified_mute_message": "请先完成 SteamID 验证后再发言。",
             "signin_message": "{name} 的签到成功，第 {count} 次，奖励 {reward}。",
-            "bind_success_message": "绑定成功：{name} -> {steam_id}",
-            "bind_failure_message": "SteamID 绑定失败：{message}",
-            "unbind_success_message": "已解除 QQ {user_id} 的 SteamID 绑定。",
-            "unbind_failure_message": "SteamID 解绑失败：{message}",
             "signin_reset_success_message": "签到重置成功：{user_id} {date}（{detail}）。",
             "signin_reset_failure_message": "签到重置失败：{message}",
-            "duplicate_steam_message": "该 SteamID 已被其他 QQ 绑定，请联系管理员解绑。",
-            "steam_not_found_message": "未找到该 SteamID，请确认已加入当前服务器。",
-            "steam_database_error_message": "SteamID 数据库暂时不可用，请联系管理员。",
-            "database_reward_error_message": "奖励发放失败，本次签到未完成，请稍后重试。",
-            "database_already_signed_message": "你在当前周期已经签到过了。",
-            "database_path": "",
-            "database_profile": "",
-            "database_profiles": _default_database_profiles(),
-            "currency_column": "amount",
-            "database_sync": False,
-            "steam_reward_mode": "database",
-            "steam_reward_operation": "execute_game_command",
-            "steam_reward_command": "#ChangeCurrencyBalance Normal {reward} {steam_id}",
-            "steam_reward_failure_message": "签到奖励执行失败，未完成本次签到，请稍后重试。",
             "custom_rewards": [],
-            "signin_profiles": _default_steam_signin_profiles(),
+            "signin_profiles": [],
         },
-        "game_commands": {
-            "enabled": False,
-            "execution_mode": "local",
-            "success_message": "游戏指令执行成功：{message}",
-            "failure_message": "游戏指令执行失败：{reason}",
-            "commands": [],
-        },
-        "game_servers": {
-            "enabled": False,
-            "active_profile_id": "",
-            "profiles": [],
-        },
-        # SCUM query commands were historically global-only.  Keep the
-        # feature enabled with the legacy command names so existing groups do
-        # not lose querying when their config is upgraded, while allowing the
-        # portal to override each name independently per group.
-        "scum": {
-            "enabled": True,
-            "allow_server_binding": True,
-            "allow_online_query": True,
-            "permission_mode": "read_only",
-            "keyword_command": "查询",
-            "online_command": "查询在线",
+        "bunker_calculator": {
+            "enabled": True, "image_enabled": True,
+            "api_type": "ollama", "base_url": "http://127.0.0.1:11434",
+            "model": "qwen3-vl:2b", "api_key": "", "image_timeout": 60,
         },
         "reply": {
             "enabled": False,
             "cooldown": 0
+        },
+        "ai_reply": {
+            "enabled": False,
+            "api_type": "ollama",
+            "base_url": "http://127.0.0.1:11434",
+            "api_key": "",
+            "model": "",
+            "command": "AI",
+            "mention_trigger": False,
+            "chat_enabled": True,
+            "reply_probability": 20,
+            "group_cooldown": 20,
+            "chat_max_chars": 120,
+            "game_knowledge_enabled": True,
+            "guide_max_chars": 1000,
+            "knowledge_notes": "",
+            "video_sources": [],
+            "system_prompt": "请用简洁的中文回答。",
+            "personas": [],
+            "default_persona": "",
+            "connections": [],
+            "default_connection": "",
+            "cooldown": 10,
+            "timeout": 60,
+            "history_turns": 4,
+            "max_chars": 1500,
+            "max_tokens": 1024,
+            "keep_alive_minutes": 30,
+            "fast_reply": True,
+            "avoid_repetition": True,
         },
         "player_reply": {
             "enabled": False,
@@ -1011,6 +968,11 @@ def get_group_config(group_id: str, global_config: dict = None) -> dict:
             features = {}
         default_features = get_default_feature_config()
         updated = not isinstance(config.get("features", {}), dict)
+        try:
+            from ..feature_catalog import separate_bunker_settings
+        except ImportError:
+            from feature_catalog import separate_bunker_settings
+        updated = separate_bunker_settings(features) or updated
         
         for feature_name, default_config in default_features.items():
             if feature_name not in features:
@@ -1407,74 +1369,6 @@ def reset_group_config(group_id: str):
     return config
 
 
-def reset_game_configuration(group_id: str):
-    """Restore game defaults while retaining the group's game/runtime data."""
-    group_id = _normalize_group_id(group_id)
-    existing = load_group_config(group_id)
-    features = deepcopy(existing.get("features")) if isinstance(existing.get("features"), dict) else {}
-    defaults = get_default_feature_config()
-    default_stats = defaults.get("stats", {})
-    stats = deepcopy(features.get("stats")) if isinstance(features.get("stats"), dict) else {}
-    servers = deepcopy(features.get("game_servers")) if isinstance(features.get("game_servers"), dict) else {}
-    profiles = servers.get("profiles", [])
-    if not isinstance(profiles, list):
-        profiles = []
-    # Only replace game/sign-in policy. Database paths, profiles, reward
-    # adapters and other group-specific connection settings are preserved.
-    for key in (
-        "enabled",
-        "signin_mode",
-        "schedule_mode",
-        "signin_command",
-        "bind_command",
-        "signin_message",
-        "bind_failure_message",
-        "steam_reward_mode",
-        "steam_reward_operation",
-        "steam_reward_command",
-        "steam_reward_failure_message",
-        "database_sync",
-        "signin_base_reward",
-        "signin_reward_3_days",
-        "signin_reward_7_days",
-        "signin_reward_14_days",
-        "signin_reward_30_days",
-    ):
-        if key in default_stats:
-            stats[key] = deepcopy(default_stats[key])
-    stats.update(
-        {
-            "enabled": True,
-            "signin_mode": "steam",
-            "steam_reward_mode": "websocket",
-            "steam_reward_operation": "execute_game_command",
-            "steam_reward_command": "#ChangeCurrencyBalance Normal {reward} {steam_id}",
-        }
-    )
-    if not isinstance(stats.get("database_profiles"), list) or not stats.get("database_profiles"):
-        stats["database_profiles"] = _default_database_profiles()
-    stats["signin_profiles"] = _default_steam_signin_profiles()
-    servers["profiles"] = profiles
-    servers["enabled"] = bool(profiles)
-    features["stats"] = stats
-    features["game_commands"] = {
-        "enabled": True,
-        "execution_mode": "local",
-        "success_message": "游戏指令执行成功：{message}",
-        "failure_message": "游戏指令执行失败：{reason}",
-        "commands": _default_game_commands(),
-    }
-    features["game_servers"] = servers
-    if not existing:
-        existing = {
-            "group_id": group_id,
-            "enabled": True,
-            "created_at": int(time.time()),
-        }
-    existing["features"] = features
-    existing["updated_at"] = int(time.time())
-    save_group_config(group_id, existing)
-    return existing
 
 def clone_group_config(source_group_id: str, target_group_id: str):
     """克隆一个群的配置到另一个群（复制整个配置文件）"""
@@ -1707,21 +1601,6 @@ def clone_global_config_to_group(group_id: str, global_config: dict = None):
         config["features"]["stats"]["signin_reward_30_days"] = stats_config.get("signin_reward_30_days", 500)
         _copy_global_stats_policy(stats_config, config["features"]["stats"])
         config["stats_enabled"] = config["features"]["stats"]["enabled"]
-
-        # SCUM commands are stored at the plugin root rather than qqadmin.
-        # Copy them into each group's feature map when an administrator
-        # explicitly clones/syncs global defaults.
-        scum_config = global_config.get("scum", {})
-        if not isinstance(scum_config, dict):
-            scum_config = {}
-        config["features"]["scum"] = {
-            "enabled": scum_config.get("enable_query", True),
-            "allow_server_binding": existing_scum.get("allow_server_binding", True),
-            "allow_online_query": existing_scum.get("allow_online_query", True),
-            "permission_mode": scum_config.get("permission_mode", "read_only"),
-            "keyword_command": scum_config.get("keyword_command", "查询"),
-            "online_command": scum_config.get("online_command", "查询在线"),
-        }
 
         # 回复配置
         reply_config = qqadmin_config.get("reply", {})
@@ -2081,17 +1960,6 @@ def clone_global_config_to_group_config(group_id: str, global_config: dict = Non
         config["features"]["stats"]["signin_reward_30_days"] = stats_config.get("signin_reward_30_days", 500)
         _copy_global_stats_policy(stats_config, config["features"]["stats"])
 
-        scum_config = global_config.get("scum", {})
-        if not isinstance(scum_config, dict):
-            scum_config = {}
-        config["features"]["scum"] = {
-            "enabled": scum_config.get("enable_query", True),
-            "allow_server_binding": existing_scum.get("allow_server_binding", True),
-            "allow_online_query": existing_scum.get("allow_online_query", True),
-            "permission_mode": scum_config.get("permission_mode", "read_only"),
-            "keyword_command": scum_config.get("keyword_command", "查询"),
-            "online_command": scum_config.get("online_command", "查询在线"),
-        }
 
         # 回复配置
         reply_config = qqadmin_config.get("reply", {})

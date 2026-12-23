@@ -295,7 +295,7 @@ def switch_pending_approval_mode(
 ) -> dict:
     """Move a pending request to a non-Steam fallback verification mode."""
     mode = str(approval_mode or "").strip().lower()
-    if mode not in {"math", "id", "code", "direct"}:
+    if mode not in {"math", "id", "code", "direct", "steamid"}:
         return {"success": False, "message": "不支持的备用验证方式"}
 
     info = challenge_info if isinstance(challenge_info, dict) else {}

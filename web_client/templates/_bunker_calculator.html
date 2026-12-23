@@ -1,0 +1,19 @@
+<section class="bunker-calculator" data-bunker-calculator data-endpoint="{{ group_prefix }}/{{ group_id }}/bunker-calculator/calculate">
+  <p>群内发送 <code>地堡计算</code> 后发截图或手机照片，按返回行号操作。保留完整八行、右侧目标值，以及左侧 INPUT 或未拨动开关时的底部数字。</p><details class="bunker-manual-input"><summary>网页手动计算</summary>
+  <form data-bunker-form method="post" action="{{ group_prefix }}/{{ group_id }}/bunker-calculator/calculate" data-no-draft>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-grid three">
+      <label>初始数<input name="initial" inputmode="decimal" maxlength="15" required placeholder="10"></label>
+      <label>A 列目标<input name="target_a" inputmode="decimal" maxlength="15" required placeholder="12"></label>
+      <label>B 列目标<input name="target_b" inputmode="decimal" maxlength="15" required placeholder="20"></label>
+    </div>
+    <div class="bunker-rows"><span>行</span><strong>A 列运算</strong><strong>B 列运算</strong>
+      {% for index in range(1, 9) %}<span>{{ index }}</span><div class="bunker-cell"><input data-bunker-a="{{ index }}" aria-label="第 {{ index }} 行 A 列运算" maxlength="20" placeholder="+2"></div><div class="bunker-cell"><input data-bunker-b="{{ index }}" aria-label="第 {{ index }} 行 B 列运算" maxlength="20" placeholder="*2"></div>{% endfor %}
+    </div>
+    <small>支持 +、-、*、/（×、÷ 也可），只填数字按加法；空白按 +0。每行开关同时控制 A、B 两列，运算顺序以屏幕行顺序为准。</small>
+    <div class="row-actions"><button class="button primary" type="submit">计算开关</button><button class="button secondary" type="reset">清空</button></div>
+    <div class="bunker-result" role="status" aria-live="polite" data-bunker-result hidden></div>
+  </form>
+  </details>
+  <details><summary>群内使用</summary><p>发送 <code>地堡计算</code> 后发截图，也可把指令和图片一起发送。按返回行号操作；需要核对时发 <code>查看计算</code>。识别有误可发 <code>改3A +2</code> 或 <code>改3 +2 *2</code>。仍支持手动输入、<code>上一步</code>、<code>重来</code>、<code>取消计算</code>。</p><p><code>地堡计算 10 12 20 +2,*2 +3,-1</code></p><p>依次填写初始数、A 目标、B 目标，后面每行用逗号分开两列运算。</p></details>
+</section>

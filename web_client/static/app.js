@@ -110,6 +110,7 @@
     element.dataset.busy = "1";
     element.setAttribute("aria-busy", "true");
     if (element.tagName === "BUTTON") {
+      element.dataset.originalMarkup = element.innerHTML;
       element.dataset.originalLabel = element.textContent || "";
       element.textContent = label || "处理中…";
       element.disabled = true;
@@ -126,6 +127,7 @@
 document.addEventListener("submit", (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
+  if (form.matches("[data-sync-refresh-form], [data-bunker-form]")) return;
   const submitter = event.submitter || form.querySelector("button[type=submit]");
   const confirmation = submitter?.dataset.confirm || form.dataset.confirm;
   if (confirmation && !window.confirm(confirmation)) {
@@ -214,33 +216,11 @@ document.addEventListener("submit", (event) => {
 
   // A group page has one independent panel for every management function.
   // Navigation only changes the visible panel and never sends a request.  A
-  // draft is reset when the user leaves a panel; the native POST form remains
+  // draft stays in its form when the user changes panels; the native POST form remains
   // the only persistence boundary, so Windows receives a new revision only
   // after the matching Save button is submitted.
   const groupWorkspace = document.querySelector("[data-group-workspace]");
   if (groupWorkspace instanceof HTMLElement) {
-    // On a phone the server-rendered page can contain a large number of
-    // management panels.  Keep the initial navigation compact until this
-    // controller has selected the requested panel; the CSS fallback only
-    // applies before this marker is set and does not affect desktop/no-JS
-    // rendering.
-    const compactViewport = () => (
-      typeof window.matchMedia === "function"
-      && window.matchMedia("(max-width: 900px)").matches
-    );
-    const collapseCompactNavigation = (activePanel) => {
-      if (!compactViewport()) return;
-      const groupNav = document.querySelector(".group-sidebar-nav");
-      if (!(groupNav instanceof HTMLElement)) return;
-      groupNav.querySelectorAll("details").forEach((branch) => {
-        branch.open = false;
-      });
-      // Keep the root tree visible and reopen only the branch containing the
-      // selected item.  This prevents a long stack of expanded categories on
-      // narrow screens while preserving the desktop tree behavior.
-      groupNav.querySelector(":scope > details")?.setAttribute("open", "");
-      openNavigationBranches(activePanel);
-    };
     const panels = Array.from(
       groupWorkspace.querySelectorAll("[data-group-section-panel]")
     ).filter((panel) => panel instanceof HTMLElement);
@@ -253,7 +233,6 @@ document.addEventListener("submit", (event) => {
     )).filter((form, index, all) => (
       form instanceof HTMLFormElement && all.indexOf(form) === index
     ));
-    let activePanel = null;
 
     const panelForKey = (key) => panels.find(
       (panel) => panel.dataset.groupSectionPanel === key
@@ -281,61 +260,43 @@ document.addEventListener("submit", (event) => {
       return panelForKey(key) ? key : "group-overview";
     };
 
-    const discardDraftForms = () => {
-      draftForms.forEach((form) => {
-        if (form.dataset.busy === "1") return;
-        // Reset every draft, including values filled by an edit button.  This
-        // keeps programmatic edits and file selections from surviving a panel
-        // switch without needing a local cache or an extra API call.
-        form.reset();
-        form.dataset.dirty = "0";
-      });
+    const revealDetails = (element) => {
+      for (let branch = element?.closest("details"); branch; branch = branch.parentElement?.closest("details")) {
+        branch.open = true;
+      }
     };
 
-    const openNavigationBranches = (panel) => {
-      if (!(panel instanceof HTMLElement)) return;
-      const targetId = panel.id;
-      switches.forEach((link) => {
-        if (link.dataset.groupSectionSwitch !== targetId) return;
-        // A feature can be nested (for example, blacklist settings/data).
-        // Open every details ancestor so a deep link never leaves the active
-        // item hidden behind a collapsed outer tree.
-        let branch = link.parentElement?.closest("details");
-        while (branch) {
-          branch.open = true;
-          branch = branch.parentElement?.closest("details");
-        }
-      });
-    };
-
-    const showSection = (requestedKey, options = {}) => {
-      const key = normalizedKey(requestedKey);
+    const signinViews = [...groupWorkspace.querySelectorAll("[data-signin-view]")];
+    const showSection = (requestedKey) => {
+      const view = signinViews.find((item) => item.dataset.signinView === requestedKey);
+      const key = normalizedKey(view ? "feature-stats" : requestedKey);
       const next = panelForKey(key) || panels[0] || null;
       if (!(next instanceof HTMLElement)) return null;
-      if (activePanel && activePanel !== next && options.discard !== false) {
-        discardDraftForms();
-      }
       panels.forEach((panel) => {
         const selected = panel === next;
         panel.hidden = !selected;
         panel.setAttribute("aria-hidden", selected ? "false" : "true");
       });
-      // A deep link or a post-save redirect can point at a nested feature.
-      // Keep the tree branch expanded so the active item is visible without
-      // forcing the user to hunt through collapsed navigation nodes.
-      openNavigationBranches(next);
-      collapseCompactNavigation(next);
+      if (view) {
+        signinViews.forEach((item) => { item.hidden = item !== view; });
+      }
+      // Keep only the active category expanded, including after a save or a deep link.
+      const navigation = document.querySelector(".group-nav-compact");
+      navigation?.querySelectorAll(".group-nav-category").forEach((category) => {
+        category.open = !!category.querySelector(`[data-group-section-switch="${next.id}"]`);
+      });
       switches.forEach((link) => {
-        const selected = link.dataset.groupSectionSwitch === next.dataset.groupSectionPanel;
+        const inSigninNav = link.closest(".signin-nav");
+        const selected = link.dataset.groupSectionSwitch === (inSigninNav ? requestedKey : key);
         link.classList.toggle("active", selected);
         if (selected) {
           link.setAttribute("aria-current", "page");
-          link.setAttribute("aria-controls", next.id);
+          link.setAttribute("aria-controls", inSigninNav && view ? view.id : next.id);
         } else {
           link.removeAttribute("aria-current");
         }
       });
-      activePanel = next;
+      next.dispatchEvent(new Event("portal:section-show"));
       return next;
     };
 
@@ -356,20 +317,26 @@ document.addEventListener("submit", (event) => {
       }
     };
 
-    const selectFromHash = (discard) => {
+    const selectFromHash = () => {
       const requestedKey = hashKey();
       const directAnchor = document.getElementById(requestedKey);
+      if (directAnchor?.hasAttribute("data-signin-view")) {
+        showSection(directAnchor.dataset.signinView)?.scrollIntoView({ block: "start" });
+        return;
+      }
       const ownerPanel = directAnchor?.closest("[data-group-section-panel]");
       const next = panelForKey(requestedKey)
-        ? showSection(requestedKey, { discard })
+        ? showSection(requestedKey)
         : ownerPanel instanceof HTMLElement
-          ? showSection(ownerPanel.dataset.groupSectionPanel, { discard })
-          : showSection(requestedKey, { discard });
+          ? showSection(ownerPanel.dataset.groupSectionPanel)
+          : showSection(requestedKey);
       if (
         directAnchor instanceof HTMLElement
         && ownerPanel instanceof HTMLElement
         && directAnchor !== ownerPanel
       ) {
+        revealDetails(directAnchor);
+        if (directAnchor.id === "command-editor") directAnchor.querySelector("details").open = true;
         window.setTimeout(() => directAnchor.scrollIntoView({ block: "start" }), 0);
         return;
       }
@@ -382,19 +349,45 @@ document.addEventListener("submit", (event) => {
       link.addEventListener("click", (event) => {
         event.preventDefault();
         const key = link.dataset.groupSectionSwitch || "group-overview";
-        const next = showSection(key, { discard: true });
+        const next = showSection(key);
         if (!next) return;
-        history.replaceState(null, "", `#${encodeURIComponent(next.dataset.groupSectionPanel)}`);
+        history.replaceState(null, "", `#${encodeURIComponent(key)}`);
         next.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     });
 
-    window.addEventListener("hashchange", () => selectFromHash(true));
+    const audit = groupWorkspace.querySelector("#feature-audit");
+    const approval = audit?.querySelector("select[name='approval_mode']");
+    if (approval) {
+      const syncApproval = () => {
+        audit.querySelector("[data-steamid-help]").hidden = approval.value !== "steamid";
+        audit.querySelector("[data-math-setting]").hidden = approval.value !== "math";
+      };
+      approval.addEventListener("change", syncApproval);
+      syncApproval();
+    }
+
+    const backend = groupWorkspace.querySelector("#signin-settings select[name='reward_backend']");
+    const serverReward = groupWorkspace.querySelector("[data-server-reward]");
+    const rewardType = serverReward?.querySelector("select");
+    const cardHelp = serverReward?.querySelector("[data-card-help]");
+    if (backend && rewardType) {
+      const syncRewardVisibility = () => {
+        serverReward.hidden = backend.value !== "rcon";
+        backend.closest("label").querySelector("[data-rcon-help]").hidden = serverReward.hidden;
+        if (cardHelp) cardHelp.hidden = rewardType.value !== "card";
+      };
+      backend.addEventListener("change", syncRewardVisibility);
+      rewardType.addEventListener("change", syncRewardVisibility);
+      syncRewardVisibility();
+    }
+
+    window.addEventListener("hashchange", selectFromHash);
     // The mobile CSS hides non-overview panels until the controller has
     // selected one, avoiding a flash of the full configuration page while
     // deferred JavaScript is loading.
     groupWorkspace.dataset.panelReady = "1";
-    selectFromHash(false);
+    selectFromHash();
   }
 
   // The lottery feature keeps award rows in a small, dedicated form rather
@@ -470,7 +463,7 @@ document.addEventListener("submit", (event) => {
   // that handshake is pending, so an open group page notices completion
   // without reloading (and therefore without discarding an unsaved draft).
   const syncStatusPanel = document.querySelector("[data-sync-status-url]");
-  if (syncStatusPanel instanceof HTMLElement && syncStatusPanel.dataset.syncWatch === "1") {
+  if (syncStatusPanel instanceof HTMLElement) {
     const statusUrl = syncStatusPanel.dataset.syncStatusUrl;
     const badgeNode = syncStatusPanel.querySelector("[data-sync-live-badge]");
     const detailNode = syncStatusPanel.querySelector("[data-sync-live-detail]");
@@ -483,10 +476,10 @@ document.addEventListener("submit", (event) => {
     let attempts = 0;
     let pollTimer = 0;
     let pollInFlight = false;
-    const maxAttempts = 12; // at most two minutes in the foreground
-    const foregroundInterval = 10000;
+    const maxAttempts = 60; // at most two minutes in the foreground
+    const foregroundInterval = 2000;
     const backgroundInterval = 30000;
-    let settled = false;
+    let settled = syncStatusPanel.dataset.syncWatch !== "1";
     const setLiveStatus = (badge, detail, tone = "", sidebarText = detail) => {
       if (badgeNode) badgeNode.textContent = badge;
       if (detailNode) detailNode.textContent = detail;
@@ -566,8 +559,23 @@ document.addEventListener("submit", (event) => {
         const lastSeen = sync.last_seen_text || "尚未收到 Windows 同步请求";
         const detail = `${lastSeen}。${sync.detail || sync.display_text || sync.text || ""}`;
         setLiveStatus(badge, detail, syncTone(sync), sync.display_text || sync.text || badge);
+        const savedVersion = syncStatusPanel.querySelector("[data-sync-saved-version]");
+        const transferState = syncStatusPanel.querySelector("[data-sync-transfer-state]");
+        const appliedVersion = syncStatusPanel.querySelector("[data-sync-applied-version]");
+        if (savedVersion) savedVersion.textContent = sync.revision ? `版本 ${sync.revision} 已保存` : "等待 Windows 首次上传";
+        if (transferState) transferState.textContent = sync.refresh_requested ? "等待 Windows 上传" : (sync.pending ? "等待配置确认" : (sync.online ? "在线电脑已确认" : "电脑离线"));
+        if (appliedVersion) appliedVersion.textContent = ["error", "protected", "partial", "unavailable"].includes(sync.status)
+          ? (sync.display_text || sync.text || "应用未完成")
+          : (sync.pending ? `等待版本 ${sync.revision} 确认` : `已应用版本 ${sync.applied_revision}${sync.offline_pending_count ? `；${sync.offline_pending_count} 台离线待同步` : ""}`);
+        const steps = syncStatusPanel.querySelectorAll(".sync-flow-steps > li");
+        steps.forEach((step, index) => {
+          step.classList.remove("flow-current", "flow-complete", "flow-error");
+          const complete = index === 0 ? Boolean(sync.revision) : Boolean(sync.revision && sync.online && !sync.pending && !sync.refresh_requested);
+          step.classList.add(index === 2 && sync.status === "error" ? "flow-error" : (complete ? "flow-complete" : "flow-current"));
+        });
         if (refreshButton instanceof HTMLButtonElement) {
-          refreshButton.disabled = Boolean(sync.refresh_requested);
+          refreshButton.disabled = false;
+          refreshButton.textContent = sync.refresh_stalled ? "重新获取 Windows 配置" : "获取 Windows 配置";
         }
         // Keep watching every non-terminal state, including protected/partial
         // source reads and a retryable Windows apply error. Those states can
@@ -620,20 +628,48 @@ document.addEventListener("submit", (event) => {
       });
     }
     if (refreshForm instanceof HTMLFormElement) {
-      refreshForm.addEventListener("submit", () => {
+      refreshForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (refreshForm.dataset.refreshBusy === "1") return;
+        refreshForm.dataset.refreshBusy = "1";
         // The request is intentionally queued for the next Windows heartbeat;
         // it cannot open a connection from Linux.  Update the live diagnostic
         // before the redirect so a slow reverse proxy still gives immediate
         // feedback instead of looking like a dead button.
         setLiveStatus(
           "请求已登记",
-          "本群补传请求已保存，等待 Windows 插件主动连接网页后上传配置。",
+          "正在通知 Windows 上传当前群配置。",
           "is-refresh",
           "等待 Windows 主动同步",
         );
         if (refreshButton instanceof HTMLButtonElement) {
           refreshButton.disabled = true;
           refreshButton.textContent = "请求已提交…";
+        }
+        const controller = new AbortController();
+        const deadline = window.setTimeout(() => controller.abort(), 10000);
+        try {
+          const response = await fetch(refreshForm.action, {
+            method: "POST", body: new FormData(refreshForm), credentials: "same-origin",
+            headers: {Accept: "application/json"}, signal: controller.signal,
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const payload = await response.json();
+          if (payload.status !== "ok") throw new Error("请求未完成");
+          attempts = 0;
+          settled = false;
+          if (pollTimer) window.clearTimeout(pollTimer);
+          pollTimer = 0;
+          await poll();
+        } catch (error) {
+          setLiveStatus("请求未确认", error.name === "AbortError" ? "请求超时，请刷新状态确认后重试。" : "请求失败，请重新登录或稍后重试。", "is-error");
+        } finally {
+          delete refreshForm.dataset.refreshBusy;
+          window.clearTimeout(deadline);
+          if (refreshButton instanceof HTMLButtonElement) {
+            refreshButton.disabled = false;
+            refreshButton.textContent = "重新获取 Windows 配置";
+          }
         }
       });
     }
@@ -649,7 +685,7 @@ document.addEventListener("submit", (event) => {
       attempts = 0;
       poll();
     });
-    window.setTimeout(poll, foregroundInterval);
+    if (!settled) schedule();
   }
 
   // Keep long feature lists usable without another round trip.  Each saved
@@ -1009,7 +1045,8 @@ const initGroupCollectionSearch = () => {
   groupMessageSort?.addEventListener("change", renderGroupMessageHistory);
   groupMessagePanel?.querySelector("[data-group-message-reload]")?.addEventListener("click", loadGroupMessageHistory);
   if (groupMessagePanel instanceof HTMLElement) {
-    void loadGroupMessageHistory();
+    groupMessagePanel.addEventListener("portal:section-show", loadGroupMessageHistory);
+    if (!groupMessagePanel.hidden) void loadGroupMessageHistory();
     window.setInterval(() => {
       if (!groupMessagePanel.hidden && document.visibilityState === "visible") {
         void loadGroupMessageHistory();
@@ -1932,6 +1969,153 @@ const initGroupCollectionSearch = () => {
     });
   });
 
+  document.querySelectorAll(".ai-reply-panel").forEach((panel) => {
+    const picker = panel.querySelector("[data-ai-api-preset]");
+    const button = panel.querySelector("[data-ai-apply-preset]");
+    if (!picker || !button) return;
+    button.addEventListener("click", () => {
+      const option = picker.selectedOptions[0];
+      if (!option?.dataset.apiType || !option.dataset.apiUrl) return;
+      const type = panel.querySelector('[name="api_type"]');
+      const url = panel.querySelector('[name="base_url"]');
+      if (type) { type.value = option.dataset.apiType; type.dispatchEvent(new Event("change", { bubbles: true })); }
+      if (url) { url.value = option.dataset.apiUrl; url.dispatchEvent(new Event("input", { bubbles: true })); }
+    });
+  });
+
+  const dashboardSync = document.querySelector("[data-dashboard-sync-url]");
+  if (dashboardSync instanceof HTMLElement && dashboardSync.dataset.dashboardSyncUrl) {
+    const statusUrl = dashboardSync.dataset.dashboardSyncUrl;
+    const refreshButton = dashboardSync.querySelector("[data-dashboard-sync-refresh]");
+    const feedback = dashboardSync.querySelector("[data-dashboard-sync-feedback]");
+    const attention = dashboardSync.querySelector("[data-dashboard-sync-attention]");
+    const attentionList = dashboardSync.querySelector("[data-dashboard-sync-attention-list]");
+    const groupNodes = new Map();
+    const groupNames = new Map();
+    document.querySelectorAll("[data-dashboard-group]").forEach((node) => {
+      const id = node.dataset.dashboardGroup;
+      if (!groupNodes.has(id)) groupNodes.set(id, []);
+      groupNodes.get(id).push(node);
+      const name = node.querySelector("h2, .sidebar-group-id");
+      if (name) groupNames.set(id, name.textContent.trim());
+    });
+    let timer = 0;
+    let stopped = false;
+    let active = false;
+    let interval = 2000;
+    let controller;
+    const needsAttention = (sync) => Boolean(sync.pending || sync.refresh_requested ||
+      sync.refresh_stalled || !sync.online || ["error", "unavailable", "protected", "partial"].includes(sync.status));
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (!stopped) timer = window.setTimeout(() => poll(), interval);
+    };
+    const poll = async (manual = false) => {
+      if (stopped || active) return;
+      if (document.hidden && !manual) return schedule();
+      window.clearTimeout(timer);
+      active = true;
+      controller = new AbortController();
+      const deadline = window.setTimeout(() => controller.abort(), 8000);
+      if (refreshButton instanceof HTMLButtonElement) refreshButton.disabled = true;
+      try {
+        const response = await fetch(statusUrl, {
+          credentials: "same-origin", cache: "no-store", redirect: "error",
+          headers: { Accept: "application/json" }, signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("status_unavailable");
+        const payload = await response.json();
+        if (!Array.isArray(payload.groups) || !payload.summary) throw new Error("invalid_status");
+        const rows = document.createDocumentFragment();
+        payload.groups.forEach((item) => {
+          const id = String(item.group_id || "");
+          if (!/^\d{5,20}$/.test(id)) return;
+          const sync = item.sync || {};
+          const error = sync.refresh_stalled || ["error", "unavailable", "protected", "partial"].includes(sync.status);
+          const sidebarClass = error ? "is-error" : sync.pending ? "is-pending" :
+            sync.refresh_requested ? "is-refresh" : sync.online ? "is-online" : "is-offline";
+          (groupNodes.get(id) || []).forEach((node) => {
+            node.querySelectorAll("[data-dashboard-group-badge]").forEach((badge) => {
+              badge.textContent = String(sync.badge || "尚未连通");
+              badge.title = String(sync.detail || sync.display_text || "");
+              if (badge.classList.contains("sidebar-sync")) {
+                badge.className = `sidebar-sync ${sidebarClass}`;
+              } else {
+                badge.classList.toggle("active", Boolean(sync.online) && !error);
+                badge.classList.toggle("expired", !sync.online || Boolean(error));
+              }
+            });
+            const pending = node.querySelector("[data-dashboard-group-pending]");
+            if (pending) pending.hidden = !sync.pending;
+          });
+          if (!needsAttention(sync)) return;
+          const row = document.createElement("a");
+          row.className = "sync-summary-row";
+          row.href = `/user/groups/${id}`;
+          const name = document.createElement("span");
+          name.className = "sync-summary-group";
+          name.textContent = groupNames.get(id) || `群 ${id}`;
+          const number = document.createElement("small");
+          number.textContent = `QQ ${id}`;
+          name.append(number);
+          const detail = document.createElement("span");
+          detail.className = "sync-summary-text";
+          detail.textContent = String(sync.display_text || sync.text || sync.badge || "尚未连通");
+          detail.title = String(sync.detail || "");
+          const open = document.createElement("span");
+          open.className = "sync-summary-open";
+          open.textContent = "查看配置 →";
+          row.append(name, detail, open);
+          rows.append(row);
+        });
+        if (attentionList) attentionList.replaceChildren(rows);
+        const summary = payload.summary;
+        dashboardSync.querySelectorAll("[data-dashboard-sync-count]").forEach((node) => {
+          const key = node.dataset.dashboardSyncCount;
+          const value = key === "issues" ? (summary.errors || summary.offline) : summary[key];
+          node.textContent = String(Math.max(0, Number(value) || 0));
+        });
+        const issues = dashboardSync.querySelector("[data-dashboard-sync-issues]");
+        if (issues) {
+          issues.classList.toggle("is-error", Boolean(summary.errors));
+          issues.classList.toggle("is-offline", !summary.errors);
+          const label = issues.querySelector("[data-dashboard-sync-issues-label]");
+          if (label) label.textContent = summary.errors ? "需要重试" : "电脑离线";
+        }
+        if (attention) attention.hidden = !summary.attention;
+        if (feedback) {
+          feedback.hidden = true;
+          feedback.textContent = "";
+        }
+        interval = summary.pending || summary.refresh ? 2000 : 30000;
+      } catch (_) {
+        if (!stopped && feedback) {
+          feedback.textContent = "状态刷新暂未完成，保留上次结果，稍后自动重试。";
+          feedback.hidden = false;
+        }
+        interval = 15000;
+      } finally {
+        window.clearTimeout(deadline);
+        active = false;
+        if (refreshButton instanceof HTMLButtonElement) refreshButton.disabled = false;
+        schedule();
+      }
+    };
+    if (refreshButton) refreshButton.addEventListener("click", () => poll(true));
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !stopped) poll();
+    });
+    window.addEventListener("pagehide", () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      if (controller) controller.abort();
+    });
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) { stopped = false; poll(); }
+    });
+    timer = window.setTimeout(() => poll(), 1000);
+  }
+
   // The root-owned updater may restart joker-web while this page is open.
   // Poll only the administrator-scoped status endpoint, ignore the short
   // connection gap during restart, and stop once the worker reaches a final
@@ -1984,6 +2168,12 @@ const initGroupCollectionSearch = () => {
         if (installedTimeNode) installedTimeNode.textContent = installedAt || "未记录";
         if (installedDetailNode) installedDetailNode.textContent = installedDetail;
         if (["success", "failed", "idle"].includes(state)) {
+          document.querySelectorAll("form[action$='/update'] button[type='submit']").forEach((button) => {
+            button.disabled = false;
+            button.textContent = "上传并排队更新";
+          });
+          document.querySelector("[data-update-pending]")?.remove();
+          document.querySelector("[data-update-retry]")?.removeAttribute("hidden");
           stopped = true;
           return;
         }

@@ -1,16 +1,33 @@
 {% extends "admin_base.html" if current_user.is_admin else "user_base.html" %}
+{% from "_workspace.html" import group_link %}
 {% block title %}{{ group_display_name|default('群 ' ~ group_id) }} · {{ portal_name }}{% endblock %}
-{% set game_transport = game_transport|default({'callable': false, 'reason': '后台 WebSocket 状态暂未加载。', 'source': '后台全局执行器'}, true) %}
-{% set game_status = game_status|default({'state': 'missing', 'active': false, 'expire_text': '尚未读取', 'client_id': '', 'last_heartbeat_text': '尚未收到 Windows 游戏心跳', 'message': '游戏心跳状态尚未同步。'}, true) %}
 {% set managed_feature_keys = ("reply", "player_reply", "timed_message", "sub_admin") %}
-{% set member_feature_keys = ("audit", "welcome", "blacklist", "mute", "kick", "sub_admin") %}
-{% set content_feature_keys = ("reply", "player_reply", "timed_message", "recall", "keyword_filter", "message_cache") %}
-{% set extension_feature_keys = ("scum", "stats", "lottery", "entertainment", "game_commands", "game_servers", "text_to_image", "steam_signin", "group_config") %}
-{% set integration_profiles = integration_profiles|default([], true) %}
-{% set active_integration = namespace(item=None) %}
-{% for integration in integration_profiles %}
-  {% if integration.get('active') %}{% set active_integration.item = integration %}{% endif %}
-{% endfor %}
+{% set feature_categories = [
+  ('群管理', ('group_config', 'sub_admin', 'audit', 'welcome', 'blacklist', 'mute', 'kick', 'keyword_filter')),
+  ('消息与自动化', ('message_cache', 'recall', 'reply', 'player_reply', 'ai_reply', 'timed_message', 'text_to_image')),
+  ('SCUM', ('rcon', 'stats', 'gift_stock', 'bunker_calculator')),
+  ('娱乐', ('entertainment', 'lottery'))
+] %}
+{% set group_records = [('group-message-history', '聊天记录'), ('member-management', '成员管理'), ('blacklist-data', '黑名单记录'), ('runtime-data', '群管运行记录')] %}
+{% set feature_labels = {'stats': '签到管理', 'sub_admin': '分群管理员', 'timed_message': '定时任务'} %}
+{# Keep primary controls visible. Each folded section remains part of the same form. #}
+{% set setting_groups = {
+  'rcon': [
+    ('玩家查询与名片', ('sync_card', 'balance', 'bunkers', 'clock')),
+    ('礼品卡兑换与管理指令', ('redeem', 'build', 'adjust'))
+  ],
+  'stats': [
+    ('SteamID 绑定', ('bind_command', 'allow_group_steam_binding', 'recall_group_steam_binding_message', 'group_steam_binding_recall_seconds')),
+    ('连续签到奖励', ('signin_reward_3_days', 'signin_reward_7_days', 'signin_reward_14_days', 'signin_reward_30_days')),
+    ('奖励说明与回复文案', ('custom_rewards', 'signin_message', 'signin_reset_success_message', 'signin_reset_failure_message')),
+    ('群统计', ('update_interval', 'auto_update_on_join', 'abnormal_invite_threshold'))
+  ],
+  'audit': [
+    ('邀请审核', ('enable_invite_audit', 'admin_bypass')),
+    ('审核与超时回复', ('verification_timeout_message', 'approval_success_message', 'approval_failure_message', 'rejection_success_message'))
+  ],
+  'gift_stock': [('清空卡池', ('clear_stock',))]
+} %}
 {% set managed_features = namespace(reply=None, player_reply=None, timed_message=None, sub_admin=None) %}
 {% set entertainment_feature = namespace(item=None) %}
 {% for item in features %}
@@ -81,48 +98,28 @@
     <small data-sync-sidebar-text>{{ sync.display_text|default(sync.text) }}</small>
   </div>
   <nav class="group-nav-quick" aria-label="群管常用入口">
-    <a href="#group-overview" data-group-section-switch="group-overview">概览</a>
-    <a href="#group-feature-overview" data-group-section-switch="group-feature-overview">功能总览</a>
-    <a href="#feature-audit" data-group-section-switch="feature-audit">审核</a>
-    <a href="#member-management" data-group-section-switch="member-management">成员管理</a>
-    <a href="#group-message-history" data-group-section-switch="group-message-history">聊天记录</a>
-    <a href="#stats-data" data-group-section-switch="stats-data">签到数据</a>
-    <a href="{{ group_prefix }}/{{ group_id }}/integrations">服务器</a>
+    {{ group_link('group-overview', '群概览') }}
+    {{ group_link('group-feature-overview', '功能总览') }}
+    {{ group_link('member-management', '成员管理') }}
+    {{ group_link('group-message-history', '聊天记录') }}
   </nav>
   <nav class="sidebar-nav group-nav-compact" aria-label="群功能导航">
-    <a class="sidebar-link" href="#group-overview" data-group-section-switch="group-overview">群概览</a>
-    <a class="sidebar-link" href="#group-feature-overview" data-group-section-switch="group-feature-overview">群功能总览</a>
-    <details class="group-nav-category" open>
-      <summary>群管</summary>
+    {% for category, keys in feature_categories if category != '娱乐' %}
+    {% set entries = features|selectattr('spec.key', 'in', keys)|list %}
+    {% if entries %}
+    <details class="group-nav-category" name="group-navigation">
+      <summary>{{ category }}</summary>
       <div class="group-nav-subtree-items">
-        {% for key in ("audit", "welcome", "blacklist", "mute", "kick", "recall", "message_cache", "keyword_filter", "sub_admin", "reply", "player_reply", "timed_message", "text_to_image", "group_config") %}
-          {% for item in features if item.spec.key == key %}<a class="sidebar-link" href="#feature-{{ key }}" data-group-section-switch="feature-{{ key }}">{{ item.spec.label }}</a>{% endfor %}
+        {% for key in keys %}
+          {% for item in entries if item.spec.key == key %}
+          {{ group_link('feature-' ~ key, feature_labels.get(key, item.spec.label)) }}
+          {% endfor %}
         {% endfor %}
-        <a class="sidebar-link" href="#blacklist-data" data-group-section-switch="blacklist-data">黑名单记录</a>
-        <a class="sidebar-link" href="#member-management" data-group-section-switch="member-management">成员与群操作</a>
-        <a class="sidebar-link" href="#group-message-history" data-group-section-switch="group-message-history">群聊天记录</a>
-        <a class="sidebar-link" href="#runtime-data" data-group-section-switch="runtime-data">群管运行记录</a>
       </div>
     </details>
-    <details class="group-nav-category">
-      <summary>游戏与服务器</summary>
-      <div class="group-nav-subtree-items">
-        {% for key in ("scum", "game_commands", "game_servers", "steam_signin") %}
-          {% for item in features if item.spec.key == key %}<a class="sidebar-link" href="#feature-{{ key }}" data-group-section-switch="feature-{{ key }}">{{ item.spec.label }}</a>{% endfor %}
-        {% endfor %}
-  <a class="sidebar-link" href="{{ group_prefix }}/{{ group_id }}/integrations">服务器与数据库</a>
-      </div>
-    </details>
-    <details class="group-nav-category">
-      <summary>查询与数据</summary>
-      <div class="group-nav-subtree-items">
-        {% for item in features if item.spec.key == "stats" %}<a class="sidebar-link" href="#feature-stats" data-group-section-switch="feature-stats">签到与统计设置</a>{% endfor %}
-        <a class="sidebar-link" href="#signin-profiles" data-group-section-switch="signin-profiles">签到方案</a>
-        <a class="sidebar-link" href="#stats-data" data-group-section-switch="stats-data">签到数据</a>
-        <a class="sidebar-link" href="#runtime-data" data-group-section-switch="runtime-data">运行状态</a>
-      </div>
-    </details>
-    <details class="group-nav-category">
+    {% endif %}
+    {% endfor %}
+    <details class="group-nav-category" name="group-navigation">
       <summary>娱乐</summary>
       <div class="group-nav-subtree-items">
         <a class="sidebar-link" href="#feature-entertainment" data-group-section-switch="feature-entertainment">娱乐总设置</a>
@@ -142,9 +139,10 @@
         <a class="sidebar-link" href="#lottery-campaigns" data-group-section-switch="lottery-campaigns">抽奖活动</a>
       </div>
     </details>
-    <details class="group-nav-category">
-      <summary>系统</summary>
+    <details class="group-nav-category" name="group-navigation">
+      <summary>记录与工具</summary>
       <div class="group-nav-subtree-items">
+        {% for target, label in group_records[2:] %}{{ group_link(target, label) }}{% endfor %}
         {% if can_view_console %}<a class="sidebar-link" href="#console-log" data-group-section-switch="console-log">群消息收发</a>{% endif %}
         {% if clone_sources %}<a class="sidebar-link" href="#clone-config" data-group-section-switch="clone-config">复制配置</a>{% endif %}
       </div>
@@ -171,7 +169,6 @@
     </div>
   </div>
   <div class="row-actions">
-    {% if not current_user.is_admin %}<a class="button secondary" href="{{ group_prefix }}/{{ group_id }}/integrations">服务器与数据库</a>{% endif %}
   <a class="button {{ 'danger' if powered_on else 'primary' }}" href="#member-management" data-group-section-switch="member-management">{{ '❌️ 关机与成员操作' if powered_on else '✅️ 开机与成员操作' }}</a>
   <form method="post" action="{{ group_prefix }}/{{ group_id }}/delete" data-confirm="确定删除这个网页群组登记吗？这只会移除网页账号绑定，不会删除 Windows 授权和本地群配置。">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -179,6 +176,11 @@
   </form>
   </div>
 </section>
+
+<nav class="group-task-links" aria-label="当前群常用功能">
+  {{ group_link('group-feature-overview', '功能总览') }}
+  {% for target, label in group_records %}{{ group_link(target, label) }}{% endfor %}
+</nav>
 
 <section class="sync-flow panel" aria-labelledby="sync-flow-title"
   data-sync-status-url="{{ group_prefix }}/{{ group_id }}/sync-status"
@@ -191,15 +193,15 @@
   <ol class="sync-flow-steps">
     <li class="{{ 'flow-current' if sync.pending or not sync.revision else 'flow-complete' }}">
       <span class="flow-number">1</span>
-      <div><strong>网页保存</strong><small>{% if sync.revision %}版本 {{ sync.revision }} 已保存{% else %}等待 Windows 首次上传{% endif %}</small></div>
+      <div><strong>网页保存</strong><small data-sync-saved-version>{% if sync.revision %}版本 {{ sync.revision }} 已保存{% else %}等待 Windows 首次上传{% endif %}</small></div>
     </li>
     <li class="{{ 'flow-current' if sync.pending or sync.refresh_requested or (not sync.revision and sync.online) else ('flow-complete' if sync.online and sync.status == 'synced' else '') }}">
       <span class="flow-number">2</span>
-      <div><strong>Windows 拉取</strong><small>{% if sync.status in ['unavailable', 'protected', 'partial'] %}{{ sync.display_text|default(sync.text) }}{% elif sync.online %}AstrBot 在线，下一轮同步拉取{% else %}{{ sync.display_text|default(sync.text) }}{% endif %}</small></div>
+      <div><strong>Windows 拉取</strong><small data-sync-transfer-state>{% if sync.status in ['unavailable', 'protected', 'partial'] %}{{ sync.display_text|default(sync.text) }}{% elif sync.refresh_requested %}等待 Windows 上传{% elif sync.pending %}等待配置确认{% elif sync.online %}在线电脑已确认{% else %}{{ sync.display_text|default(sync.text) }}{% endif %}</small></div>
     </li>
     <li class="{{ 'flow-error' if sync.status == 'error' else ('flow-current' if sync.pending or sync.refresh_requested or not sync.revision else 'flow-complete') }}">
       <span class="flow-number">3</span>
-      <div><strong>本地应用</strong><small>{% if sync.status == 'unavailable' %}Windows 本地未登记此群{% elif sync.status == 'protected' %}本地数据读取保护中，恢复后自动继续{% elif sync.status == 'partial' %}群配置已上传，等待授权数据恢复{% elif sync.status == 'error' %}应用失败，通联后自动重试{% elif sync.pending %}等待 Windows 写入{% elif sync.revision %}已应用版本 {{ sync.applied_revision }}；数据库快照后台同步{% else %}首次同步后显示状态{% endif %}</small></div>
+      <div><strong>本地应用</strong><small data-sync-applied-version>{% if sync.status == 'unavailable' %}Windows 本地未登记此群{% elif sync.status == 'protected' %}本地数据读取保护中，恢复后自动继续{% elif sync.status == 'partial' %}群配置已上传，等待授权数据恢复{% elif sync.status == 'error' %}应用失败，通联后自动重试{% elif sync.pending %}等待 Windows 写入{% elif sync.revision %}已应用版本 {{ sync.applied_revision }}{% if sync.offline_pending_count|default(0) %}；{{ sync.offline_pending_count }} 台离线待同步{% endif %}{% else %}首次同步后显示状态{% endif %}</small></div>
     </li>
   </ol>
   <div class="sync-diagnostic" role="status" aria-live="polite">
@@ -208,12 +210,13 @@
   </div>
   {% if execution_bindings|default([]) %}
   <div class="execution-binding-list" aria-label="已绑定 Windows 执行端">
-    <div class="execution-binding-heading"><strong>已绑定 Windows 执行端</strong><small>新电脑只有在群内主动拉取网页配置后才会出现在这里。</small></div>
+    <div class="execution-binding-heading"><strong>已绑定电脑</strong></div>
     {% for binding in execution_bindings %}
     <div class="execution-binding-item">
       <span class="execution-binding-state {{ 'online' if binding.online else 'offline' }}">{{ '在线' if binding.online else '离线' }}</span>
       <strong>Windows · {{ binding.client_suffix }}{% if binding.primary %} · 主执行端{% endif %}</strong>
       <small>机器人 QQ：{{ binding.bot_accounts_text }} · 已应用配置版本 {{ binding.applied_revision }} · {{ binding.last_seen_text }}</small>
+      {% if binding.pending %}<span class="pill">{{ '应用未确认' if binding.online else '离线待同步' }}</span>{% else %}<span class="pill active">已确认</span>{% endif %}
     </div>
     {% endfor %}
   </div>
@@ -221,16 +224,16 @@
   {% if request.app.state.settings.data_mode == 'remote' %}
   <div class="sync-flow-actions">
     <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#sync-flow-title" data-sync-status-refresh>刷新状态</a>
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/sync-refresh" data-sync-refresh-form>
+    <form method="post" action="{{ group_prefix }}/{{ group_id }}/sync-refresh" data-sync-refresh-form data-no-draft>
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="button ghost small" type="submit" data-sync-refresh-button data-busy-label="请求已提交…" {% if sync.refresh_requested %}disabled{% endif %}>{{ '已请求首次补传' if sync.refresh_requested and not sync.revision else ('已请求重新同步' if sync.refresh_requested else ('请求首次同步' if not sync.revision else '请求重新同步')) }}</button>
+      <button class="button secondary small" type="submit" data-sync-refresh-button data-busy-label="请求已提交…">获取 Windows 配置</button>
     </form>
   </div>
   {% endif %}
 </section>
 
 {% if global_defaults|default([]) %}
-<section class="panel management-panel group-section-panel" id="global-defaults" data-group-section-panel="global-defaults">
+<section class="panel management-panel" id="global-defaults">
   <div class="section-heading"><div><h2>全局群管默认配置</h2></div>{% if current_user.is_admin %}<a class="button ghost small" href="/admin/global">打开全局配置</a>{% endif %}</div>
   <div class="summary-grid">
     {% for item in global_defaults %}<div><strong>{{ '已开启' if item.enabled else '已关闭' }}</strong><span>{{ item.label }}</span></div>{% endfor %}
@@ -253,91 +256,6 @@
 {% elif not sync.online %}
 <div class="license-warning"><strong>{{ sync.badge }}</strong><span>{{ sync.detail }}</span></div>
 {% endif %}
-
-<section class="panel integration-status-panel" id="integration-status" aria-labelledby="integration-status-title">
-  <div class="section-heading">
-    <div>
-      <h2 id="integration-status-title">游戏与数据库通联</h2>
-    </div>
-    <span class="pill {{ 'active' if game_status.active else ('expired' if game_status.state == 'expired' else '') }}">
-      {{ '游戏心跳有效' if game_status.active else ('游戏授权过期' if game_status.state == 'expired' else ('本地执行' if game_status.state == 'local' else '未建立游戏心跳')) }}
-    </span>
-  </div>
-  <div class="integration-status-grid">
-    <div class="integration-status-item">
-      <strong>自建游戏授权卡密</strong>
-      <span>{{ game_status.expire_text }}</span>
-      <small>{{ game_status.message }}</small>
-    </div>
-    <div class="integration-status-item">
-      <strong>Windows 执行端</strong>
-      <span>{{ game_status.client_id or '未登记' }}</span>
-      <small>{{ game_status.last_heartbeat_text }}</small>
-    </div>
-    <div class="integration-status-item">
-      <strong>游戏插件 WebSocket</strong>
-      <span>{{ '已确认可调用' if game_transport.callable else '等待确认' }}</span>
-      <small>{{ game_transport.reason }}</small>
-    </div>
-    {% set websocket_site = websocket_site_settings|default({}) %}
-    {% set websocket_access = websocket_access_status|default({}) %}
-    <div class="integration-status-item">
-      <strong>IM3 外部网站卡密</strong>
-      <span>{{ '已确认网站入房' if websocket_license_verified|default(false) else ('网站已配置' if websocket_site.get('enabled', false) else '后台未启用') }}</span>
-      <small>{% if websocket_license_verified|default(false) %}已保存 IM3 外部卡密 {{ websocket_access.get('card_mask', '') }}，网站地址由后台统一维护，Windows 会使用该卡密连接。{% elif websocket_site.get('enabled', false) %}等待用户输入 IM3 网站发放的卡密；网页会确认 Socket.IO 握手、join_room 和授权回执。{% else %}请联系管理员在后台配置并启用小程序 WebSocket。{% endif %}</small>
-    </div>
-    <div class="integration-status-item">
-      <strong>数据库快照</strong>
-      {% if active_integration.item and active_integration.item.database.enabled and active_integration.item.database.sqlite_path and active_integration.item.snapshot_revision %}
-      <span>数据库「{{ active_integration.item.database.display_name or active_integration.item.database.database or '未命名数据库' }}」已连接 · 版本 {{ active_integration.item.snapshot_revision }}</span>
-      <small class="wrap-anywhere">服务器「{{ active_integration.item.name or active_integration.item.profile_id }}」{% if active_integration.item.database_profile_id and active_integration.item.database_profile_id != active_integration.item.profile_id %}（复用服务器 {{ active_integration.item.database_profile_id }} 的数据库）{% endif %}：{{ active_integration.item.database.sqlite_path }}。SteamID 入群验证只读查询；签到仅在此数据库完成实际写入并校验成功后回复。</small>
-      {% else %}
-      <span>未绑定 FTP 数据库</span>
-      <small>请在“服务器与数据库”中一次填写 FTP 与 SQLite 数据库文件路径，再检测生成快照；未绑定时不会修改服务器数据库。</small>
-      {% endif %}
-    </div>
-  </div>
-  <div class="form-actions">
-    <a class="button secondary" href="{{ group_prefix }}/{{ group_id }}/integrations">打开服务器与数据库</a>
-    {% if current_user.is_admin %}<a class="button secondary" href="/admin/websocket">打开 WebSocket 设置</a>{% endif %}
-  </div>
-  {% if not current_user.is_admin %}
-  <div class="license-verify-box">
-    <div>
-      <strong>用户游戏卡密验证</strong>
-      <small>{% if game_license_verified %}已验证本群自建游戏授权卡密，游戏功能可以继续检查 Windows 心跳。{% else %}输入主人发放的 JG... 游戏授权卡密。它只负责游戏功能权限，不是 IM3 网站卡密。{% endif %}</small>
-    </div>
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/game-license" class="inline-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input name="game_card" type="password" maxlength="96" autocomplete="off" placeholder="JG... 游戏卡密" required>
-      <button class="button secondary" type="submit">{{ '重新验证' if game_license_verified else '验证游戏卡密' }}</button>
-    </form>
-    {% if game_license_verified %}
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/game-websocket-test" class="inline-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="button ghost" type="submit">重新检测游戏 WebSocket</button>
-    </form>
-    {% endif %}
-  </div>
-  <div class="license-verify-box">
-    <div>
-      <strong>小程序 WebSocket 卡密</strong>
-      <small>{% if websocket_license_verified %}IM3 网站已确认授权，卡密已独立加密保存。它只负责 IM3 网站连接，不会授予游戏权限。{% else %}输入 IM3 网站发放的实际卡密。网页会验证握手、join_room 和明确授权回执；不需要在这里填写 ws 或 apiKey。{% endif %}</small>
-    </div>
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/websocket-license" class="inline-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input name="websocket_key" type="password" maxlength="512" autocomplete="off" placeholder="WebSocket 网站卡密" required>
-      <button class="button secondary" type="submit">{{ '重新连接网站卡密' if websocket_license_verified else '连接网站卡密' }}</button>
-    </form>
-    {% if websocket_license_verified %}
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/websocket-license-test" class="inline-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="button ghost" type="submit">重新检测小程序通联</button>
-    </form>
-    {% endif %}
-  </div>
-  {% endif %}
-</section>
 
 {% if not can_edit %}
 <div class="license-warning"><strong>当前配置只读</strong><span>{{ edit_block_reason|default('授权无效或已过期，请激活新卡密或由主人续期。') }}</span></div>
@@ -363,45 +281,36 @@
     <div><h2 id="group-feature-overview-title">群功能总览</h2></div>
     <span class="pill active">{{ feature_counts.enabled }} / {{ feature_counts.total }} 项已开启</span>
   </div>
-  {% set feature_categories = [
-    ('群管', ('audit', 'welcome', 'blacklist', 'mute', 'kick', 'recall', 'message_cache', 'keyword_filter', 'sub_admin', 'reply', 'player_reply', 'timed_message', 'text_to_image', 'group_config')),
-    ('游戏与服务器', ('scum', 'game_commands', 'game_servers', 'steam_signin')),
-    ('查询与数据', ('stats',)),
-    ('娱乐', ('entertainment', 'lottery'))
-  ] %}
+  <nav class="group-task-links" aria-label="群记录与工具">
+    {% for target, label in group_records %}{{ group_link(target, label) }}{% endfor %}
+    {% if can_view_console %}{{ group_link('console-log', '群消息收发') }}{% endif %}
+    {% if clone_sources %}{{ group_link('clone-config', '复制配置') }}{% endif %}
+  </nav>
   <div class="feature-summary-categories">
     {% for category_label, category_keys in feature_categories %}
-    <details class="feature-summary-category" {% if loop.first %}open{% endif %}>
-      <summary><strong>{{ category_label }}</strong><span>{{ category_keys|length }} 项</span></summary>
+    {% set entries = features|selectattr('spec.key', 'in', category_keys)|list %}
+    {% if entries %}
+    <details class="feature-summary-category"{% if loop.first %} open{% endif %}>
+      <summary><strong>{{ category_label }}</strong><span>{{ entries|length }} 项</span></summary>
       <div class="feature-summary-grid">
-        {% for item in features if item.spec.key in category_keys %}
+        {% for key in category_keys %}
+        {% for item in entries if item.spec.key == key %}
         <a class="feature-summary-item {{ 'is-enabled' if item['values'].get('enabled', false) else 'is-disabled' }}" href="#feature-{{ item.spec.key }}" data-group-section-switch="feature-{{ item.spec.key }}">
-          <span><strong>{{ item.spec.label }}</strong><small>{{ item.spec.description }}</small></span>
+          <span title="{{ item.spec.description }}"><strong>{{ feature_labels.get(item.spec.key, item.spec.label) }}</strong></span>
           <b>{{ '已开启' if item['values'].get('enabled', false) else '未开启' }}</b>
         </a>
         {% endfor %}
+        {% endfor %}
       </div>
     </details>
+    {% endif %}
     {% endfor %}
   </div>
-  {% if action_features %}
-  <div class="section-heading compact-heading"><div><h3>统计操作功能</h3></div></div>
-  <div class="feature-summary-grid action-feature-summary-grid">
-    {% for item in action_features %}
-    <a class="feature-summary-item {{ 'is-enabled' if item.enabled else 'is-disabled' }}" href="#{{ item.section_id }}" data-group-section-switch="{{ item.section_id }}">
-      <span><strong>{{ item.label }}</strong><small>{{ item.summary }}</small></span>
-      <b>{{ '已开启' if item.enabled else '未开启' }}</b>
-    </a>
-    {% endfor %}
-  </div>
-  {% endif %}
 </section>
 
 <section class="panel group-command-summary" aria-labelledby="group-command-summary-title">
-  <div class="section-heading">
-    <div><h2 id="group-command-summary-title">本群实际指令</h2></div>
-    <span class="pill neutral">同步后生效</span>
-  </div>
+  <details class="settings-fold">
+    <summary id="group-command-summary-title">本群实际指令</summary>
   {% if group_command_groups %}
   <div class="command-group-grid">
     {% for command_group in group_command_groups %}
@@ -416,15 +325,12 @@
     {% endfor %}
   </div>
   {% else %}<div class="empty-state">当前群还没有可显示的分群指令。</div>{% endif %}
+  </details>
 </section>
 
 <section class="panel command-editor-panel" id="command-editor" aria-labelledby="command-editor-title">
-  <div class="section-heading">
-    <div>
-      <h2 id="command-editor-title">编辑指令名称</h2>
-    </div>
-    <span class="pill neutral">保存后同步 Windows</span>
-  </div>
+  <details class="settings-fold">
+    <summary id="command-editor-title">编辑指令名称</summary>
   {% for editor in command_editors|default([], true) %}
   <section class="command-editor-group" id="command-editor-{{ editor.feature_key }}">
     <div class="section-heading compact-heading"><div><h3>{{ editor.title }}</h3></div></div>
@@ -487,6 +393,7 @@
   {% else %}
   <div class="empty-state">当前没有可编辑的指令名称。</div>
   {% endfor %}
+  </details>
 </section>
 </section>
 
@@ -563,29 +470,6 @@
   {% endif %}
 </section>
 
-<section class="panel management-panel group-section-panel" id="stats-data" data-group-section-panel="stats-data">
-  <div class="section-heading"><div><h2>统计数据</h2><p>只读显示签到和积分汇总及前 100 名用户明细，网页不能修改 Windows 本地统计。</p></div></div>
-  {% if not stats_summary.available %}
-    <div class="empty-state">{{ stats_summary.message }}</div>
-  {% else %}
-    <div class="summary-grid">
-      <div><strong>{{ stats_summary.group.total_users }}</strong><span>统计用户</span></div>
-      <div><strong>{{ stats_summary.group.today_signins }}</strong><span>今日签到</span></div>
-      <div><strong>{{ stats_summary.group.total_points }}</strong><span>积分总数</span></div>
-      <div><strong>{{ stats_summary.group.avg_points }}</strong><span>平均积分</span></div>
-    </div>
-    <div class="table-wrap"><table><thead><tr><th>排名</th><th>QQ号</th><th>名称</th><th>积分</th><th>签到次数</th></tr></thead><tbody>
-      {% for entry in stats_summary.ranking %}<tr><td>{{ entry.rank }}</td><td>{{ entry.user_id }}</td><td>{{ entry.user_name or '-' }}</td><td>{{ entry.points }}</td><td>{{ entry.signin_count }}</td></tr>
-      {% else %}<tr><td colspan="5" class="muted">暂无统计排名</td></tr>{% endfor %}
-    </tbody></table></div>
-    <div class="section-heading compact-heading"><div><h3>SteamID 绑定</h3><p>绑定由 Windows 校验并保存。网页提交删除请求，Windows 在线后执行，不会覆盖其他成员的数据。</p></div></div>
-    <div class="table-wrap"><table><thead><tr><th>QQ号</th><th>名称</th><th>SteamID</th><th>签到次数</th><th>本月</th><th>本周</th><th>最近签到</th></tr></thead><tbody>
-      {% for entry in stats_summary.steam_bindings|default([]) %}<tr><td>{{ entry.user_id }}</td><td>{{ entry.user_name or '-' }}</td><td>{{ entry.steam_id }}</td><td>{{ entry.signin_count }}</td><td>{{ entry.monthly_count }}</td><td>{{ entry.weekly_count }}</td><td>{{ entry.last_signin or '-' }}</td></tr>
-      {% else %}<tr><td colspan="7" class="muted">暂无 SteamID 绑定记录</td></tr>{% endfor %}
-    </tbody></table></div>
-  {% endif %}
-</section>
-
 {% set members_runtime = runtime_panels.get('members', {}) %}
 {% set group_activity = runtime_panels.get('group_activity', {}) %}
 {% set member_rows = members_runtime.get('members', []) %}
@@ -593,7 +477,7 @@
 {% set message_feature_enabled = namespace(value=true) %}
 {% for feature_item in features if feature_item.spec.key == 'message_cache' %}{% set message_feature_enabled.value = feature_item['values'].get('enabled', true) %}{% endfor %}
 <section class="panel management-panel group-section-panel" id="member-management" data-group-section-panel="member-management" data-member-directory-url="{{ group_prefix }}/{{ group_id }}/members" data-member-updated-at="{{ members_runtime.get('updated_at', 0) }}" data-member-levels-pending="{{ '1' if members_runtime.get('levels_pending') else '0' }}">
-  <div class="section-heading"><div><h2>成员与群操作</h2><p>成员列表由 Windows 在线端按需拉取；活跃度按最近 30 天本地消息记录统计，不读取游戏数据库。禁言、拉黑和群名片修改会通过加密同步通道执行。点击刷新后网页会自动等待新名单；{% if members_runtime.get('partial') %}当前仅收到 Windows 实时接口返回的 {{ members_runtime.get('count', 0) }} 名，QQ 接口报告约 {{ members_runtime.get('expected_count', 0) }} 名；未拼接旧成员，请再次刷新获取完整名单。{% endif %}{% if members_runtime.get('levels_pending') %}QQ账号等级正在后台补充，完成后自动更新。{% else %}QQ账号等级显示 Windows 接口实际返回值。{% endif %}</p></div><form method="post" action="{{ group_prefix }}/{{ group_id }}/power"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="power" value="{{ 'off' if powered_on else 'on' }}"><button class="button {{ 'danger' if powered_on else 'primary' }} small" type="submit" {% if not can_edit %}disabled{% endif %}>{{ '关机' if powered_on else '开机' }}</button></form></div>
+  <div class="section-heading"><div><h2>成员与群操作</h2>{% if members_runtime.get('partial') %}<p>已获取 {{ members_runtime.get('count', 0) }} / {{ members_runtime.get('expected_count', 0) }} 名成员，可刷新名单。</p>{% endif %}{% if members_runtime.get('levels_pending') %}<p>正在补充 QQ 等级。</p>{% endif %}</div><form method="post" action="{{ group_prefix }}/{{ group_id }}/power"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="power" value="{{ 'off' if powered_on else 'on' }}"><button class="button {{ 'danger' if powered_on else 'primary' }} small" type="submit" {% if not can_edit %}disabled{% endif %}>{{ '关机' if powered_on else '开机' }}</button></form></div>
   <div class="inline-notice" role="status">消息先保存在 Windows 本地，再由后台静默增量同步到网页；网页不会刷新整页。群消息、私聊、文字、图片、表情、语音、视频、文件和转发都会保留类型与时间，历史上未缓存的消息无法从 QQ 补回。</div>
   {% if group_activity.get('available') %}{% set group_inactive = group_activity.get('inactive_seconds', 0) %}<div class="inline-notice" role="status"><strong>本群活跃度</strong> · 近 {{ group_activity.get('window_days', 30) }} 天 {{ group_activity.get('message_count', 0) }} 条消息 · {{ group_activity.get('active_members', 0) }} 名成员发言 · 最后发言：{% if not group_activity.get('last_message_at') %}暂无记录{% elif group_inactive < 3600 %}刚刚{% elif group_inactive < 86400 %}{{ group_inactive // 3600 }} 小时前{% else %}{{ group_inactive // 86400 }} 天前{% endif %}</div>{% endif %}
   {% if request.app.state.settings.data_mode == 'remote' %}
@@ -624,7 +508,7 @@
   {% else %}<div class="empty-state">当前是本地网页模式，成员操作请直接使用 Windows 端群管指令。</div>{% endif %}
 </section>
 <section class="panel management-panel group-section-panel" id="group-message-history" data-group-section-panel="group-message-history" data-group-message-history-url="{{ group_prefix }}/{{ group_id }}/messages">
-  <div class="section-heading"><div><h2>群聊天记录</h2><p>模拟 QQ 群聊天显示：保留成员和机器人发言、图片、表情、语音、视频、文件、撤回状态及群管操作。记录先写入 Windows 本地缓存，再按消息时间与唯一消息 ID 静默增量上传。</p></div><button type="button" class="button secondary small" data-group-message-reload>刷新显示</button></div>
+  <div class="section-heading"><div><h2>群聊天记录</h2><p>查看 Windows 已同步的成员发言、机器人回复、媒体和撤回状态。</p></div><button type="button" class="button secondary small" data-group-message-reload>刷新显示</button></div>
   <div class="inline-notice" data-group-message-status role="status">正在读取已保存的群聊天记录…</div>
   <div class="group-message-toolbar"><label>搜索<input type="search" data-group-message-search placeholder="成员、QQ号、文字或媒体类型"></label><label>来源<select data-group-message-direction><option value="">全部群聊天</option><option value="inbound">成员发言</option><option value="outbound">机器人发送</option></select></label><label>类型<select data-group-message-type><option value="">全部类型</option><option value="text">文字</option><option value="image">图片</option><option value="face">表情</option><option value="mface">表情包</option><option value="marketface">表情包</option><option value="record">语音</option><option value="audio">语音</option><option value="video">视频</option><option value="file">文件</option><option value="forward">转发</option></select></label><label>状态<select data-group-message-state><option value="">全部状态</option><option value="normal">正常</option><option value="recalled">已撤回</option></select></label><label>排序<select data-group-message-sort><option value="desc">最新在前</option><option value="asc">最早在前</option></select></label></div>
   <div class="group-chat-history" data-group-message-list aria-live="polite"><div class="empty-state">等待 Windows 同步首条群消息。</div></div>
@@ -737,13 +621,43 @@
   {{ entertainment_panel(entertainment_feature.item, 'video', 'entertainment-video', '视频搜索', '单独启用视频搜索并设置命令别名。', ['video_enabled', 'video_command'], group_prefix, group_id, csrf_token, can_edit) }}
 {% endif %}
 
-{% for item in features if item.spec.key not in managed_feature_keys and item.spec.key != 'entertainment' %}
+{% macro setting_field(item, field) -%}
+  {% set value = item['values'].get(field.key, field.default) %}
+  {% if field.kind == 'card_input' %}
+  <label>{{ field.label }}<textarea rows="5" name="card_input" autocomplete="off" spellcheck="false" maxlength="32000"></textarea><small>{{ field.help }} 当前卡池共 {{ item['values'].get('stock_count', 0) }} 张，包含已分配卡。</small></label>
+  {% elif field.kind == 'bool' %}
+  <label class="switch-row"><span><strong>{{ field.label }}</strong>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</span><input type="checkbox" name="{{ field.key }}" value="on" {% if value %}checked{% endif %}></label>
+  {% elif field.kind == 'choice' %}
+  <label{% if field.key == "server_reward" %} data-server-reward{% endif %}>{{ field.label }}
+    <select name="{{ field.key }}">
+      {% for option_value, option_label in field.choices if field.key != 'reward_backend' or option_value != 'inherit' %}<option value="{{ option_value }}" {% if value == option_value %}selected{% endif %}>{{ option_label }}</option>{% endfor %}
+    </select>
+    {% if field.help %}<small{% if field.key == 'server_reward' %} data-card-help{% elif field.key == 'approval_mode' %} data-steamid-help{% elif field.key == 'reward_backend' %} data-rcon-help{% endif %}>{{ field.help }}</small>{% endif %}
+  </label>
+  {% elif field.kind == 'multichoice' %}
+  {% set selected_values = value if value is iterable and value is not string else [value] %}
+  <div class="multi-choice-field"><strong>{{ field.label }}</strong><div class="multi-choice-options">{% for option_value, option_label in field.choices %}<label class="checkbox-box"><input type="checkbox" name="{{ field.key }}" value="{{ option_value }}" {% if option_value in selected_values %}checked{% endif %}> {{ option_label }}</label>{% endfor %}</div>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</div>
+  {% elif item.spec.key == 'lottery' and field.key == 'campaigns' %}
+  <textarea name="{{ field.key }}" maxlength="{{ field.max_length }}" hidden>{{ display_value(field, value) }}</textarea>
+  {% elif field.kind in ['text', 'list'] %}
+  <label>{{ field.label }}<textarea name="{{ field.key }}" rows="{{ 4 if field.kind == 'list' else 3 }}" maxlength="{{ field.max_length }}">{{ display_value(field, value) }}</textarea>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
+  {% elif field.kind == 'secret' %}
+  <label>{{ field.label }}<input type="password" name="{{ field.key }}" value="" maxlength="{{ field.max_length }}" autocomplete="new-password" placeholder="{{ '已保存，留空保留' if item['values'].get('api_key_configured') else ('填写本服密钥' if item.spec.key == 'rcon' else '本地服务可留空') }}"></label>
+  {% elif field.kind == 'int' %}
+  <label{% if field.key == 'max_attempts' and item.spec.key == 'audit' %} data-math-setting{% endif %}>{{ field.label }}<input type="number" name="{{ field.key }}" value="{{ value }}" min="{{ field.minimum }}" max="{{ field.maximum }}" required>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
+  {% else %}
+  <label>{{ field.label }}<input name="{{ field.key }}"{% if field.key == 'rcon_port' %} inputmode="numeric" placeholder="1–65535"{% elif field.key == 'rcon_ip' %} placeholder="IPv4"{% endif %} value="{{ value }}" maxlength="{{ field.max_length }}" {% if field.default %}required{% endif %}>{% if field.help %}<small>{{ field.help }}</small>{% endif %}{% if item.spec.key == 'group_config' and field.key == 'member_name_prefix' %}<button type="button" class="button ghost small" data-clear-member-prefix>清除前缀并恢复个人名称</button>{% endif %}</label>
+  {% endif %}
+{%- endmacro %}
+
+{% include '_group_ai_reply.html' %}
+{% for item in features if item.spec.key not in managed_feature_keys and item.spec.key not in ('entertainment', 'ai_reply') %}
     <article class="feature-card group-section-panel" id="feature-{{ item.spec.key }}" data-group-section-panel="feature-{{ item.spec.key }}">
       <div class="feature-title">
-        <div><h3>{{ item.spec.label }}</h3><p>{{ item.spec.description }}</p></div>
+        <div><h3>{{ feature_labels.get(item.spec.key, item.spec.label) }}</h3><p>{{ item.spec.description }}</p></div>
         {# ``item`` is a dict. Use bracket access because ``values`` is also
            a dict method; dotted access resolves to ``dict.values`` in Jinja. #}
-        {% if item['values'].get('enabled') %}<span class="pill active">✅️ 已开启</span>{% else %}<span class="pill">❌️ 已关闭</span>{% endif %}
+        <span class="pill{% if item['values'].get('enabled') %} active{% endif %}">{{ '已开启' if item['values'].get('enabled') else '已关闭' }}</span>
       </div>
       {% if item.spec.key == 'group_config' %}
       {% set group_settings = item['values'] %}
@@ -756,140 +670,61 @@
       </div>
       <div class="feature-help-grid group-config-guide" aria-label="群设置说明">
         <div class="feature-help-item"><strong>用于什么</strong><p>维护本群的显示名称、标签、排序优先级、备注和时区，方便网页识别与定时任务显示；不会修改 QQ 群名称。</p></div>
-        <div class="feature-help-item"><strong>如何生效</strong><p>只提交本卡片底部的“保存群设置”才会生成本群新版本，并由 Windows 下一次心跳拉取；同群多机器人可填写“机器人QQ=优先级”，所有 Windows 都按最高优先级账号执行群指令、定时任务和群管动作。</p></div>
+        <div class="feature-help-item"><strong>保存</strong><p>保存后同步到已绑定的 Windows。机器人优先级留空时不限制账号。</p></div>
         <div class="feature-help-item"><strong>群成员资料</strong><p>群名片使用 /设置群员名称，自己设置称号使用 /自动授予称号 称号，指定成员使用 /授予称号；自动授予称号默认关闭。先发送 /群资料状态 确认机器人群主与 NapCat PacketBackend 状态。</p></div>
       </div>
       {% endif %}
-      {% if item.spec.key == 'game_servers' %}
-      {% set server_values = item['values'] %}
-      {% set server_profiles = server_values.get('profiles') or [] %}
-      <div class="game-server-manager">
-        <div class="integration-status-grid">
-          <div class="integration-status-item"><strong>已配置服务器</strong><span>{{ server_profiles|length }} 台</span><small>每台服务器独立保存 FTP、数据库与 WebSocket。</small></div>
-          <div class="integration-status-item"><strong>当前使用</strong><span>{{ active_integration.item.name if active_integration.item else '未选择' }}</span><small>签到、SteamID 与 SCUM 查询按对应服务器执行。</small></div>
-        </div>
-        <div class="form-submit-row"><small>服务器配置已统一到独立页面，避免游戏连接、FTP 和数据库重复维护。网页保存后由 Windows 拉取并实际执行。</small><a class="button primary" href="{{ group_prefix }}/{{ group_id }}/integrations">管理游戏服务器</a></div>
-      </div>
-      {% else %}
-      <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/{{ item.spec.key }}" class="settings-form" data-feature-form data-group-draft-form>
+      {% if item.spec.key == 'stats' %}
+      <nav class="signin-nav" aria-label="签到管理">
+        <a href="#feature-stats" data-group-section-switch="feature-stats">签到设置</a>
+        <a href="#signin-profiles" data-group-section-switch="signin-profiles">签到方案</a>
+        <a href="#stats-data" data-group-section-switch="stats-data">签到数据</a>
+      </nav>
+      {% endif %}
+      <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/{{ item.spec.key }}" class="settings-form" data-feature-form data-group-draft-form{% if item.spec.key == 'stats' %} data-signin-view="feature-stats" id="signin-settings"{% endif %}>
+      {% if item.spec.key == 'bunker_calculator' %}<input type="hidden" name="bunker_image_controls" value="1">{% endif %}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <fieldset {% if not can_edit %}disabled{% endif %}>
-        {% if item.spec.key == 'entertainment' %}<div class="entertainment-settings-grid">{% endif %}
-        {% for field in item.spec.fields %}
-          {% set value = item['values'].get(field.key, field.default) %}
-          {% if item.spec.key == 'entertainment' and field.key == 'dice_enabled' %}<div class="feature-subsection" id="entertainment-dice"><strong>骰子与随机</strong><small>设置骰子面数、随机选项数量和成员冷却。</small></div>{% endif %}
-          {% if item.spec.key == 'entertainment' and field.key == 'like_enabled' %}<div class="feature-subsection" id="entertainment-social"><strong>点赞与互动</strong><small>点赞、时间和视频搜索使用本群独立开关。</small></div>{% endif %}
-          {% if item.spec.key == 'entertainment' and field.key == 'music_enabled' %}<div class="feature-subsection" id="entertainment-music"><strong>点歌与音乐源</strong><small>先选择音乐平台，再设置默认平台和选歌等待时间。</small></div>{% endif %}
-          {% if field.kind == 'bool' %}
-          <label class="switch-row"><span><strong>{{ field.label }}</strong>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</span><input type="checkbox" name="{{ field.key }}" value="on" {% if value %}checked{% endif %}></label>
-          {% elif field.kind == 'choice' %}
-          <label>{{ field.label }}
-            <select name="{{ field.key }}">
-              {% for option_value, option_label in field.choices %}<option value="{{ option_value }}" {% if value == option_value %}selected{% endif %}>{{ option_label }}</option>{% endfor %}
-            </select>
-            {% if field.help %}<small>{{ field.help }}</small>{% endif %}
-          </label>
-          {% elif field.kind == 'multichoice' %}
-          {% set selected_values = value if value is iterable and value is not string else [value] %}
-          <div class="multi-choice-field"><strong>{{ field.label }}</strong><div class="multi-choice-options">{% for option_value, option_label in field.choices %}<label class="checkbox-box"><input type="checkbox" name="{{ field.key }}" value="{{ option_value }}" {% if option_value in selected_values %}checked{% endif %}> {{ option_label }}</label>{% endfor %}</div>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</div>
-          {% elif (item.spec.key == 'stats' and field.key == 'signin_profiles') or (item.spec.key == 'lottery' and field.key == 'campaigns') %}
-          <textarea name="{{ field.key }}" maxlength="{{ field.max_length }}" hidden>{{ display_value(field, value) }}</textarea>
-          {% elif field.kind in ['text', 'list'] %}
-          <label>{{ field.label }}<textarea name="{{ field.key }}" rows="{{ 4 if field.kind == 'list' else 3 }}" maxlength="{{ field.max_length }}">{{ display_value(field, value) }}</textarea>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
-          {% elif field.kind == 'int' %}
-          <label>{{ field.label }}<input type="number" name="{{ field.key }}" value="{{ value }}" min="{{ field.minimum }}" max="{{ field.maximum }}" required>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
-          {% else %}
-          <label>{{ field.label }}<input name="{{ field.key }}" value="{{ value }}" maxlength="{{ field.max_length }}" {% if field.default %}required{% endif %}>{% if field.help %}<small>{{ field.help }}</small>{% endif %}{% if item.spec.key == 'group_config' and field.key == 'member_name_prefix' %}<button type="button" class="button ghost small" data-clear-member-prefix>清除前缀并恢复个人名称</button>{% endif %}</label>
-          {% endif %}
+        {% set groups = setting_groups.get(item.spec.key, []) %}
+        {% set folded_keys = groups|map(attribute=1)|sum(start=()) %}
+        {% for field in item.spec.fields if field.key not in folded_keys and field.key != 'signin_profiles' %}
+          {% if item.spec.key == 'bunker_calculator' and field.key == 'api_type' %}<details class="bunker-image-settings"><summary>识图接口设置</summary>{% endif %}
+          {{ setting_field(item, field) }}
         {% endfor %}
-        {% if item.spec.key == 'entertainment' %}</div>{% endif %}
-        {% if item.spec.key in ['game_commands', 'stats'] %}
-        <div class="license-warning neutral game-transport-status">
-          <strong>用户端可调用通道：{% if game_transport.callable %}后台 WebSocket 已就绪{% else %}后台 WebSocket 未就绪{% endif %}</strong>
-          <span>{{ game_transport.reason }}{% if game_transport.callable %} 当前调用来源：{{ game_transport.source }}；后台连接地址、同步令牌和 API Key 仅后台与 Windows 执行端可见。{% endif %}</span>
+        {% if item.spec.key == 'bunker_calculator' %}</details>{% endif %}
+        {% if item.spec.key == 'rcon' %}
+        <div class="rcon-test-row">
+          <button type="button" class="button secondary" data-rcon-test>测试通联</button>
+          <output aria-live="polite" data-rcon-result>更换 IP、端口或协议后请重新填写密钥。</output>
         </div>
         {% endif %}
+        {% for heading, keys in groups %}
+        <details class="settings-fold">
+          <summary>{{ heading }}</summary>
+          <div class="settings-options">
+            {% if item.spec.key == 'rcon' %}
+            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限在「签到管理 → SteamID 绑定」设置。' if 'sync_card' in keys else '机器人主人可用 /RCON查单 QQ号 流水号 查询发放结果。' }}</small>
+            {% elif item.spec.key == 'stats' and 'bind_command' in keys %}
+            <small>私聊绑定指令为 /绑定SteamID {{ group_id }} 17位SteamID。群内绑定使用当前群号，回复仅显示号码尾号。</small>
+            {% endif %}
+            {% for field in item.spec.fields if field.key in keys %}
+              {{ setting_field(item, field) }}
+            {% endfor %}
+          </div>
+        </details>
+        {% endfor %}
         <div class="form-submit-row">
-          <small>{% if item.spec.key == 'scum' %}自定义指令会覆盖对应默认指令；保存后只执行当前指令。恢复默认只清除命令覆盖，不删除群组数据。{% elif item.spec.key == 'game_commands' %}默认包含金币和生成僵尸模板；恢复默认不会删除 Steam 绑定、签到记录、服务器地址或密码。{% else %}保存后等待 Windows 同步。{% endif %}</small>
+          <small>保存后等待 Windows 同步。</small>
           <div class="row-actions">
-            <button class="button secondary" type="submit">保存{{ item.spec.label }}</button>
-            {% if item.spec.key == 'scum' %}<button class="button secondary" type="submit" formmethod="post" formaction="{{ group_prefix }}/{{ group_id }}/features/scum/reset" formnovalidate {% if not can_edit %}disabled{% endif %}>恢复默认指令</button>{% endif %}
-            {% if item.spec.key == 'game_commands' %}<button class="button secondary" type="submit" formmethod="post" formaction="{{ group_prefix }}/{{ group_id }}/features/game/reset" formnovalidate {% if not can_edit %}disabled{% endif %}>恢复默认游戏配置</button>{% endif %}
+            <button class="button {{ 'primary' if groups else 'secondary' }}" type="submit">保存{{ "签到设置" if item.spec.key == "stats" else item.spec.label }}</button>
           </div>
         </div>
         </fieldset>
       </form>
-      {% endif %}
+      {% if item.spec.key == 'stats' %}{% include '_group_signin.html' %}{% endif %}
+      {% if item.spec.key == 'bunker_calculator' %}{% include '_bunker_calculator.html' %}{% endif %}
     </article>
   {% endfor %}
-
-{% set signin_profiles = signin_profiles|default([]) %}
-<section class="panel management-panel group-section-panel" id="signin-profiles" data-group-section-panel="signin-profiles">
-  <div class="section-heading"><div><h2>多个签到方案</h2><p>每个方案有独立命令、签到方式、周期和奖励。新建群或恢复默认游戏配置会提供一条禁用的 SteamID 示例；确认数据库或 WebSocket 后再启用。真实 SteamID 绑定不会自动生成。</p></div></div>
-  <div class="collection-toolbar">
-    <label>当前签到方案
-      <select data-collection-picker="signin-profiles" aria-controls="signin-profile-items">
-        <option value="__new__">＋ 新增签到方案</option>
-        {% for profile in signin_profiles %}<option value="{{ profile.id }}">{{ profile.name or profile.id }}（{{ profile.command }}）</option>{% endfor %}
-      </select>
-    </label>
-    <small>选择后只显示对应方案；新增和编辑不会混在一起。</small>
-  </div>
-  <div data-collection-create="signin-profiles">
-  <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="management-form" data-group-draft-form>
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation" value="add">
-    <fieldset {% if not can_edit %}disabled{% endif %}>
-      <div class="form-grid four">
-        <label>方案 ID（可留空自动生成）<input name="profile_id" maxlength="48" pattern="[A-Za-z0-9_-]{1,48}" placeholder="daily"></label>
-        <label>方案名称<input name="name" maxlength="80" placeholder="每日签到" required></label>
-        <label>签到命令<input name="command" maxlength="32" placeholder="签到1" required><small>不带 /，每个方案不能重复。</small></label>
-        <label>签到方式<select name="mode"><option value="basic">普通签到</option><option value="steam">SteamID 签到</option></select></label>
-        <label>签到周期<select name="schedule"><option value="daily">每日</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="streak">连续签到</option></select></label>
-        <label>基础奖励<input name="base_reward" type="number" min="0" max="1000000" placeholder="留空继承默认奖励"><small>填 0 表示该方案不奖励。</small></label>
-        <label>连续 3 天奖励<input name="reward_3_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label>连续 7 天奖励<input name="reward_7_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label>连续 14 天奖励<input name="reward_14_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label>连续 30 天奖励<input name="reward_30_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" checked> ✅️ 启用方案</label>
-      </div>
-      <div class="form-grid two">
-        <label>Steam 奖励方式<select name="steam_reward_mode"><option value="database">关联数据库增加熊币</option><option value="websocket">WebSocket 执行游戏代码</option></select></label>
-        <label>WebSocket 游戏操作<select name="steam_reward_operation"><option value="execute_game_command">执行游戏指令</option><option value="steam_reward">Steam 奖励指令</option></select><small>只有执行成功才会写入签到记录。</small></label>
-        <label>Steam 奖励游戏指令<textarea name="steam_reward_command" rows="2" maxlength="512">#ChangeCurrencyBalance Normal {reward} {steam_id}</textarea><small>支持 {reward}、{steam_id}、{qq}、{name}、{group_id}。</small></label>
-        <label>游戏奖励失败文案<textarea name="steam_reward_failure_message" rows="2" maxlength="500">签到奖励执行失败，未完成本次签到，请稍后重试。</textarea></label>
-      </div>
-      <label>签到成功文案<textarea name="signin_message" rows="2" maxlength="1000" placeholder="留空使用默认文案；可用 {name}、{count}、{month_count}、{time} 等变量"></textarea></label>
-      <div class="form-submit-row"><small>不再需要手写 JSON；只提交此表单才会保存。</small><button class="button primary" type="submit">新增签到方案</button></div>
-    </fieldset>
-  </form>
-  </div>
-  <div class="item-list" id="signin-profile-items" data-collection-scope="signin-profiles" data-searchable-list data-page-size="10" data-search-placeholder="搜索签到方案">
-    {% for profile in signin_profiles %}
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="list-item signin-profile-row" data-collection-item data-collection-id="{{ profile.id }}" data-group-draft-form>
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="profile_id" value="{{ profile.id }}">
-      <div class="signin-profile-fields">
-        <label>ID<input name="profile_id_display" value="{{ profile.id }}" readonly></label>
-        <label>名称<input name="name" value="{{ profile.name }}" maxlength="80" required></label>
-        <label>命令<input name="command" value="{{ profile.command }}" maxlength="32" required></label>
-        <label>方式<select name="mode"><option value="basic" {% if profile.mode == 'basic' %}selected{% endif %}>普通</option><option value="steam" {% if profile.mode == 'steam' %}selected{% endif %}>SteamID</option></select></label>
-        <label>周期<select name="schedule"><option value="daily" {% if profile.schedule == 'daily' %}selected{% endif %}>每日</option><option value="weekly" {% if profile.schedule == 'weekly' %}selected{% endif %}>每周</option><option value="monthly" {% if profile.schedule == 'monthly' %}selected{% endif %}>每月</option><option value="streak" {% if profile.schedule == 'streak' %}selected{% endif %}>连续</option></select></label>
-        <label>基础奖励<input name="base_reward" type="number" min="0" max="1000000" value="{{ '' if profile.base_reward is none else profile.base_reward }}"></label>
-        <label>连续 3 天奖励<input name="reward_3_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_3_days is none else profile.reward_3_days }}"></label>
-        <label>连续 7 天奖励<input name="reward_7_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_7_days is none else profile.reward_7_days }}"></label>
-        <label>连续 14 天奖励<input name="reward_14_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_14_days is none else profile.reward_14_days }}"></label>
-        <label>连续 30 天奖励<input name="reward_30_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_30_days is none else profile.reward_30_days }}"></label>
-        <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" {% if profile.enabled %}checked{% endif %}> ✅️ 启用</label>
-        <label>Steam 奖励方式<select name="steam_reward_mode"><option value="database" {% if profile.steam_reward_mode == 'database' %}selected{% endif %}>数据库熊币</option><option value="websocket" {% if profile.steam_reward_mode == 'websocket' %}selected{% endif %}>WebSocket 游戏代码</option></select></label>
-        <label>WebSocket 操作<select name="steam_reward_operation"><option value="execute_game_command" {% if profile.steam_reward_operation == 'execute_game_command' %}selected{% endif %}>执行游戏指令</option><option value="steam_reward" {% if profile.steam_reward_operation == 'steam_reward' %}selected{% endif %}>Steam 奖励指令</option></select></label>
-        <label>Steam 奖励指令<textarea name="steam_reward_command" rows="2" maxlength="512">{{ profile.steam_reward_command }}</textarea></label>
-        <label>奖励失败文案<textarea name="steam_reward_failure_message" rows="2" maxlength="500">{{ profile.steam_reward_failure_message }}</textarea></label>
-        <label class="signin-profile-message">成功文案<textarea name="signin_message" rows="2" maxlength="1000">{{ profile.signin_message }}</textarea></label>
-      </div>
-      <div class="row-actions"><button class="button secondary small" name="operation" value="update" {% if not can_edit %}disabled{% endif %}>保存</button><button class="button danger small" name="operation" value="delete" formnovalidate {% if not can_edit %}disabled{% endif %}>删除</button></div>
-    </form>
-    {% else %}<div class="empty-state compact">暂无独立签到方案；默认 /签到 仍按上方统计设置运行。</div>{% endfor %}
-  </div>
-</section>
 
 {% set lottery_config = lottery_config|default({}) %}
 <section class="panel management-panel group-section-panel" id="lottery-awards" data-group-section-panel="lottery-awards">

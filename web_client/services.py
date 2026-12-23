@@ -30,7 +30,6 @@ from .feature_schema import (
     FieldSpec,
     default_database_profiles,
     default_steam_signin_profiles,
-    normalize_game_server_profile_descriptor,
 )
 try:
     from feature_catalog import (
@@ -50,10 +49,7 @@ from .security import card_fingerprint, mask_card, normalize_card, validate_grou
 from .settings import Settings
 from .sync_projection import project_group_config
 from .execution_control import get_execution_client_last_seen, get_execution_client_liveness_map
-from .game_server_secrets import (
-    redact_game_server_profile_records,
-    store_game_server_profiles,
-)
+from .ai_secrets import redact_ai_settings, store_ai_settings
 
 
 logger = logging.getLogger(__name__)
@@ -197,50 +193,6 @@ def authorization_state(group_id: str, db: Session | None = None) -> dict[str, A
     }
 
 
-def get_group_game_status(group_id: str, db: Session | None = None) -> dict[str, Any]:
-    """Build the read-only game/WebSocket heartbeat panel for one group."""
-    if not remote_data_mode():
-        return {
-            "state": "local",
-            "active": False,
-            "expire": 0,
-            "expire_text": "由 Windows 本地执行",
-            "card_mask": "",
-            "client_id": "",
-            "last_heartbeat_text": "网页未启用远程同步",
-            "message": "当前为本地模式，游戏执行器和数据库不会经过 Linux 网页。",
-        }
-    status = remote_store.get_game_authorization_status(
-        _require_remote_db(db), group_id
-    )
-    state = str(status.get("state", "missing") or "missing")
-    expire = _safe_expire_value(status.get("expire", 0))
-    heartbeat = status.get("last_heartbeat_at")
-    heartbeat_text = "尚未收到 Windows 游戏心跳"
-    if isinstance(heartbeat, datetime):
-        if heartbeat.tzinfo is None:
-            heartbeat = heartbeat.replace(tzinfo=timezone.utc)
-        heartbeat = heartbeat.astimezone(ZoneInfo("Asia/Shanghai"))
-        heartbeat_text = f"最近心跳：{heartbeat.strftime('%Y-%m-%d %H:%M:%S')} CST"
-    client_id = str(status.get("client_id", "") or "")[:64]
-    if len(client_id) > 12:
-        client_id = f"{client_id[:6]}…{client_id[-4:]}"
-    if state == "active":
-        message = "自建游戏授权卡密心跳有效，允许数据库快照拉取和游戏 WebSocket 调用。"
-    elif state == "expired":
-        message = "自建游戏授权卡密已过期；IM3 网站卡密不能替代它，请在 Windows 机器人端续期。"
-    else:
-        message = "尚未同步有效的自建游戏授权卡密；数据库快照和游戏 WebSocket 调用会被拒绝。"
-    return {
-        "state": state,
-        "active": state == "active",
-        "expire": expire,
-        "expire_text": _format_expire(expire),
-        "card_mask": str(status.get("card_mask", "") or "")[:64],
-        "client_id": client_id,
-        "last_heartbeat_text": heartbeat_text,
-        "message": message,
-    }
 
 
 def _format_expire(expire: int) -> str:
@@ -351,6 +303,7 @@ def claim_activated_card(
         # account claims it, explicitly ask the next Windows heartbeat for the
         # complete group projection.
         snapshot.refresh_requested = True
+        snapshot.refresh_requested_at = utcnow()
         snapshot.sync_status = "pending"
         return owner
 
@@ -784,6 +737,13 @@ def list_user_groups(db: Session, user_id: int) -> list[dict[str, Any]]:
     )
     offline_after_seconds = Settings.from_env().offline_after_seconds if remote else 0
     client_liveness = get_execution_client_liveness_map(db) if remote else {}
+    sync_clients = (
+        remote_store.list_sync_client_states(
+            db, [str(access.group_id) for access in accesses]
+        )
+        if remote
+        else {}
+    )
     result = []
     for access in accesses:
         snapshot = snapshots.get(str(access.group_id)) if remote else None
@@ -794,7 +754,9 @@ def list_user_groups(db: Session, user_id: int) -> list[dict[str, Any]]:
         )
         config = (
             deepcopy(snapshot.config_json)
-            if remote and snapshot is not None and isinstance(snapshot.config_json, dict)
+            if remote
+            and snapshot is not None
+            and isinstance(snapshot.config_json, dict)
             else (
                 {"group_id": str(access.group_id), "features": {}}
                 if remote
@@ -806,7 +768,8 @@ def list_user_groups(db: Session, user_id: int) -> list[dict[str, Any]]:
         enabled_count = sum(
             1
             for key in FEATURE_BY_KEY
-            if isinstance(features.get(key), dict) and features[key].get("enabled") is True
+            if isinstance(features.get(key), dict)
+            and features[key].get("enabled") is True
         )
         # ``authorization_state``/the remote snapshot is the source of truth
         # for the current expiry.  Do not copy it back to ``GroupAccess`` while
@@ -827,6 +790,8 @@ def list_user_groups(db: Session, user_id: int) -> list[dict[str, Any]]:
                     snapshot,
                     offline_after_seconds,
                     client_liveness.get(str(getattr(snapshot, "client_id", "") or "")),
+                    client_states=sync_clients.get(str(access.group_id), []),
+                    client_liveness=client_liveness,
                 )
                 if remote
                 else _local_sync_state(),
@@ -838,14 +803,18 @@ def list_user_groups(db: Session, user_id: int) -> list[dict[str, Any]]:
 def known_group_ids(db: Session) -> set[str]:
     if remote_data_mode():
         group_ids = remote_store.known_group_ids(db)
-        group_ids.update(str(group_id) for group_id in db.scalars(select(GroupAccess.group_id)))
+        group_ids.update(
+            str(group_id) for group_id in db.scalars(select(GroupAccess.group_id))
+        )
         return group_ids
     config_api = group_config_module()
     group_ids = {str(group_id) for group_id in config_api.list_all_groups()}
     group_ids.update(
         str(group_id) for group_id in auth_manager().list_all_authorizations().keys()
     )
-    group_ids.update(str(group_id) for group_id in db.scalars(select(GroupAccess.group_id)))
+    group_ids.update(
+        str(group_id) for group_id in db.scalars(select(GroupAccess.group_id))
+    )
     return group_ids
 
 
@@ -857,6 +826,7 @@ def list_admin_groups(db: Session) -> list[dict[str, Any]]:
     group_ids = sorted(known_group_ids(db), key=lambda value: (len(value), value))
     remote = remote_data_mode()
     snapshots = remote_store.list_snapshots(db, group_ids) if remote else {}
+    sync_clients = remote_store.list_sync_client_states(db, group_ids) if remote else {}
     offline_after_seconds = Settings.from_env().offline_after_seconds if remote else 0
     client_liveness = get_execution_client_liveness_map(db) if remote else {}
     result = []
@@ -864,7 +834,9 @@ def list_admin_groups(db: Session) -> list[dict[str, Any]]:
         snapshot = snapshots.get(str(group_id)) if remote else None
         config = (
             deepcopy(snapshot.config_json)
-            if remote and snapshot is not None and isinstance(snapshot.config_json, dict)
+            if remote
+            and snapshot is not None
+            and isinstance(snapshot.config_json, dict)
             else (
                 {"group_id": str(group_id), "features": {}}
                 if remote
@@ -898,6 +870,8 @@ def list_admin_groups(db: Session) -> list[dict[str, Any]]:
                     snapshot,
                     offline_after_seconds,
                     client_liveness.get(str(getattr(snapshot, "client_id", "") or "")),
+                    client_states=sync_clients.get(str(group_id), []),
+                    client_liveness=client_liveness,
                 )
                 if remote
                 else _local_sync_state(),
@@ -1054,7 +1028,7 @@ _SIGNIN_PROFILE_MODES = frozenset({"basic", "steam"})
 _SIGNIN_PROFILE_SCHEDULES = frozenset(
     {"daily", "weekly", "monthly", "streak", "custom"}
 )
-_SIGNIN_REWARD_MODES = frozenset({"database", "websocket"})
+_SIGNIN_REWARD_MODES = frozenset({"database", "disabled"})
 _SIGNIN_REWARD_OPERATION_RE = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
 _DEFAULT_SIGNIN_REWARD_COMMAND = "#ChangeCurrencyBalance Normal {reward} {steam_id}"
 
@@ -1152,6 +1126,8 @@ def _signin_profiles_for_view(config: object) -> list[dict[str, Any]]:
         ):
             continue
         mode = str(raw.get("mode", raw.get("signin_mode", "basic")) or "basic").strip().lower()
+        if mode != "basic":
+            continue
         if mode not in _SIGNIN_PROFILE_MODES:
             mode = "basic"
         schedule = str(raw.get("schedule", raw.get("schedule_mode", "daily")) or "daily").strip().lower()
@@ -1185,6 +1161,8 @@ def _signin_profiles_for_view(config: object) -> list[dict[str, Any]]:
                 or "签到奖励执行失败，未完成本次签到，请稍后重试。"
             )[:500],
         }
+        if profile["steam_reward_mode"] == "websocket":
+            profile["steam_reward_mode"] = "disabled"
         if profile["steam_reward_mode"] not in _SIGNIN_REWARD_MODES:
             profile["steam_reward_mode"] = "database"
         if not _SIGNIN_REWARD_OPERATION_RE.fullmatch(profile["steam_reward_operation"]):
@@ -1273,6 +1251,8 @@ def _validate_signin_profiles(value: object) -> list[dict[str, Any]]:
         command_aliases = split_command_aliases(raw_command, "签到") if str(raw_command or "").strip() else ()
         command = "|".join(command_aliases)
         mode = str(raw.get("mode", raw.get("signin_mode", "basic")) or "basic").strip().lower()
+        if mode != "basic":
+            continue
         schedule = str(raw.get("schedule", raw.get("schedule_mode", "daily")) or "daily").strip().lower()
         if not _SIGNIN_PROFILE_ID_RE.fullmatch(profile_id):
             raise PortalError("签到方案 ID 只能包含字母、数字、下划线和短横线")
@@ -1318,6 +1298,8 @@ def _validate_signin_profiles(value: object) -> list[dict[str, Any]]:
                 or "签到奖励执行失败，未完成本次签到，请稍后重试。"
             )[:500],
         }
+        if profile["steam_reward_mode"] == "websocket":
+            profile["steam_reward_mode"] = "disabled"
         if profile["steam_reward_mode"] not in _SIGNIN_REWARD_MODES:
             profile["steam_reward_mode"] = "database"
         if not _SIGNIN_REWARD_OPERATION_RE.fullmatch(profile["steam_reward_operation"]):
@@ -1596,6 +1578,14 @@ def _safe_group_config_for_view(config: object, group_id: str) -> dict[str, Any]
     # Shallow-copy the projection so opening the page remains read-only while
     # preserving unrelated runtime keys for the save/clone paths.
     safe = dict(config)
+    features = safe.get("features")
+    if isinstance(features, dict):
+        stats = features.get("stats")
+        channel = features.get("rcon")
+        if (isinstance(stats, dict) and "rcon_address" in stats) or (
+            isinstance(channel, dict) and "admission" in channel
+        ):
+            safe.update(project_group_config(safe))
     safe["group_id"] = str(group_id)
     if not isinstance(safe.get("features"), dict):
         safe["features"] = {}
@@ -1612,6 +1602,9 @@ def _display_feature_value(field: FieldSpec, value: Any) -> Any:
     Use the field default for an incompatible value; this changes only the
     displayed draft and does not mutate the stored group data.
     """
+    if field.kind in {"personas", "connections", "video_sources"}:
+        return deepcopy(value) if isinstance(value, list) and all(isinstance(item, dict) for item in value) else []
+
     if field.kind == "bool":
         if isinstance(value, bool):
             return value
@@ -1643,6 +1636,8 @@ def _display_feature_value(field: FieldSpec, value: Any) -> Any:
 
     if field.kind == "choice":
         candidate = value if isinstance(value, str) else field.default
+        if candidate == "websocket" and field.key in {"execution_mode", "steam_reward_mode"}:
+            return "disabled"
         allowed = {option_value for option_value, _label in field.choices}
         return candidate if candidate in allowed else field.default
 
@@ -1704,6 +1699,11 @@ def get_feature_values(
             value = field.default
         values[field.key] = deepcopy(value)
 
+    if feature_key == "bunker_calculator" and "enabled" not in stored:
+        legacy = features.get("scum", {})
+        if isinstance(legacy, dict) and "bunker_calculator_enabled" in legacy:
+            values["enabled"] = _display_feature_value(spec.fields[0], legacy["bunker_calculator_enabled"])
+
     if feature_key == "entertainment" and "music_sources" not in stored:
         legacy_source = str(stored.get("music_provider", "") or "").strip().casefold()
         if legacy_source in {"qq", "qqmusic", "qq音乐"}:
@@ -1740,6 +1740,11 @@ def get_feature_values(
                 continue
             values[field_key] = deepcopy(root_value)
 
+    if feature_key == "stats" and values.get("reward_backend") == "inherit":
+        channel = features.get("rcon")
+        remote = isinstance(channel, dict) and channel.get("enabled") and channel.get("rcon_signin")
+        values["reward_backend"] = "rcon" if remote else "local"
+
     # Lottery settings were introduced with a root-level ``lottery`` object so
     # old Windows plugins can consume the award list without knowing the web
     # feature schema.  Prefer that canonical object for the six editable
@@ -1768,12 +1773,19 @@ def get_feature_values(
         replies = config.get("replies", {})
         if isinstance(replies, dict) and "cooldown" in replies:
             values["cooldown"] = replies["cooldown"]
-    elif feature_key == "game_servers":
-        values["profiles"] = redact_game_server_profile_records(values.get("profiles", []))
-    return {
+    if feature_key in {"ai_reply", "bunker_calculator", "rcon"}:
+        values = redact_ai_settings(values)
+        values["clear_api_key"] = False
+    displayed = {
         field.key: _display_feature_value(field, values.get(field.key, field.default))
         for field in spec.fields
     }
+    if feature_key in {"ai_reply", "bunker_calculator", "rcon"}:
+        displayed["api_key_configured"] = bool(stored.get("api_key_ciphertext") or stored.get("api_key"))
+    if feature_key == "gift_stock":
+        displayed["stock_count"] = stored.get("stock_count", 0)
+        displayed["card_input"] = ""
+    return displayed
 
 
 def _safe_db_rollback(db: Session | None) -> None:
@@ -1983,9 +1995,29 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
 
     stats = detail("stats")
     signin_rows = [
-        (command_display(stats.get("signin_command"), "签到"), "直接发送", enabled("stats"), "member"),
-        (command_display(stats.get("bind_command"), "绑定SteamID"), "群号 17位SteamID", enabled("stats"), "admin"),
+        (
+            command_display(stats.get("signin_command"), "签到"),
+            "直接发送",
+            enabled("stats"),
+            "member",
+        ),
+        (
+            command_display(stats.get("bind_command"), "绑定SteamID"),
+            "查看绑定状态或用法",
+            True,
+            "member",
+        ),
+        ("/绑定SteamID", "私聊发送 群号 17位SteamID", True, "member"),
     ]
+    if stats.get("allow_group_steam_binding"):
+        signin_rows.append(
+            (
+                command_display(stats.get("bind_command"), "绑定SteamID"),
+                "群内发送 17位SteamID",
+                True,
+                configured_permission("stats", "member"),
+            )
+        )
     profiles = stats.get("signin_profiles", [])
     if isinstance(profiles, list):
         for profile in profiles[:50]:
@@ -2006,34 +2038,6 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
         ("/群统计", "直接发送", enabled("stats"), "member"),
         ("/邀请统计 /我的邀请 /查看邀请排行 /查看邀请记录", "可选 QQ号", enabled("stats"), "member"),
     ], configured_permission("stats", "member"))
-
-    scum = detail("scum")
-    add_group("SCUM 查询", [
-        (
-            command_display(scum.get("online_command"), "查询在线"),
-            "直接发送",
-            enabled("scum") and bool(scum.get("allow_online_query", True)),
-            "member",
-        ),
-        (
-            command_display(scum.get("keyword_command"), "查询"),
-            "关键词",
-            enabled("scum"),
-            "owner_whitelist",
-        ),
-        (
-            "/绑定id /id绑定",
-            "服务器ID",
-            enabled("scum") and bool(scum.get("allow_server_binding", True)),
-            "admin",
-        ),
-        (
-            "/解绑",
-            "直接发送",
-            enabled("scum") and bool(scum.get("allow_server_binding", True)),
-            "admin",
-        ),
-    ])
 
     add_group("群成员资料", [
         ("/群资料状态 /群名片状态 /群称号状态", "直接发送", enabled("group_config"), "admin"),
@@ -2066,17 +2070,6 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
         ("/开启娱乐 /关闭娱乐", "直接发送", enabled("entertainment"), "admin"),
     ]
     add_group("娱乐", entertainment_rows, configured_permission("entertainment", "member"))
-
-    game = detail("game_commands")
-    game_rows: list[tuple[str, str, bool]] = []
-    try:
-        game_module = _plugin_module("game_commands")
-        commands = game_module.normalize_game_commands(game.get("commands", []))
-    except Exception:
-        commands = []
-    for command in commands:
-        game_rows.append((f"#{command['trigger']}", "按游戏指令模板", enabled("game_commands") and bool(command.get("enabled", True)), str(command.get("permission", "member"))))
-    add_group("游戏指令", game_rows)
 
     add_group("入群审核", [
         ("/入群审核", "直接发送", enabled("audit")),
@@ -2141,9 +2134,7 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
     # projection is already synchronized to Windows and used by dispatch.
     section_ids = {
         "统计与签到": "command-editor-stats",
-        "SCUM 查询": "command-editor-scum",
         "娱乐": "command-editor-entertainment",
-        "游戏指令": "command-editor-game_commands",
         "抽奖": "command-editor-lottery",
         "群设置与工具": "command-editor-group_config",
         "群成员资料": "command-editor-group_config",
@@ -2164,7 +2155,6 @@ def _group_command_editors(config: dict[str, Any]) -> list[dict[str, Any]]:
     features = features if isinstance(features, dict) else {}
     definitions = (
         ("stats", "统计与签到", ("signin_command", "bind_command")),
-        ("scum", "SCUM 查询", ("online_command", "keyword_command")),
         (
             "entertainment",
             "娱乐",
@@ -2223,35 +2213,6 @@ def _group_command_editors(config: dict[str, Any]) -> list[dict[str, Any]]:
             ]
         editors.append(editor)
 
-    game_values = features.get("game_commands", {})
-    game_values = game_values if isinstance(game_values, dict) else {}
-    game_commands = game_values.get("commands", [])
-    normalized_game_commands: list[dict[str, Any]] = []
-    try:
-        module = _plugin_module("game_commands")
-        game_commands = module.normalize_game_commands(game_commands)
-    except Exception:
-        game_commands = game_commands if isinstance(game_commands, list) else []
-    for index, command in enumerate(game_commands):
-        if not isinstance(command, dict):
-            continue
-        normalized_game_commands.append(
-            {
-                "index": index,
-                "name": str(command.get("name", command.get("trigger", "游戏指令"))),
-                "command": str(command.get("trigger", "")),
-            }
-        )
-    editors.append(
-        {
-            "feature_key": "game_commands",
-            "title": "游戏指令",
-            "fields": [],
-            "profiles": [],
-            "campaigns": [],
-            "game_commands": normalized_game_commands,
-        }
-    )
     return editors
 
 
@@ -2535,12 +2496,19 @@ def _safe_sync_state(
     snapshot: Any,
     offline_after_seconds: int,
     client_last_seen_at: datetime | None = None,
+    *,
+    client_states: list[dict[str, Any]] | None = None,
+    client_liveness: dict[str, datetime] | None = None,
 ) -> dict[str, Any]:
     """Return a complete template-safe sync state for legacy snapshots."""
 
     try:
         return remote_store.sync_state(
-            snapshot, offline_after_seconds, client_last_seen_at
+            snapshot,
+            offline_after_seconds,
+            client_last_seen_at,
+            client_states=client_states,
+            client_liveness=client_liveness,
         )
     except Exception:
         # ``revision`` and ``last_seen_at`` were nullable in an early schema;
@@ -2548,9 +2516,7 @@ def _safe_sync_state(
         # fail before the group forms are rendered.  Keep the state conservative
         # (offline/pending) and let the next Windows exchange repair it.
         revision = _safe_expire_value(getattr(snapshot, "revision", 0))
-        applied_revision = _safe_expire_value(
-            getattr(snapshot, "applied_revision", 0)
-        )
+        applied_revision = _safe_expire_value(getattr(snapshot, "applied_revision", 0))
         logger.exception("Unable to normalize group sync state")
         view = {
             "online": False,
@@ -2647,18 +2613,6 @@ def _feature_config_summary(feature_key: str, values: dict[str, Any]) -> str:
         return f"{enabled} · 任务在下方维护"
     if feature_key == "game_commands":
         return f"{enabled} · {len(values.get('commands', []) or [])} 个游戏指令模板"
-    if feature_key == "game_servers":
-        profiles = values.get("profiles", []) or []
-        active_id = str(values.get("active_profile_id", "") or "").strip()
-        active_name = next(
-            (
-                str(item.get("name", item.get("id", "")) or "")
-                for item in profiles
-                if isinstance(item, dict) and str(item.get("id", "") or "") == active_id
-            ),
-            "自动选择" if not active_id else active_id,
-        )
-        return f"{enabled} · {len(profiles)} 个服务器档案 · 当前 {active_name}"
     if feature_key == "sub_admin":
         return f"{enabled} · 成员权限在下方维护"
     if feature_key == "group_config":
@@ -2674,237 +2628,8 @@ def _feature_config_summary(feature_key: str, values: dict[str, Any]) -> str:
     return enabled
 
 
-def _default_game_commands() -> list[dict[str, Any]]:
-    """Read the canonical Windows starter templates for portal resets."""
-    try:
-        module = _plugin_module("qqadmin.game_commands")
-        factory = getattr(module, "get_default_game_commands", None)
-        result = factory() if callable(factory) else []
-        return result if isinstance(result, list) else []
-    except Exception:
-        logger.exception("Unable to load default game command templates")
-        return []
 
 
-def reset_game_configuration(
-    group_id: str,
-    db: Session | None = None,
-    updated_by: int | None = None,
-) -> dict[str, Any]:
-    """Restore game starter settings without deleting runtime/player data.
-
-    Steam bindings, sign-in history, database paths and game authorization are
-    deliberately retained. Only the game-facing policy is
-    reset, so a group can immediately see the standard command templates.
-    """
-    default_commands = _default_game_commands()
-
-    def update_features(existing: object) -> dict[str, Any]:
-        features = deepcopy(existing) if isinstance(existing, dict) else {}
-        stats = deepcopy(features.get("stats")) if isinstance(features.get("stats"), dict) else {}
-        servers = deepcopy(features.get("game_servers")) if isinstance(features.get("game_servers"), dict) else {}
-        profiles = servers.get("profiles", [])
-        if not isinstance(profiles, list):
-            profiles = []
-        stats.update(
-            {
-                "enabled": True,
-                "signin_mode": "steam",
-                "schedule_mode": "daily",
-                "signin_command": "签到",
-                "bind_command": "绑定SteamID",
-                "signin_profiles": default_steam_signin_profiles(),
-                "bind_failure_message": "SteamID 绑定失败：{message}",
-                "steam_reward_mode": "websocket",
-                "steam_reward_operation": "execute_game_command",
-                "steam_reward_command": "#ChangeCurrencyBalance Normal {reward} {steam_id}",
-                "steam_reward_failure_message": "签到奖励执行失败，未完成本次签到，请稍后重试。",
-                "database_sync": False,
-                "signin_base_reward": 10,
-                "signin_reward_3_days": 30,
-                "signin_reward_7_days": 100,
-                "signin_reward_14_days": 200,
-                "signin_reward_30_days": 500,
-            }
-        )
-        if not isinstance(stats.get("database_profiles"), list) or not stats.get("database_profiles"):
-            stats["database_profiles"] = default_database_profiles()
-        servers["profiles"] = profiles
-        servers["enabled"] = bool(profiles)
-        features["stats"] = stats
-        features["game_commands"] = {
-            "enabled": True,
-            "execution_mode": "local",
-            "success_message": "游戏指令执行成功：{message}",
-            "failure_message": "游戏指令执行失败：{reason}",
-            "commands": deepcopy(default_commands),
-        }
-        features["game_servers"] = servers
-        return features
-
-    if remote_data_mode():
-        def mutate(config: dict[str, Any]) -> dict[str, Any]:
-            config["features"] = update_features(config.get("features"))
-            return config
-
-        return remote_store.mutate_web_config(
-            _require_remote_db(db), group_id, updated_by, mutate
-        )
-
-    config_api = group_config_module()
-    return config_api.update_group_data(group_id, "features", update_features)
-
-
-def apply_game_server_profile_action(
-    group_id: str,
-    operation: str,
-    *,
-    profile_id: str = "",
-    name: str = "",
-    host: str = "",
-    port: Any = 28016,
-    api_key: str = "",
-    executor_type: str = "plugin_websocket",
-    websocket_url: str = "",
-    timeout_seconds: Any = 10,
-    profile_enabled: Any = True,
-    integration_profile_id: str = "",
-    enabled: Any = True,
-    active_profile_id: str = "",
-    db: Session | None = None,
-    updated_by: int | None = None,
-) -> dict[str, Any]:
-    """Maintain human-friendly per-group plugin WebSocket rows."""
-
-    operation = str(operation or "").strip().lower()
-    if operation not in {"save", "delete", "activate", "settings"}:
-        raise PortalError("未知的游戏服务器操作")
-
-    def as_bool(value: Any, default: bool = False) -> bool:
-        if isinstance(value, bool):
-            return value
-        if value is None:
-            return default
-        return str(value).strip().lower() not in {"", "0", "false", "off", "no"}
-
-    def update_features(existing: object) -> dict[str, Any]:
-        features = deepcopy(existing) if isinstance(existing, dict) else {}
-        servers = deepcopy(features.get("game_servers")) if isinstance(features.get("game_servers"), dict) else {}
-        previous = servers.get("profiles", [])
-        if not isinstance(previous, list):
-            previous = []
-        profiles = [deepcopy(item) for item in previous if isinstance(item, dict)]
-        current_active = str(servers.get("active_profile_id", "") or "").strip()
-
-        if operation == "save":
-            normalized_id = str(profile_id or "").strip()
-            if not normalized_id:
-                normalized_id = "server-" + uuid4().hex[:12]
-            previous_item = next(
-                (
-                    item for item in profiles
-                    if str(item.get("id", "") or "").strip() == normalized_id
-                ),
-                {},
-            )
-            # A saved profile already has its API Key encrypted at rest.  The
-            # edit form intentionally leaves that secret blank, so only a new
-            # profile must supply the complete documented WebSocket URL.
-            if (
-                not previous_item
-                and str(executor_type or "plugin_websocket").strip().lower()
-                == "plugin_websocket"
-                and not str(websocket_url or "").strip()
-            ):
-                raise PortalError("新建游戏服务器必须填写开发文档中的完整 WebSocket 链接")
-            try:
-                candidate = normalize_game_server_profile_descriptor(
-                    {
-                        "id": normalized_id,
-                        "name": name or normalized_id,
-                        "host": host or previous_item.get("host", ""),
-                        "port": port or previous_item.get("port", 28016),
-                        "type": executor_type,
-                        "api_key": api_key,
-                        "websocket_url": websocket_url,
-                        "timeout_seconds": timeout_seconds,
-                        "integration_profile_id": integration_profile_id,
-                        "enabled": as_bool(profile_enabled, True),
-                    }
-                )
-            except ValueError as exc:
-                raise PortalError(str(exc)) from exc
-            found = False
-            for index, item in enumerate(profiles):
-                if str(item.get("id", "") or "").strip() == normalized_id:
-                    profiles[index] = candidate
-                    found = True
-                    break
-            if not found:
-                profiles.append(candidate)
-            if not current_active:
-                current_active = normalized_id
-            servers["enabled"] = True
-        elif operation == "delete":
-            target = str(profile_id or "").strip()
-            if not target:
-                raise PortalError("请选择要删除的游戏服务器")
-            if not any(str(item.get("id", "") or "").strip() == target for item in profiles):
-                raise PortalError("游戏服务器不存在，可能已被删除")
-            profiles = [
-                item for item in profiles
-                if str(item.get("id", "") or "").strip() != target
-            ]
-            if current_active == target:
-                current_active = ""
-        elif operation == "activate":
-            target = str(profile_id or "").strip()
-            if not any(str(item.get("id", "") or "").strip() == target for item in profiles):
-                raise PortalError("游戏服务器不存在，无法切换")
-            current_active = target
-        else:
-            servers["enabled"] = as_bool(enabled, False)
-            requested = str(active_profile_id or "").strip()
-            if requested and not any(
-                str(item.get("id", "") or "").strip() == requested for item in profiles
-            ):
-                raise PortalError("当前使用的游戏服务器不存在")
-            current_active = requested
-
-        stored_profiles = store_game_server_profiles(
-            profiles,
-            previous,
-            encrypt_secrets=remote_data_mode(),
-        )
-        servers["profiles"] = stored_profiles
-        available_ids = [str(item.get("id", "") or "").strip() for item in stored_profiles]
-        if current_active not in available_ids:
-            current_active = next(
-                (
-                str(item.get("id", "") or "").strip()
-                for item in stored_profiles
-                    if as_bool(item.get("enabled", True), True)
-                ),
-                available_ids[0] if available_ids else "",
-            )
-        servers["active_profile_id"] = current_active
-        if not stored_profiles:
-            servers["enabled"] = False
-        features["game_servers"] = servers
-        return features
-
-    if remote_data_mode():
-        def mutate(config: dict[str, Any]) -> dict[str, Any]:
-            config["features"] = update_features(config.get("features"))
-            return config
-
-        return remote_store.mutate_web_config(
-            _require_remote_db(db), group_id, updated_by, mutate
-        )
-
-    return group_config_module().update_group_data(
-        group_id, "features", update_features
-    )
 
 
 def get_group_view(
@@ -2948,6 +2673,8 @@ def get_group_view(
 
         global_config = load_global_config()
         for spec in FEATURE_BY_KEY.values():
+            if all(field.group_only for field in spec.fields):
+                continue
             values = get_global_feature_values(spec.key, global_config)
             global_defaults.append({"key": spec.key, "label": spec.label, "enabled": bool(values.get("enabled")), "values": values})
     except Exception:
@@ -3034,10 +2761,12 @@ def get_group_view(
         client_last_seen_at = get_execution_client_last_seen(
             db, getattr(snapshot, "client_id", "")
         )
-        sync = _safe_sync_state(
-            snapshot, offline_after_seconds, client_last_seen_at
-        )
         liveness_map = get_execution_client_liveness_map(db)
+        sync = _safe_sync_state(
+            snapshot, offline_after_seconds, client_last_seen_at,
+            client_states=remote_store.list_sync_client_states(db, [str(group_id)]).get(str(group_id), []),
+            client_liveness=liveness_map,
+        )
         rows = list(
             db.scalars(
                 select(GroupClientSync)
@@ -3061,11 +2790,9 @@ def get_group_view(
             client_id = str(item.client_id or "").strip()
             if not client_id:
                 continue
-            last_seen = liveness_map.get(client_id) or item.last_seen_at
-            if not isinstance(last_seen, datetime):
-                last_seen = None
-            if getattr(last_seen, "tzinfo", None) is not None:
-                last_seen = last_seen.astimezone(timezone.utc).replace(tzinfo=None)
+            seen_values = [liveness_map.get(client_id), item.last_seen_at]
+            seen_values = [value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value for value in seen_values if isinstance(value, datetime)]
+            last_seen = max(seen_values) if seen_values else None
             online = bool(last_seen and last_seen >= stale_before)
             if last_seen:
                 china_time = last_seen.replace(tzinfo=timezone.utc).astimezone(
@@ -3102,6 +2829,8 @@ def get_group_view(
                     "primary": client_id == primary_client_id,
                     "online": online,
                     "applied_revision": applied_revision,
+                    "pending": applied_revision < _safe_expire_value(getattr(snapshot, "revision", 0)),
+                    "sync_error": str(item.sync_error or "")[:255],
                     "last_seen_text": last_seen_text,
                     "bot_accounts_text": "、".join(bot_accounts) or "尚未上报",
                 }
@@ -3206,6 +2935,8 @@ def apply_feature_values(
     if feature_key not in FEATURE_BY_KEY:
         raise PortalError("未知功能模块")
     allowed = {field.key for field in FEATURE_BY_KEY[feature_key].fields}
+    if feature_key == "stats" and "signin_profiles" not in values:
+        allowed.discard("signin_profiles")
     if set(values) != allowed:
         raise PortalError("提交的配置字段不完整或包含未知字段")
     values = deepcopy(values)
@@ -3255,19 +2986,19 @@ def apply_feature_values(
         ]
         if len(set(all_aliases)) != len(all_aliases):
             raise PortalError("签到命令及 SteamID 绑定命令的别名不能重复")
+        if any(
+            alias.casefold() in {"绑定", "绑定id", "id绑定", "签到"}
+            for alias in command_aliases["bind_command"]
+        ):
+            raise PortalError("SteamID 绑定命令不能使用服务器绑定或签到的保留指令")
+        if any(
+            alias.casefold() in {"绑定steam", "绑定steamid"}
+            for alias in command_aliases["signin_command"]
+        ):
+            raise PortalError("签到命令不能使用 SteamID 绑定的保留指令")
         values.update(command_values)
-        # The generic statistics form carries the dedicated editor's current
-        # collection in a hidden field. Normalize it before persisting so a
-        # scalar settings save cannot turn dictionaries back into JSON strings
-        # or revive a Windows-deleted row.
-        values["signin_profiles"] = _validate_signin_profiles(
-            values.get("signin_profiles", [])
-        )
-        _validate_signin_profile_commands(
-            values["signin_profiles"],
-            signin_command=values.get("signin_command", "签到"),
-            bind_command=values.get("bind_command", "绑定SteamID"),
-        )
+        if "signin_profiles" in values:
+            values["signin_profiles"] = _validate_signin_profiles(values["signin_profiles"])
     if feature_key == "entertainment":
         command_defaults = {
             "time_command": "当前时间",
@@ -3338,17 +3069,46 @@ def apply_feature_values(
 
     def update_features(existing):
         features = deepcopy(existing) if isinstance(existing, dict) else {}
+        try:
+            from feature_catalog import separate_bunker_settings, separate_rcon_settings
+        except ImportError:
+            from ..feature_catalog import separate_bunker_settings, separate_rcon_settings
+        separate_bunker_settings(features)
+        separate_rcon_settings(features)
         module_config = features.get(feature_key)
         if not isinstance(module_config, dict):
             module_config = {}
         next_values = deepcopy(values)
-        if feature_key == "game_servers":
-            next_values["profiles"] = store_game_server_profiles(
-                next_values.get("profiles", []),
-                module_config.get("profiles", []),
-                encrypt_secrets=remote_data_mode(),
-            )
+        if feature_key == "gift_stock":
+            from .ai_secrets import store_stock
+            next_values = store_stock(next_values, module_config, encrypt=remote_data_mode())
+            module_config = {}
+        if feature_key in {"ai_reply", "bunker_calculator", "rcon"}:
+            next_values = store_ai_settings(next_values, module_config, encrypt=remote_data_mode())
+            if feature_key == "rcon" and next_values.get("enabled"):
+                if not all(next_values.get(key) for key in ("rcon_ip", "rcon_port", "api_key_configured")):
+                    raise PortalError("启用通联需要 IP、端口和 API Key。更换地址或协议后请重新填写密钥。")
+            if feature_key != "rcon" and next_values.get("enabled") and (feature_key == "ai_reply" or next_values.get("image_enabled", True)):
+                try:
+                    from ai_connections import resolve_connection
+                except ImportError:
+                    from ..ai_connections import resolve_connection
+                used_connections = {""} | {role.get("connection_id", "") for role in next_values.get("personas", [])}
+                for identity in used_connections:
+                    connection = resolve_connection(next_values, identity)
+                    if connection.get("api_type") in {"anthropic", "gemini"} and not connection.get("api_key_configured"):
+                        raise PortalError("请先填写此接口的 API Key，再开启 AI 回复。")
+            # Deletion is represented by the new explicit empty ciphertext.
+            module_config.pop("api_key", None)
+            module_config.pop("clear_api_key", None)
         module_config.update(next_values)
+        if feature_key == "stats":
+            # Validate against the latest profiles within the configuration update.
+            _validate_signin_profile_commands(
+                _signin_profiles_for_view({"features": {"stats": module_config}}),
+                signin_command=module_config.get("signin_command", "签到"),
+                bind_command=module_config.get("bind_command", "绑定SteamID"),
+            )
         if feature_key == "recall":
             module_config["self_recall_enabled"] = bool(values.get("self_recall"))
             # Keep the legacy web checkbox and the command-era explicit
@@ -3365,6 +3125,13 @@ def apply_feature_values(
             module_config["self_recall_time"] = int(values["time_limit"])
         elif feature_key == "text_to_image":
             module_config["enable_text_to_image"] = bool(values.get("enabled"))
+        if feature_key == "audit":
+            channel = features.get("rcon")
+            if values.get("approval_mode") == "steamid" and values.get("enabled"):
+                if not isinstance(channel, dict) or not channel.get("enabled"):
+                    raise PortalError("请先在「SCUM → RCON 通联」启用本群服务器连接。")
+            if isinstance(channel, dict):
+                channel.pop("admission", None)
         features[feature_key] = module_config
         return features
 
@@ -3550,6 +3317,8 @@ def apply_signin_profile_action(
     clean_name = str(name or "").strip()
     clean_command = str(command or "").strip().lstrip("/")
     clean_mode = str(mode or "basic").strip().lower()
+    if clean_mode != "basic":
+        raise PortalError("仅支持普通群签到。")
     clean_schedule = str(schedule or "daily").strip().lower()
     clean_message = str(signin_message or "").strip()
     clean_reward_mode = str(steam_reward_mode or "database").strip().lower()
@@ -3577,7 +3346,7 @@ def apply_signin_profile_action(
         if clean_reward_mode not in _SIGNIN_REWARD_MODES:
             raise PortalError("Steam 奖励方式无效")
         if not _SIGNIN_REWARD_OPERATION_RE.fullmatch(clean_reward_operation):
-            raise PortalError("WebSocket 游戏操作名称无效")
+            raise PortalError("游戏操作名称无效")
         if not clean_reward_command or len(clean_reward_command) > 512:
             raise PortalError("Steam 奖励游戏指令不能为空且不能超过 512 个字符")
         if len(clean_reward_failure_message) > 500:

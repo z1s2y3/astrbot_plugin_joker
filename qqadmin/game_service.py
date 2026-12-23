@@ -1,11 +1,4 @@
-"""One execution boundary for game commands and Steam rewards.
-
-The Windows plugin can execute locally through the documented game plugin
-WebSocket, or ask the portal to route a call through the authenticated control
-WebSocket. Keeping authorization, transport selection, exception mapping, and
-result normalization here makes both paths return the same contract to the QQ
-command layer.
-"""
+"""Authorize and normalize game commands and Steam rewards executed on Windows."""
 
 from __future__ import annotations
 
@@ -16,7 +9,9 @@ from typing import Any
 
 
 MAX_RESULT_TEXT = 512
-SUCCESS_CODES = frozenset({"ok", "success", "executed", "plugin_websocket_connected"})
+SUCCESS_CODES = frozenset({"ok", "success", "executed"})
+
+
 @dataclass(frozen=True)
 class GameExecutionRequest:
     """Bound execution identity; callers cannot replace the SteamID later."""
@@ -45,15 +40,6 @@ class GameExecutionRequest:
             operation=str(operation or "execute_game_command").strip().lower()[:64],
         )
 
-    def payload(self, command: str) -> dict[str, str]:
-        return {
-            "command": str(command or "").strip()[:512],
-            "group_id": self.group_id,
-            "profile_id": self.profile_id,
-            "user_id": self.user_id,
-            "steam_id": self.steam_id,
-        }
-
 
 def _bounded_text(value: object, limit: int = MAX_RESULT_TEXT) -> str:
     return str(value or "").strip()[:limit]
@@ -74,7 +60,7 @@ def normalize_game_result(
             # valid acknowledgements.
             success = result.get("success") is True
         elif "ok" in result:
-            # The WebSocket protocol may use ``ok`` for its transport-level
+            # An adapter may use ``ok`` for its transport-level
             # acknowledgement, but it must still be an actual boolean.
             success = result.get("ok") is True
         else:
@@ -130,29 +116,21 @@ def authorization_failure(state: object) -> dict[str, Any] | None:
 
 
 class GameExecutionService:
-    """Select one transport and normalize its outcome."""
+    """Authorize calls to the local game adapter and normalize its outcome."""
 
     def __init__(
         self,
         *,
         authorization_state: Callable[[str], object],
-        websocket_client: Any = None,
         local_executor: Callable[..., Any] | None = None,
-        local_settings: object = None,
-        profiles: object = None,
     ) -> None:
         self.authorization_state = authorization_state
-        self.websocket_client = websocket_client
         self.local_executor = local_executor
-        self.local_settings = local_settings
-        self.profiles = profiles
 
     async def execute(
         self,
         command: str,
         request: GameExecutionRequest,
-        *,
-        prefer_websocket: bool = False,
     ) -> dict[str, Any]:
         try:
             failure = authorization_failure(self.authorization_state(request.group_id))
@@ -167,42 +145,7 @@ class GameExecutionService:
                 failure, request=request, transport="authorization"
             )
 
-        if prefer_websocket:
-            return await self._execute_websocket(command, request)
         return await self._execute_local(command, request)
-
-    async def _execute_websocket(
-        self, command: str, request: GameExecutionRequest
-    ) -> dict[str, Any]:
-        client = self.websocket_client
-        if client is None or not bool(getattr(client, "enabled", False)):
-            return normalize_game_result(
-                {"success": False, "code": "websocket_unavailable"},
-                request=request,
-                transport="websocket",
-            )
-        try:
-            result = await client.call_via_portal(
-                request.operation,
-                request.payload(command),
-                timeout=getattr(client, "call_timeout", 20.0),
-            )
-        except TimeoutError:
-            result = {
-                "success": False,
-                "code": "websocket_timeout",
-                "message": "游戏 WebSocket 响应超时，无法确认指令是否完成。",
-            }
-        except Exception as exc:
-            result = {
-                "success": False,
-                "code": "websocket_call_failed",
-                "message": (
-                    "游戏 WebSocket 调用失败（"
-                    f"{type(exc).__name__}），指令未执行。"
-                ),
-            }
-        return normalize_game_result(result, request=request, transport="websocket")
 
     async def _execute_local(
         self, command: str, request: GameExecutionRequest
@@ -215,26 +158,14 @@ class GameExecutionService:
                     "steam_id": request.steam_id,
                     "operation": request.operation,
                 }
-                # Keep old third-party adapters compatible while providing
-                # the route identity to the built-in multi-server adapter.
+                # Older local adapters do not accept an empty profile argument.
                 if request.profile_id:
                     executor_kwargs["profile_id"] = request.profile_id
                 result = self.local_executor(command, **executor_kwargs)
                 if inspect.isawaitable(result):
                     result = await result
             else:
-                from .game_executor import execute_configured_game_command
-
-                result = await execute_configured_game_command(
-                    self.local_settings,
-                    command,
-                    profiles=self.profiles,
-                    group_id=request.group_id,
-                    profile_id=request.profile_id,
-                    user_id=request.user_id,
-                    steam_id=request.steam_id,
-                    operation=request.operation,
-                )
+                result = {"success": False, "code": "executor_unavailable", "message": "未配置本地游戏执行器。"}
         except TimeoutError:
             result = {
                 "success": False,
@@ -269,21 +200,11 @@ def format_game_execution_reply(result: object) -> str:
         "game_license_required": "请先完成游戏授权。",
         "game_license_expired": "游戏授权已过期。",
         "game_authorization_unavailable": "暂时无法读取游戏授权。",
-        "websocket_unavailable": "游戏执行端未连接。",
-        "websocket_timeout": "游戏执行超时。",
-        "websocket_transport_failed": "游戏连接失败。",
         "invalid_timeout": "游戏操作超时设置无效。",
-        "websocket_call_failed": "游戏指令执行失败。",
         "client_offline": "游戏执行端未连接。",
         "executor_unavailable": "游戏执行端未启用。",
         "executor_timeout": "游戏执行超时。",
         "executor_failed": "游戏指令执行失败。",
-        "plugin_websocket_config_invalid": "游戏 WebSocket 配置无效。",
-        "plugin_websocket_key_missing": "游戏 WebSocket 未配置。",
-        "plugin_websocket_connect_failed": "游戏 WebSocket 连接失败。",
-        "plugin_websocket_timeout": "游戏执行超时。",
-        "plugin_websocket_request_failed": "游戏指令执行失败。",
-        "plugin_websocket_closed": "游戏连接已断开。",
         "game_command_invalid": "游戏指令格式错误。",
         "request_timeout": "游戏执行超时。",
         "invalid_executor_response": "游戏指令执行失败。",

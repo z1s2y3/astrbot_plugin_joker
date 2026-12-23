@@ -328,7 +328,7 @@ def get_global_feature_values(feature_key: str, config: dict | None = None) -> d
         module = {}
     key_map = GLOBAL_FEATURE_KEYS.get(feature_key, {})
     return {
-        field.key: deepcopy(module.get(key_map.get(field.key, field.key), field.default))
+        field.key: deepcopy(field.default if field.kind == "secret" or field.key == "clear_api_key" else module.get(key_map.get(field.key, field.key), field.default))
         for field in spec.fields
     }
 

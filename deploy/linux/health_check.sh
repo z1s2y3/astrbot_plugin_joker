@@ -19,24 +19,4 @@ echo
 curl --fail --silent --show-error --max-time 8 http://127.0.0.1:8765/health/ready
 echo
 
-# A normal HTTP health check cannot prove that the deployed package still
-# exposes the machine-to-machine WebSocket routes. Send a valid upgrade
-# request and reject only a missing route; 400/403 are expected when the
-# endpoint exists but its token or runtime switch is disabled.
-for websocket_path in /api/sync/v1/ws /api/game/v1/ws; do
-  websocket_status="$(curl --silent --show-error --output /dev/null --max-time 8 \
-    --write-out '%{http_code}' \
-    -H 'Connection: Upgrade' \
-    -H 'Upgrade: websocket' \
-    -H 'Sec-WebSocket-Version: 13' \
-    -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-    "http://127.0.0.1:8765${websocket_path}" || true)"
-  if [[ "$websocket_status" == "404" || "$websocket_status" == "000" ]]; then
-    echo "WebSocket route missing: ${websocket_path} (HTTP ${websocket_status}). Update the web package and restart joker-web." >&2
-    exit 1
-  fi
-  echo "WebSocket route ${websocket_path} is registered (HTTP ${websocket_status})."
-done
-
-echo "Web service, database, health endpoints, and WebSocket routes passed"
 echo "网页进程、数据库和 /health 检查正常。"

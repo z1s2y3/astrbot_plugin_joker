@@ -12,7 +12,12 @@ from typing import Any
 import re
 import time
 
-from .feature_schema import FEATURE_BY_KEY, normalize_database_profile_descriptor
+try:
+    from ..feature_catalog import migrate_rcon_admission, retire_game_gateway, retire_server_config
+except ImportError:
+    from feature_catalog import migrate_rcon_admission, retire_game_gateway, retire_server_config
+
+from .feature_schema import FEATURE_BY_KEY
 try:
     from ..qqadmin.member_identity import normalize_member_rules, rules_as_json_lines
 except ImportError:  # pragma: no cover - standalone web test loader
@@ -63,7 +68,6 @@ SYNC_ROOT_KEYS = frozenset(
         "player_replies",
         "lottery",
         "nickname",
-        "database_player_name",
         "tags",
         "priority",
         "bot_account_priorities",
@@ -160,7 +164,12 @@ SYNC_NESTED_POLICY_FIELDS: dict[str, frozenset[str]] = {
 # Keep this list in the shared projection module so the portal and the Windows
 # sync client apply the same ownership rule.
 PORTAL_COMMAND_FIELDS: dict[str, frozenset[str]] = {
-    "stats": frozenset({"signin_command", "bind_command", "signin_profiles"}),
+    "stats": frozenset({
+        "signin_command", "bind_command", "signin_profiles",
+        "allow_group_steam_binding", "recall_group_steam_binding_message",
+        "group_steam_binding_recall_seconds",
+    }),
+    "rcon": frozenset(field.key for field in FEATURE_BY_KEY["rcon"].fields) | {"api_key_ciphertext", "api_key_configured"},
     "scum": frozenset(
         {
             "keyword_command",
@@ -234,74 +243,6 @@ def _project_feature_value(feature_key: str, value: Any) -> Any:
     if not isinstance(projected, dict):
         return projected
     if feature_key == "stats":
-        # ``database_path`` predates the scoped integration projection and
-        # may still be present in a hand-edited or older Windows snapshot.
-        # Never echo an absolute path (or traversal) into the web-owned
-        # projection; the Windows resolver treats this field as executable
-        # local input.  Current forms already apply the same constraints, but
-        # projections must defend against historical data too.
-        raw_database_path = str(projected.get("database_path", "") or "").strip().replace("\\", "/")
-        path_parts = [part for part in raw_database_path.split("/") if part not in {"", "."}]
-        if (
-            not raw_database_path
-            or raw_database_path.startswith("/")
-            or re.match(r"^[A-Za-z]:", raw_database_path)
-            or ".." in path_parts
-            or "\x00" in raw_database_path
-            or len(raw_database_path) > 512
-        ):
-            projected["database_path"] = ""
-        else:
-            projected["database_path"] = "/".join(path_parts)
-        raw_profiles = projected.get("database_profiles")
-        if isinstance(raw_profiles, str):
-            candidates = raw_profiles.splitlines()
-        elif isinstance(raw_profiles, (list, tuple)):
-            candidates = raw_profiles
-        else:
-            candidates = ()
-        profiles: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for candidate in list(candidates)[:50]:
-            try:
-                profile = normalize_database_profile_descriptor(candidate)
-            except ValueError:
-                continue
-            if profile["id"] in seen:
-                continue
-            seen.add(profile["id"])
-            profiles.append(profile)
-        projected["database_profiles"] = profiles
-        selected = str(projected.get("database_profile", "") or "").strip()
-        projected["database_profile"] = selected if selected in seen else ""
-        return projected
-    if feature_key == "game_servers":
-        raw_profiles = projected.get("profiles")
-        if isinstance(raw_profiles, str):
-            candidates = raw_profiles.splitlines()
-        elif isinstance(raw_profiles, (list, tuple)):
-            candidates = raw_profiles
-        else:
-            candidates = ()
-        profiles: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        from .feature_schema import normalize_game_server_profile_descriptor
-        for candidate in list(candidates)[:100]:
-            try:
-                profile = normalize_game_server_profile_descriptor(candidate)
-            except ValueError:
-                continue
-            if profile["id"] in seen:
-                continue
-            if isinstance(candidate, dict):
-                api_key_ciphertext = str(candidate.get("api_key_ciphertext", "") or "")
-                if api_key_ciphertext:
-                    profile["api_key_ciphertext"] = api_key_ciphertext[:2048]
-                    profile["api_key_configured"] = True
-            seen.add(profile["id"])
-            profiles.append(profile)
-        projected["profiles"] = profiles
-        projected["enabled"] = bool(projected.get("enabled", False))
         return projected
     if feature_key != "group_config":
         return projected
@@ -651,6 +592,8 @@ def project_group_config(config: dict[str, Any] | None) -> dict[str, Any]:
     source = config if isinstance(config, dict) else {}
     source_features = source.get("features")
     source_features = source_features if isinstance(source_features, dict) else {}
+    source_features = deepcopy(source_features)
+    retire_game_gateway(source_features)
     # Keep this projection sparse.  Older Windows group files can legitimately
     # omit a newly added feature and rely on the local/global default instead.
     # Sending an empty object for every omitted feature would turn that absence
@@ -674,6 +617,7 @@ def project_group_config(config: dict[str, Any] | None) -> dict[str, Any]:
             value = _project_root_value(key, source[key])
             if value is not None:
                 projected[key] = value
+    migrate_rcon_admission(projected)
     return projected
 
 
@@ -693,6 +637,7 @@ def merge_group_projection(
     ``source=web`` metadata), preserving compatibility with sparse snapshots.
     """
     current = deepcopy(existing) if isinstance(existing, dict) else {}
+    retire_server_config(current)
     update = project_group_config(projected)
     update_group_id = str(update.get("group_id", "")).strip()
     if update_group_id:
@@ -701,6 +646,7 @@ def merge_group_projection(
     current_features = current.get("features")
     if not isinstance(current_features, dict):
         current_features = {}
+    retire_game_gateway(current_features)
     # Keep the original feature map too, so an old/incomplete server snapshot
     # cannot turn every omitted Windows feature into an empty (and therefore
     # disabled) configuration during an unrelated web save.

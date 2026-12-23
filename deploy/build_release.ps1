@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.475",
+    [string]$Version = "1.11.519",
     [switch]$PreservePreviousReleases
 )
 
@@ -49,10 +49,10 @@ $manifest = [ordered]@{
     }
     synchronization = [ordered]@{
         windows_executes = $true
-        ftp_database_is_validation_authority = $true
-        websocket_paths = @("/api/sync/v1/ws", "/api/game/v1/ws", "/api/sync/v1/control-ws")
+        ftp_database_is_validation_authority = $false
     }
 }
 $manifestPath = Join-Path $packageRoot "Joker_Baota_Remote_v$Version-release.json"
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+[System.IO.File]::WriteAllText((Join-Path $packageRoot "latest.json"), ($manifest | ConvertTo-Json -Depth 6))
 Get-Item -LiteralPath $windowsArchive, "$windowsArchive.sha256", $linuxArchive, "$linuxArchive.sha256", $manifestPath

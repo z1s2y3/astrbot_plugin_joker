@@ -245,25 +245,8 @@ def lookup_user_list_steam_id(
     return _result("db_unavailable", normalized)
 
 
-def resolve_group_database_path(
-    group_config: object,
-    *,
-    plugin_root: str | Path | None = None,
-) -> Path | None:
-    """Resolve a group SQLite path from supported config keys.
-
-    Per-group values take precedence. Supported
-    keys are ``features.stats.database_path``, ``features.stats.sqlite_path``,
-    root-level ``database_path`` and root-level ``sqlite_path``.  Relative
-    values are interpreted relative to the plugin root; an explicitly set but
-    missing path returns ``None`` rather than silently selecting another
-    group's database.
-    """
-
-    raw = group_config if isinstance(group_config, Mapping) else {}
-    features = raw.get("features")
-    stats = features.get("stats") if isinstance(features, Mapping) else None
-    scum = features.get("scum") if isinstance(features, Mapping) else None
+def legacy_database_profile(features: object) -> str:
+    """Read the database link from a retired game gateway profile."""
     game_servers = features.get("game_servers") if isinstance(features, Mapping) else None
     linked_database_profile = ""
     if isinstance(game_servers, Mapping):
@@ -306,6 +289,29 @@ def resolve_group_database_path(
                 )
                 or ""
             ).strip()
+    return linked_database_profile
+
+
+def resolve_group_database_path(
+    group_config: object,
+    *,
+    plugin_root: str | Path | None = None,
+) -> Path | None:
+    """Resolve a group SQLite path from supported config keys.
+
+    Per-group values take precedence. Supported
+    keys are ``features.stats.database_path``, ``features.stats.sqlite_path``,
+    root-level ``database_path`` and root-level ``sqlite_path``.  Relative
+    values are interpreted relative to the plugin root; an explicitly set but
+    missing path returns ``None`` rather than silently selecting another
+    group's database.
+    """
+
+    raw = group_config if isinstance(group_config, Mapping) else {}
+    features = raw.get("features")
+    stats = features.get("stats") if isinstance(features, Mapping) else None
+    scum = features.get("scum") if isinstance(features, Mapping) else None
+    linked_database_profile = legacy_database_profile(features)
     configured: object = None
     profile_sources: list[Mapping[str, Any]] = []
     for section in (stats, scum, raw):

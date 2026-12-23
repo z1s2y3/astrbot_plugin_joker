@@ -109,11 +109,6 @@ if [[ ! "$UPDATE_ID" =~ ^[a-f0-9]{32}$ ]]; then
   write_status "failed" "更新任务标识无效"
   exit 3
 fi
-if [[ ! -f "$STAGE_HELPER" || -L "$STAGE_HELPER" || ! -O "$STAGE_HELPER" || ! -x "$STAGE_HELPER" ]]; then
-  write_status "failed" "服务器缺少安全更新组件，请先手动升级一次"
-  exit 4
-fi
-
 cleanup() {
   # The identifier is checked above and processing is root-owned.  The ZIP is
   # copied to the fixed joker-install directory only for the duration of this
@@ -124,6 +119,21 @@ cleanup() {
     rm -f -- "$PACKAGE_PATH" || true
   fi
   rm -rf -- "$WORK_DIR"
+  python3 - "$UPDATE_ROOT/incoming/.active-update" "$UPDATE_ID" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r", encoding="ascii") as stream:
+        matches = stream.read(128).strip() == sys.argv[2]
+    if matches:
+        path.unlink(missing_ok=True)
+except (OSError, UnicodeDecodeError):
+    pass
+PY
   # Keep interrupted worker runs visible in the deployment history too.  A
   # normal success/failure status is already written by write_status(); this
   # fallback covers service restarts, SIGTERM and unexpected shell exits.
@@ -134,6 +144,11 @@ cleanup() {
   append_update_history || true
 }
 trap cleanup EXIT
+if [[ ! -f "$STAGE_HELPER" || -L "$STAGE_HELPER" || ! -O "$STAGE_HELPER" || ! -x "$STAGE_HELPER" ]]; then
+  write_status "failed" "服务器缺少安全更新组件，请先手动升级一次"
+  exit 4
+fi
+write_status "installing" "正在安全校验网页更新包"
 
 is_safe_update_root() {
   local candidate="${1:-}"

@@ -3,113 +3,102 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Joker 网页首次安装配置</title>
+  <title>Joker 安装配置</title>
   <style>
-    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background:#101722; color:#edf3fb; }
-    body { margin:0; padding:24px; }
-    main { max-width:900px; margin:auto; }
-    section { background:#172334; border:1px solid #2d4058; border-radius:10px; padding:20px; margin:16px 0; }
-    h1 { margin-top:0; font-size:1.6rem; } h2 { font-size:1.1rem; margin-top:0; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
-    label { display:flex; flex-direction:column; gap:5px; color:#c4d3e5; }
-    input, select, textarea { box-sizing:border-box; width:100%; padding:10px; border:1px solid #45617f; border-radius:6px; background:#0d1622; color:#fff; }
-    small { color:#9fb1c5; } .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; }
-    button { border:0; border-radius:6px; padding:10px 16px; cursor:pointer; background:#3178c6; color:#fff; font-weight:600; }
-    button.secondary { background:#3b4d63; } #output { min-height:230px; font-family:ui-monospace,monospace; }
-    .warning { color:#ffd28a; }
+    :root { color-scheme: dark; font: 15px/1.6 system-ui, sans-serif; background:#10151e; color:#e9eef7; }
+    * { box-sizing:border-box; } body { margin:0; padding:36px 20px; } main { max-width:920px; margin:auto; }
+    header { margin-bottom:28px; } h1 { margin:0; font-size:28px; } h2 { margin:0 0 18px; font-size:18px; }
+    p { color:#aebbd0; } section { background:#18212e; border:1px solid #2d3b50; border-radius:12px; padding:24px; margin:18px 0; }
+    .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; }
+    label { display:flex; flex-direction:column; gap:7px; } input,textarea { width:100%; padding:11px 12px; background:#101824; color:#fff; border:1px solid #43536a; border-radius:7px; font:inherit; }
+    input:focus,textarea:focus { outline:2px solid #4d9df7; outline-offset:2px; } .actions { display:flex; flex-wrap:wrap; gap:12px; margin-top:20px; }
+    button { background:#4795ed; color:#07182e; border:0; border-radius:7px; padding:12px 18px; cursor:pointer; font:600 15px system-ui; }
+    button.secondary { background:#293c54; color:#e4eefc; } textarea { min-height:230px; font:13px/1.7 ui-monospace,monospace; }
+    pre { overflow:auto; padding:16px; background:#101824; border-radius:7px; } small { color:#9baac0; }
+    #status { min-height:24px; color:#80d8b1; } #status.error { color:#ffadab; } summary { cursor:pointer; color:#becce0; }
+    @media(max-width:620px) { body { padding:22px 14px; } section { padding:20px 16px; } .grid { grid-template-columns:1fr; } h1 { font-size:24px; } .actions button { width:100%; } }
   </style>
 </head>
-<body>
-<main>
-  <h1>Joker 网页首次安装配置</h1>
-  <p>只在首次部署或创建新的网页平台时使用。填写完成后下载 <code>joker-install.env</code>，在宝塔终端执行 <code>set -a; source joker-install.env; set +a; bash install.sh --non-interactive</code>。网页安装器会据此验证数据库并生成安全密钥；升级已有网页时不要重新生成或覆盖现有配置。</p>
-  <section>
-    <h2>网页与数据库</h2>
-    <div class="grid">
-      <label>公网域名<input id="domain" placeholder="panel.example.com"></label>
-      <label>网页监听端口（默认 8765）<input id="webPort" value="8765" inputmode="numeric"><small>宝塔安装器默认使用 127.0.0.1:8765；修改后需同步调整 systemd 与 Nginx。</small></label>
-      <label>MySQL 主机<input id="mysqlHost" value="127.0.0.1"></label>
-      <label>MySQL 端口<input id="mysqlPort" value="3306" inputmode="numeric"></label>
-      <label>数据库名<input id="mysqlDb" value="joker_portal"></label>
-      <label>数据库账号<input id="mysqlUser" value="joker_web"></label>
-      <label>数据库密码<input id="mysqlPassword" type="password" autocomplete="new-password"></label>
-      <label>数据模式<select id="dataMode"><option value="remote" selected>remote：Windows 执行端</option><option value="local">local：同机运行</option></select></label>
-    </div>
-  </section>
-  <section>
-    <h2>网页管理员与同步</h2>
-    <div class="grid">
-      <label>管理员账号<input id="adminUser" value="admin" autocomplete="username"></label>
-      <label>管理员密码<input id="adminPassword" type="password" autocomplete="new-password"></label>
-      <label>同步令牌<input id="syncToken" placeholder="留空则随机生成"></label>
-      <label>公网地址<input id="publicOrigin" placeholder="留空则使用域名自动生成"></label>
-    </div>
-    <p class="warning">密钥只在本机浏览器生成和下载，不会发送到网络。请把下载的文件设置为仅 root 可读。</p>
-  </section>
-  <section>
-    <h2>生成结果</h2>
-    <textarea id="output" readonly spellcheck="false"></textarea>
-    <div class="actions">
-      <button type="button" id="generate">生成配置</button>
-      <button type="button" class="secondary" id="download">下载网页 .env（手工安装用）</button>
-      <button type="button" class="secondary" id="downloadInstall">下载 joker-install.env</button>
-    </div>
+<body><main>
+  <header><h1>Joker 安装配置</h1><p>首次安装填写下表。升级已有网站时，直接运行安装程序，保留原配置。</p></header>
+  <form id="setup">
+    <section><h2>1 · 网站</h2><div class="grid">
+      <label>域名<input id="domain" required placeholder="web.example.com" autocomplete="off"></label>
+      <label>管理员路径<input id="adminPath" required value="/admin" maxlength="64"></label>
+    </div></section>
+    <section><h2>2 · MySQL 数据库</h2><div class="grid">
+      <label>主机<input id="mysqlHost" required value="127.0.0.1"></label>
+      <label>端口<input id="mysqlPort" type="number" min="1" max="65535" required value="3306"></label>
+      <label>数据库名<input id="mysqlDb" required value="joker_portal"></label>
+      <label>用户名<input id="mysqlUser" required value="joker_web" autocomplete="off"></label>
+      <label>数据库密码<input id="mysqlPassword" type="password" required autocomplete="new-password"></label>
+    </div><small>先在宝塔创建数据库及用户，安装程序会验证连接并建立数据表。</small></section>
+    <section><h2>3 · 管理员与同步</h2><div class="grid">
+      <label>管理员账号<input id="adminUser" required value="admin" pattern="[A-Za-z0-9_]{4,32}" autocomplete="off"></label>
+      <label>管理员密码<input id="adminPassword" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label>
+      <label>Windows 同步令牌<input id="syncToken" minlength="32" placeholder="留空自动生成" autocomplete="off"></label>
+    </div><small>配置只在当前浏览器生成，下载文件包含密码，请妥善保管。</small>
+    <div class="actions"><button type="submit">生成安装配置</button><button type="button" class="secondary" id="downloadInstall">下载安装配置</button></div>
+    <p id="status" role="status" aria-live="polite"></p></section>
+  </form>
+  <section><h2>4 · 安装</h2><p>将部署包解压，打开其中的终端，上传下载的 <code>joker-install.env</code> 后执行：</p>
+    <pre id="command">chmod 600 joker-install.env
+set -a
+source ./joker-install.env
+set +a
+bash install.sh --non-interactive</pre>
+    <div class="actions"><button type="button" class="secondary" id="copyCommand">复制安装命令</button></div>
+    <p>也可以直接执行 <code>bash install.sh</code>，逐项输入域名、数据库及管理员信息。</p>
+    <details><summary>查看生成的配置</summary><textarea id="output" readonly spellcheck="false" aria-label="安装配置内容"></textarea></details>
   </section>
 </main>
 <script>
 (() => {
+  const form = document.getElementById("setup");
   const value = id => document.getElementById(id).value.trim();
-  const random = () => {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+  const raw = id => document.getElementById(id).value;
+  const status = (text, error = false) => {
+    const node = document.getElementById("status");
+    node.textContent = text; node.classList.toggle("error", error);
   };
-  const quote = value => JSON.stringify(value);
-  let envText = "", installText = "";
+  const random = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, "0")).join("");
+  const shellQuote = text => "'" + text.replaceAll("'", "'\\''") + "'";
+  const session = random(), pepper = random();
   const generate = () => {
-    const domain = value("domain");
-    const sync = value("syncToken") || random();
-    const origin = value("publicOrigin") || (domain ? "https://" + domain : "");
-    const session = random(), pepper = random();
-    envText = [
-      "JOKER_WEB_MYSQL_HOST=" + quote(value("mysqlHost") || "127.0.0.1"),
-      "JOKER_WEB_MYSQL_PORT=" + quote(value("mysqlPort") || "3306"),
-      "JOKER_WEB_MYSQL_DATABASE=" + quote(value("mysqlDb") || "joker_portal"),
-      "JOKER_WEB_MYSQL_USER=" + quote(value("mysqlUser") || "joker_web"),
-      "JOKER_WEB_MYSQL_PASSWORD=" + quote(value("mysqlPassword")),
-      "JOKER_WEB_SESSION_SECRET=" + quote(session),
-      "JOKER_WEB_CARD_PEPPER=" + quote(pepper),
-      "JOKER_WEB_HOST=\"127.0.0.1\"",
-      "JOKER_WEB_PORT=" + quote(value("webPort") || "8765"),
-      "JOKER_WEB_DATA_MODE=" + quote(document.getElementById("dataMode").value),
-      "JOKER_WEB_SYNC_TOKEN=" + quote(sync),
-      "JOKER_WEB_PUBLIC_ORIGIN=" + quote(origin),
-      "JOKER_WEB_SECURE_COOKIES=\"true\"",
-      ""
-    ].join("\n");
-    installText = [
-      "JOKER_PORTAL_DOMAIN=" + quote(domain),
-      "JOKER_MYSQL_HOST=" + quote(value("mysqlHost") || "127.0.0.1"),
-      "JOKER_MYSQL_PORT=" + quote(value("mysqlPort") || "3306"),
-      "JOKER_MYSQL_DATABASE=" + quote(value("mysqlDb") || "joker_portal"),
-      "JOKER_MYSQL_USER=" + quote(value("mysqlUser") || "joker_web"),
-      "JOKER_MYSQL_PASSWORD=" + quote(value("mysqlPassword")),
-      "JOKER_ADMIN_USER=" + quote(value("adminUser") || "admin"),
-      "JOKER_ADMIN_PASSWORD=" + quote(value("adminPassword")),
-      ""
-    ].join("\n");
-    document.getElementById("output").value = envText;
+    if (!form.reportValidity()) return null;
+    const domain = value("domain").toLowerCase();
+    if (domain.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(domain)) {
+      status("请填写域名，不包含协议、端口或路径。", true); return null;
+    }
+    const adminPath = value("adminPath");
+    if (!/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(adminPath) || ["/user", "/api", "/static", "/health"].includes(adminPath)) {
+      status("管理员路径不可用。", true); return null;
+    }
+    if (!value("syncToken")) document.getElementById("syncToken").value = random();
+    const pairs = {
+      JOKER_PORTAL_DOMAIN: domain, JOKER_ADMIN_PATH: adminPath,
+      JOKER_MYSQL_HOST: value("mysqlHost"), JOKER_MYSQL_PORT: value("mysqlPort"),
+      JOKER_MYSQL_DATABASE: value("mysqlDb"), JOKER_MYSQL_USER: value("mysqlUser"),
+      JOKER_MYSQL_PASSWORD: raw("mysqlPassword"), JOKER_ADMIN_USER: value("adminUser"),
+      JOKER_ADMIN_PASSWORD: raw("adminPassword"), JOKER_SYNC_TOKEN: value("syncToken"),
+      JOKER_SESSION_SECRET: session, JOKER_CARD_PEPPER: pepper,
+    };
+    const text = Object.entries(pairs).map(([key, entry]) => key + "=" + shellQuote(entry)).join("\n") + "\n";
+    document.getElementById("output").value = text;
+    status("配置已生成，下载后上传到部署包解压目录。");
+    return text;
   };
-  const save = (name, text) => {
+  form.addEventListener("submit", event => {event.preventDefault(); generate();});
+  document.getElementById("downloadInstall").addEventListener("click", () => {
+    const text = generate(); if (text === null) return;
     const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([text], {type:"text/plain;charset=utf-8"}));
-    link.download = name; link.click(); URL.revokeObjectURL(link.href);
-  };
-  document.getElementById("generate").addEventListener("click", generate);
-  document.getElementById("download").addEventListener("click", () => { if (!envText) generate(); save(".env", envText); });
-  document.getElementById("downloadInstall").addEventListener("click", () => { if (!installText) generate(); save("joker-install.env", installText); });
-  generate();
+    const url = URL.createObjectURL(new Blob([text], {type:"text/plain;charset=utf-8"}));
+    link.href = url; link.download = "joker-install.env"; link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  document.getElementById("copyCommand").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(document.getElementById("command").textContent); status("安装命令已复制。"); }
+    catch (_) { status("请选中上方命令复制。", true); }
+  });
 })();
-</script>
-</body>
-</html>
+</script></body></html>

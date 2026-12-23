@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.475",
+    [string]$Version = "1.11.519",
     [string]$ArchiveSuffix = "windows-plugin",
     [switch]$PreservePreviousReleases
 )
@@ -23,6 +23,9 @@ $rootFiles = @(
     "metadata.yaml",
     "_conf_schema.json",
     "feature_catalog.py",
+    "ai_providers.py",
+    "ai_personas.py",
+    "ai_knowledge.py", "ai_connections.py", "ai_sources.py", "bunker_calculator.py", "bunker_vision.py", "bunker_image.py", "bunker_digits.py", "bunker_photo.py",
     "runtime_compat.py",
     "requirements.txt",
     "README.md",
@@ -48,11 +51,6 @@ try {
             Copy-Item -LiteralPath $source -Destination (Join-Path $sourceRoot $directory) -Recurse -Force
         }
     }
-    $websocketDocs = Join-Path $pluginRoot "websocket"
-    if (Test-Path -LiteralPath $websocketDocs -PathType Container) {
-        Copy-Item -LiteralPath $websocketDocs -Destination (Join-Path $sourceRoot "websocket") -Recurse -Force
-    }
-
     Get-ChildItem -LiteralPath $sourceRoot -Directory -Recurse -Filter "__pycache__" |
         Remove-Item -Recurse -Force
     Get-ChildItem -LiteralPath $sourceRoot -Directory -Recurse | Where-Object {
@@ -79,23 +77,17 @@ try {
         $required = @(
             "astrbot_plugin_joker/main.py",
             "astrbot_plugin_joker/metadata.yaml",
-            "astrbot_plugin_joker/qqadmin/im3_socketio_client.py",
+            "astrbot_plugin_joker/auth/__init__.py",
+            "astrbot_plugin_joker/qqadmin/ollama_reply.py",
+            "astrbot_plugin_joker/qqadmin/web_sync.py",
             "astrbot_plugin_joker/web_client/__init__.py",
-            "astrbot_plugin_joker/web_client/control_websocket.py",
+            "astrbot_plugin_joker/web_client/portal_secrets.py",
             "astrbot_plugin_joker/web_client/feature_schema.py",
             "astrbot_plugin_joker/web_client/sync_projection.py"
         )
         $missing = @($required | Where-Object { $_ -notin $entryNames })
         if ($missing.Count -gt 0) {
             throw "Required Windows plugin files missing: $($missing -join ', ')"
-        }
-        $hasWebSocketDoc = @(
-            $entryNames | Where-Object {
-                $_ -like "astrbot_plugin_joker/websocket/*.md"
-            }
-        ).Count -gt 0
-        if (-not $hasWebSocketDoc) {
-            throw "Required Windows plugin WebSocket documentation is missing"
         }
         $forbidden = @("plugin_data", "auth.json", "bindings.json", ".env", "__pycache__", ".pyc", ".db")
         $matches = @($entryNames | Where-Object {
