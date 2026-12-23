@@ -268,7 +268,8 @@ document.addEventListener("submit", (event) => {
 
     const signinViews = [...groupWorkspace.querySelectorAll("[data-signin-view]")];
     const showSection = (requestedKey) => {
-      const view = signinViews.find((item) => item.dataset.signinView === requestedKey);
+      const view = signinViews.find((item) => item.dataset.signinView === requestedKey)
+        || document.getElementById(requestedKey)?.closest("[data-signin-view]");
       const key = normalizedKey(view ? "feature-stats" : requestedKey);
       const next = panelForKey(key) || panels[0] || null;
       if (!(next instanceof HTMLElement)) return null;
@@ -282,12 +283,15 @@ document.addEventListener("submit", (event) => {
       }
       // Keep only the active category expanded, including after a save or a deep link.
       const navigation = document.querySelector(".group-nav-compact");
+      const activeTarget = view ? requestedKey : key;
       navigation?.querySelectorAll(".group-nav-category").forEach((category) => {
-        category.open = !!category.querySelector(`[data-group-section-switch="${next.id}"]`);
+        category.open = [...category.querySelectorAll("a")].some(
+          (link) => link.dataset.groupSectionSwitch === activeTarget
+        );
       });
       switches.forEach((link) => {
         const inSigninNav = link.closest(".signin-nav");
-        const selected = link.dataset.groupSectionSwitch === (inSigninNav ? requestedKey : key);
+        const selected = link.dataset.groupSectionSwitch === (inSigninNav && view ? view.dataset.signinView : activeTarget);
         link.classList.toggle("active", selected);
         if (selected) {
           link.setAttribute("aria-current", "page");
@@ -320,8 +324,10 @@ document.addEventListener("submit", (event) => {
     const selectFromHash = () => {
       const requestedKey = hashKey();
       const directAnchor = document.getElementById(requestedKey);
-      if (directAnchor?.hasAttribute("data-signin-view")) {
-        showSection(directAnchor.dataset.signinView)?.scrollIntoView({ block: "start" });
+      if (directAnchor?.closest("[data-signin-view]")) {
+        const next = showSection(requestedKey);
+        revealDetails(directAnchor);
+        (directAnchor.matches("details") ? directAnchor : next)?.scrollIntoView({ block: "start" });
         return;
       }
       const ownerPanel = directAnchor?.closest("[data-group-section-panel]");
@@ -336,7 +342,6 @@ document.addEventListener("submit", (event) => {
         && directAnchor !== ownerPanel
       ) {
         revealDetails(directAnchor);
-        if (directAnchor.id === "command-editor") directAnchor.querySelector("details").open = true;
         window.setTimeout(() => directAnchor.scrollIntoView({ block: "start" }), 0);
         return;
       }
@@ -352,9 +357,38 @@ document.addEventListener("submit", (event) => {
         const next = showSection(key);
         if (!next) return;
         history.replaceState(null, "", `#${encodeURIComponent(key)}`);
-        next.scrollIntoView({ behavior: "smooth", block: "start" });
+        const target = document.getElementById(key);
+        if (target?.matches("details")) revealDetails(target);
+        (target?.matches("details") ? target : next).scrollIntoView({ block: "start" });
       });
     });
+
+    const featureSearch = groupWorkspace.querySelector("[data-feature-search]");
+    const directory = groupWorkspace.querySelector("[data-feature-directory]");
+    if (featureSearch && directory) {
+      const empty = groupWorkspace.querySelector("[data-feature-empty]");
+      const commandLink = directory.querySelector('[href="#group-commands"]');
+      if (commandLink) {
+        commandLink.dataset.keywords = [...groupWorkspace.querySelectorAll("#group-commands code")]
+          .map((command) => command.textContent).join(" ");
+      }
+      const filterDirectory = () => {
+        const query = featureSearch.value.trim().toLowerCase();
+        for (const section of directory.children) {
+          const title = section.querySelector("h3").textContent;
+          const links = [...section.querySelectorAll("a")];
+          for (const link of links) {
+            const label = link.querySelector("span").textContent;
+            const keywords = [title, label, link.title, link.dataset.keywords].join(" ").toLowerCase();
+            link.hidden = !keywords.includes(query);
+          }
+          section.hidden = links.every((link) => link.hidden);
+        }
+        empty.hidden = !!directory.querySelector("a:not([hidden])");
+      };
+      featureSearch.addEventListener("input", filterDirectory);
+      filterDirectory();
+    }
 
     const audit = groupWorkspace.querySelector("#feature-audit");
     const approval = audit?.querySelector("select[name='approval_mode']");
@@ -388,6 +422,12 @@ document.addEventListener("submit", (event) => {
     // deferred JavaScript is loading.
     groupWorkspace.dataset.panelReady = "1";
     selectFromHash();
+    // A form save reloads the page with the old scroll position and a new status message.
+    if (document.querySelector(".page > .flash") && panelForKey(hashKey())) {
+      window.addEventListener("pageshow", () => {
+        requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "instant" }));
+      }, { once: true });
+    }
   }
 
   // The lottery feature keeps award rows in a small, dedicated form rather

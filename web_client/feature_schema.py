@@ -184,6 +184,15 @@ def default_database_profiles() -> list[dict[str, Any]]:
     return []
 
 
+RCON_ENDPOINT_FIELDS = ("rcon_ip", "rcon_port", "api_key", "use_https", "clear_api_key")
+RCON_ROUTES = {
+    "identity_connection": "入群验证、SteamID 绑定与名片",
+    "world_connection": "游戏时间与地堡查询",
+    "economy_connection": "余额、签到、兑换、奖惩、建家与查单",
+}
+RCON_PROFILE_FIELDS = {"connections", "connections_version", "default_connection", *RCON_ROUTES}
+
+
 FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     FeatureSpec(
         "audit",
@@ -354,7 +363,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     ),
     FeatureSpec(
         "rcon", "RCON 通联",
-        "连接本群的 SCUM 服务器，按需开启查询和管理指令。",
+        "管理本群的 SCUM 服务器，按用途选择连接并设置指令权限。",
         (
             b("enabled", "启用本群 RCON 通联", group_only=True),
             FieldSpec("rcon_ip", "服务器 IP", "string", "", "填写公网 IPv4 地址", max_length=15, group_only=True),

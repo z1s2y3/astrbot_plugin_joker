@@ -552,14 +552,6 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--cyan); }
 .feature-subsection { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 17px 0 8px; padding: 8px 10px; border-left: 3px solid var(--cyan); background: var(--surface-subtle); color: var(--text-soft); }
 .feature-subsection strong { font-size: 12px; }
 .feature-subsection small { color: var(--muted); font-size: 11px; }
-.feature-summary-categories { display: grid; gap: 8px; }
-.feature-summary-category { border: 1px solid var(--line); border-radius: 9px; background: var(--panel-soft); overflow: hidden; }
-.feature-summary-category > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 13px; cursor: pointer; list-style: none; color: var(--secondary-text); }
-.feature-summary-category > summary::-webkit-details-marker { display: none; }
-.feature-summary-category > summary::before { content: '›'; color: var(--muted); font-size: 18px; transition: transform .15s ease; }
-.feature-summary-category[open] > summary::before { transform: rotate(90deg); }
-.feature-summary-category > summary span { color: var(--muted); font-size: 11px; margin-left: auto; }
-.feature-summary-category .feature-summary-grid { padding: 0 9px 9px; }
 .integration-profile-panel .item-list { gap: 8px; }
 .integration-profile-item { align-items: center; padding: 12px 14px; }
 .integration-profile-item .row-actions { flex-wrap: wrap; justify-content: flex-end; }

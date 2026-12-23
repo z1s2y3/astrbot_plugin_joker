@@ -304,7 +304,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.519")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.520")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3523,7 +3523,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.519")
+        logger.debug("Joker 插件初始化完成，版本 1.11.520")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -19707,8 +19707,8 @@ class MyPlugin(Star):
         return messages.get(code, "服务器数据库未确认完成，未发放签到奖励。")
 
 
-    def _rcon(self, group_id):
-        return Channel(get_group_feature_detail(group_id, "rcon", self.config) or {})
+    def _rcon(self, group_id, purpose="identity"):
+        return Channel(get_group_feature_detail(group_id, "rcon", self.config) or {}, purpose)
 
     async def _validate_group_steam_id(self, group_id: str, steam_id: str) -> dict:
         try:
@@ -19737,7 +19737,8 @@ class MyPlugin(Star):
         group = self._get_group_id_from_event(event)
         if not group or self._get_scum_group_access_error(event):
             return
-        channel = self._rcon(group)
+        purpose = "world" if parts[0] in {"/游戏时间", "/地堡刷新"} else "economy"
+        channel = self._rcon(group, purpose)
         permission = {
             "/游戏时间": "clock", "/地堡刷新": "bunkers", "/我的余额": "balance",
             "/熊币奖惩": "adjust", "/建家授权": "build",
@@ -19785,7 +19786,8 @@ class MyPlugin(Star):
         if len(parts) != 3 or not parts[1].isdigit():
             return "用法：/兑换礼品卡 群号 卡密"
         _, group, card = parts
-        if not self._rcon(group).allows("redeem"):
+        channel = self._rcon(group, "economy")
+        if not channel.allows("redeem"):
             return "该群未开启 RCON 礼品卡兑换"
         if not self._can_send_group_message(group):
             return "该群服务不可用"
@@ -19802,7 +19804,7 @@ class MyPlugin(Star):
         if not binding.get("steam_id"):
             return "请先绑定 SteamID"
         try:
-            return await self._rcon(group).issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
+            return await channel.issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
         except RconError as exc:
             return str(exc)
 
@@ -20175,7 +20177,7 @@ class MyPlugin(Star):
             if selected_profile and reward_key in policy:
                 reward_config[reward_key] = policy[reward_key]
         settings = get_group_feature_detail(group_id, "stats", self.config) or {}
-        channel = self._rcon(group_id)
+        channel = self._rcon(group_id, "economy")
         mode = settings.get("reward_backend", "inherit")
         remote = mode == "rcon" or (mode == "inherit" and channel.allows("rcon_signin"))
         if remote:
@@ -29747,7 +29749,7 @@ class MyPlugin(Star):
             return
 
         if vtype == "steamid" and not self._rcon(group_id).enabled:
-            yield self._yield_plain(event, "请先在「SCUM → RCON 通联」启用本群服务器连接。")
+            yield self._yield_plain(event, "请先在「SCUM 服务器 → RCON 通联」启用本群服务器连接。")
             return
         set_verification_settings(group_id, "approval_mode", vtype)
         type_name = {"math": "算数验证", "id": "ID验证", "steamid": "SteamID 私聊验证"}[vtype]
@@ -29771,7 +29773,7 @@ class MyPlugin(Star):
         # 有参数，设置审批模式
         mode = parts[1].lower()
         if mode == "steamid" and not self._rcon(group_id).enabled:
-            yield self._yield_plain(event, "请先在「SCUM → RCON 通联」启用本群服务器连接。")
+            yield self._yield_plain(event, "请先在「SCUM 服务器 → RCON 通联」启用本群服务器连接。")
             return
         if mode not in ["direct", "code", "math", "id", "steamid"]:
             yield self._yield_plain(event,"审批模式只能是: direct, code, math, id, steamid")

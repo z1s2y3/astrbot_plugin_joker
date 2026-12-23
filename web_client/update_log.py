@@ -9,6 +9,16 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.520",
+        "date": "2026-12-23",
+        "title": "群管功能分类与 RCON 多连接",
+        "items": (
+            "群设置按用途分为 9 类，侧栏和功能总览共用目录。支持搜索功能、设置和指令，SteamID 绑定、签到方案和抽奖管理可直接进入。",
+            "在「SCUM 服务器 → RCON 通联」中为同一群添加多条连接，逐条测试和管理密钥。原有单连接自动作为默认连接。",
+            "入群验证与绑定、游戏查询、奖励与管理可分别指定服务器。请将网页端和 Windows 插件一起更新到 v1.11.520 后再启用分服。",
+        ),
+    },
+    {
         "version": "1.11.519",
         "date": "2026-12-23",
         "title": "群功能导航与聊天记录",

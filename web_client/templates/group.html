@@ -1,17 +1,41 @@
 {% extends "admin_base.html" if current_user.is_admin else "user_base.html" %}
-{% from "_workspace.html" import group_link %}
+{% from "_workspace.html" import group_link, icon with context %}
 {% block title %}{{ group_display_name|default('群 ' ~ group_id) }} · {{ portal_name }}{% endblock %}
 {% set managed_feature_keys = ("reply", "player_reply", "timed_message", "sub_admin") %}
-{% set feature_categories = [
-  ('群管理', ('group_config', 'sub_admin', 'audit', 'welcome', 'blacklist', 'mute', 'kick', 'keyword_filter')),
-  ('消息与自动化', ('message_cache', 'recall', 'reply', 'player_reply', 'ai_reply', 'timed_message', 'text_to_image')),
-  ('SCUM', ('rcon', 'stats', 'gift_stock', 'bunker_calculator')),
-  ('娱乐', ('entertainment', 'lottery'))
-] %}
+{% set directory = group_navigation(features, can_view_console, clone_sources) %}
 {% set group_records = [('group-message-history', '聊天记录'), ('member-management', '成员管理'), ('blacklist-data', '黑名单记录'), ('runtime-data', '群管运行记录')] %}
-{% set feature_labels = {'stats': '签到管理', 'sub_admin': '分群管理员', 'timed_message': '定时任务'} %}
 {# Keep primary controls visible. Each folded section remains part of the same form. #}
 {% set setting_groups = {
+  'group_config': [
+    ('帮助指令与权限', ('help_command', 'help_permission')),
+    ('群名片与成员名称', ('auto_member_name', 'member_name_prefix', 'member_name_prefix_include_admins', 'member_names')),
+    ('群员称号', ('auto_member_title', 'member_titles'))
+  ],
+  'welcome': [
+    ('退群提示', ('farewell_enabled', 'farewell_message')),
+    ('关键词回复', ('auto_reply_enabled', 'keywords'))
+  ],
+  'blacklist': [
+    ('自动踢出与撤回', ('auto_kick_on_join', 'recall_on_kick', 'notify_on_kick', 'kick_reason', 'max_auto_kick_per_day')),
+    ('拉黑与解除回复', ('auto_kick_message', 'leave_blacklist_message', 'blacklist_success_message', 'blacklist_failure_message', 'unblacklist_success_message', 'unblacklist_failure_message'))
+  ],
+  'mute': [
+    ('新成员禁言', ('auto_mute_new_member', 'auto_mute_duration')),
+    ('重复违规与等级时长', ('auto_escalate', 'repeat_threshold', 'repeat_extension', 'max_level', 'level_durations')),
+    ('艾特禁言规则', ('mention_mute_rules',)),
+    ('禁言与解禁回复', ('mute_success_message', 'unmute_success_message', 'mute_failure_message'))
+  ],
+  'recall': [
+    ('关键词与正则匹配', ('keywords', 'regex_patterns')),
+    ('敏感词与严重违规', ('enable_sensitive_detection', 'kick_on_severe_violation', 'sensitive_words')),
+    ('撤回通知与失败回复', ('notification', 'notification_message', 'manual_failure_message'))
+  ],
+  'keyword_filter': [
+    ('成员重复发言', ('repeat_user_enabled', 'repeat_user_threshold', 'repeat_user_window', 'repeat_user_action')),
+    ('群内重复发言', ('repeat_group_enabled', 'repeat_group_threshold', 'repeat_group_window', 'repeat_group_action')),
+    ('刷屏禁言与通知', ('repeat_mute_duration', 'repeat_notice')),
+    ('违规处置回复', ('warn_message', 'warning_messages', 'mute_message', 'kick_message', 'blacklist_message'))
+  ],
   'rcon': [
     ('玩家查询与名片', ('sync_card', 'balance', 'bunkers', 'clock')),
     ('礼品卡兑换与管理指令', ('redeem', 'build', 'adjust'))
@@ -104,54 +128,24 @@
     {{ group_link('group-message-history', '聊天记录') }}
   </nav>
   <nav class="sidebar-nav group-nav-compact" aria-label="群功能导航">
-    {% for category, keys in feature_categories if category != '娱乐' %}
-    {% set entries = features|selectattr('spec.key', 'in', keys)|list %}
-    {% if entries %}
+    {% for category, symbol, entries in directory %}
     <details class="group-nav-category" name="group-navigation">
-      <summary>{{ category }}</summary>
+      <summary>{{ icon(symbol) }}{{ category }}</summary>
       <div class="group-nav-subtree-items">
-        {% for key in keys %}
-          {% for item in entries if item.spec.key == key %}
-          {{ group_link('feature-' ~ key, feature_labels.get(key, item.spec.label)) }}
-          {% endfor %}
-        {% endfor %}
+        {% for target, label, item in entries %}{{ group_link(target, label) }}{% endfor %}
       </div>
     </details>
-    {% endif %}
     {% endfor %}
-    <details class="group-nav-category" name="group-navigation">
-      <summary>娱乐</summary>
-      <div class="group-nav-subtree-items">
-        <a class="sidebar-link" href="#feature-entertainment" data-group-section-switch="feature-entertainment">娱乐总设置</a>
-        <a class="sidebar-link" href="#entertainment-dice" data-group-section-switch="entertainment-dice">骰子</a>
-        <a class="sidebar-link" href="#entertainment-rps" data-group-section-switch="entertainment-rps">猜拳</a>
-        <a class="sidebar-link" href="#entertainment-random" data-group-section-switch="entertainment-random">随机选择</a>
-        <a class="sidebar-link" href="#entertainment-coin" data-group-section-switch="entertainment-coin">抛硬币</a>
-        <a class="sidebar-link" href="#entertainment-fortune" data-group-section-switch="entertainment-fortune">今日运势</a>
-        <a class="sidebar-link" href="#entertainment-luck" data-group-section-switch="entertainment-luck">幸运数字</a>
-        <a class="sidebar-link" href="#entertainment-answer" data-group-section-switch="entertainment-answer">答案之书</a>
-        <a class="sidebar-link" href="#entertainment-music" data-group-section-switch="entertainment-music">点歌</a>
-        <a class="sidebar-link" href="#entertainment-like" data-group-section-switch="entertainment-like">点赞</a>
-        <a class="sidebar-link" href="#entertainment-video" data-group-section-switch="entertainment-video">视频搜索</a>
-        <a class="sidebar-link" href="#entertainment-time" data-group-section-switch="entertainment-time">当前时间</a>
-        <a class="sidebar-link" href="#feature-lottery" data-group-section-switch="feature-lottery">抽奖设置</a>
-        <a class="sidebar-link" href="#lottery-awards" data-group-section-switch="lottery-awards">抽奖奖项</a>
-        <a class="sidebar-link" href="#lottery-campaigns" data-group-section-switch="lottery-campaigns">抽奖活动</a>
-      </div>
-    </details>
-    <details class="group-nav-category" name="group-navigation">
-      <summary>记录与工具</summary>
-      <div class="group-nav-subtree-items">
-        {% for target, label in group_records[2:] %}{{ group_link(target, label) }}{% endfor %}
-        {% if can_view_console %}<a class="sidebar-link" href="#console-log" data-group-section-switch="console-log">群消息收发</a>{% endif %}
-        {% if clone_sources %}<a class="sidebar-link" href="#clone-config" data-group-section-switch="clone-config">复制配置</a>{% endif %}
-      </div>
-    </details>
   </nav>
 </section>
 {% endblock %}
 {% block content %}
-<a class="back-link" href="{{ '/admin/groups' if current_user.is_admin else '/user' }}">← {{ '返回群管分群' if current_user.is_admin else '返回我的群管' }}</a>
+<nav class="group-breadcrumb" aria-label="群组位置">
+  <a href="{{ '/admin/groups' if current_user.is_admin else '/user' }}">{{ '全部群组' if current_user.is_admin else '我的群组' }}</a>
+  <span aria-hidden="true">/</span>
+  <a href="#group-overview" data-group-section-switch="group-overview">{{ group_display_name|default('群 ' ~ group_id) }}</a>
+  <a href="#group-feature-overview" data-group-section-switch="group-feature-overview">功能总览</a>
+</nav>
 <div class="group-workspace" data-group-workspace>
 <section class="group-section-panel group-overview-panel" id="group-overview" data-group-section-panel="group-overview">
 <section class="group-hero">
@@ -163,23 +157,21 @@
       <span class="pill {{ 'active' if auth.active else 'expired' }}">{{ '授权有效' if auth.active else ('授权待验证' if auth.state == 'unverified' else '授权过期') }}</span>
       <span>{{ auth.expire_text }}</span>
       <span>·</span>
-      <span>{{ '✅️ 机器人已开机' if powered_on else '❌️ 机器人已关机' }}</span>
+      <span>{{ '机器人已开机' if powered_on else '机器人已关机' }}</span>
       <span>·</span>
       <span>{{ sync.display_text|default(sync.text) }}</span>
     </div>
   </div>
   <div class="row-actions">
-  <a class="button {{ 'danger' if powered_on else 'primary' }}" href="#member-management" data-group-section-switch="member-management">{{ '❌️ 关机与成员操作' if powered_on else '✅️ 开机与成员操作' }}</a>
-  <form method="post" action="{{ group_prefix }}/{{ group_id }}/delete" data-confirm="确定删除这个网页群组登记吗？这只会移除网页账号绑定，不会删除 Windows 授权和本地群配置。">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button class="button danger" type="submit">{{ '删除网页群组' if current_user.is_admin else '移除本群登记' }}</button>
-  </form>
+    <a class="button primary" href="#group-feature-overview" data-group-section-switch="group-feature-overview">功能总览</a>
+    <a class="button secondary" href="#member-management" data-group-section-switch="member-management">{{ '关机与成员操作' if powered_on else '开机与成员操作' }}</a>
   </div>
 </section>
 
 <nav class="group-task-links" aria-label="当前群常用功能">
-  {{ group_link('group-feature-overview', '功能总览') }}
   {% for target, label in group_records %}{{ group_link(target, label) }}{% endfor %}
+  {{ group_link('feature-rcon', 'RCON 通联') }}
+  {{ group_link('feature-stats', '签到管理') }}
 </nav>
 
 <section class="sync-flow panel" aria-labelledby="sync-flow-title"
@@ -233,12 +225,13 @@
 </section>
 
 {% if global_defaults|default([]) %}
-<section class="panel management-panel" id="global-defaults">
-  <div class="section-heading"><div><h2>全局群管默认配置</h2></div>{% if current_user.is_admin %}<a class="button ghost small" href="/admin/global">打开全局配置</a>{% endif %}</div>
+<details class="settings-fold" id="global-defaults">
+  <summary>全局群管默认配置</summary>
+  {% if current_user.is_admin %}<a class="button ghost small" href="/admin/global">打开全局配置</a>{% endif %}
   <div class="summary-grid">
     {% for item in global_defaults %}<div><strong>{{ '已开启' if item.enabled else '已关闭' }}</strong><span>{{ item.label }}</span></div>{% endfor %}
   </div>
-</section>
+</details>
 {% endif %}
 
 {% if sync.pending and sync.status == 'error' %}
@@ -268,6 +261,13 @@
 {% if console_enabled and not can_view_console %}
 <div class="license-warning neutral"><strong>消息收发记录未授权</strong><span>请联系管理员为当前网页账号开启“查看 CMD 日志”权限。</span></div>
 {% endif %}
+<div class="group-registration">
+  <span>网页群组登记 · {{ group_id }}</span>
+  <form method="post" action="{{ group_prefix }}/{{ group_id }}/delete" data-confirm="确定删除这个网页群组登记吗？这只会移除网页账号绑定，不会删除 Windows 授权和本地群配置。">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="button danger" type="submit">{{ '删除网页群组' if current_user.is_admin else '移除本群登记' }}</button>
+  </form>
+</div>
 </section>
 
 <section class="group-section-panel group-feature-overview-panel" id="group-feature-overview" data-group-section-panel="group-feature-overview" aria-labelledby="group-feature-overview-title">
@@ -277,40 +277,39 @@
     {% set feature_counts.total = feature_counts.total + 1 %}
     {% if item['values'].get('enabled', false) %}{% set feature_counts.enabled = feature_counts.enabled + 1 %}{% endif %}
   {% endfor %}
-  <div class="section-heading">
-    <div><h2 id="group-feature-overview-title">群功能总览</h2></div>
-    <span class="pill active">{{ feature_counts.enabled }} / {{ feature_counts.total }} 项已开启</span>
+  <div class="section-heading directory-heading">
+    <div>
+      <h2 id="group-feature-overview-title">群功能总览</h2>
+      <p>{{ feature_counts.total }} 个功能模块中已开启 {{ feature_counts.enabled }} 个</p>
+    </div>
+    <input type="search" data-feature-search aria-label="搜索群功能" placeholder="搜索功能、设置或指令" autocomplete="off">
   </div>
-  <nav class="group-task-links" aria-label="群记录与工具">
-    {% for target, label in group_records %}{{ group_link(target, label) }}{% endfor %}
-    {% if can_view_console %}{{ group_link('console-log', '群消息收发') }}{% endif %}
-    {% if clone_sources %}{{ group_link('clone-config', '复制配置') }}{% endif %}
-  </nav>
-  <div class="feature-summary-categories">
-    {% for category_label, category_keys in feature_categories %}
-    {% set entries = features|selectattr('spec.key', 'in', category_keys)|list %}
-    {% if entries %}
-    <details class="feature-summary-category"{% if loop.first %} open{% endif %}>
-      <summary><strong>{{ category_label }}</strong><span>{{ entries|length }} 项</span></summary>
-      <div class="feature-summary-grid">
-        {% for key in category_keys %}
-        {% for item in entries if item.spec.key == key %}
-        <a class="feature-summary-item {{ 'is-enabled' if item['values'].get('enabled', false) else 'is-disabled' }}" href="#feature-{{ item.spec.key }}" data-group-section-switch="feature-{{ item.spec.key }}">
-          <span title="{{ item.spec.description }}"><strong>{{ feature_labels.get(item.spec.key, item.spec.label) }}</strong></span>
-          <b>{{ '已开启' if item['values'].get('enabled', false) else '未开启' }}</b>
-        </a>
-        {% endfor %}
-        {% endfor %}
-      </div>
-    </details>
-    {% endif %}
+  <div class="group-directory" data-feature-directory>
+    {% for category, symbol, entries in directory %}
+    <section class="directory-section">
+      <h3>{{ icon(symbol) }}{{ category }}</h3>
+      {% for target, label, item in entries %}
+      <a href="#{{ target }}" data-group-section-switch="{{ target }}" class="directory-link"
+         {% if item %}title="{{ item.spec.description }}" data-keywords="{{ item.spec.label }} {{ item.spec.fields|map(attribute='label')|join(' ') }} {{ item.spec.fields|map(attribute='help')|join(' ') }}"{% endif %}>
+        <span>{{ label }}</span>
+        {% if item %}
+        {% set enabled = item['values'].get('enabled', false) %}
+        <small class="directory-state{% if enabled %} is-enabled{% endif %}">{{ '已开启' if enabled else '未开启' }}</small>
+        {% else %}<span class="directory-arrow" aria-hidden="true">›</span>{% endif %}
+      </a>
+      {% endfor %}
+    </section>
     {% endfor %}
   </div>
+  <div class="empty-state" role="status" data-feature-empty hidden>没有匹配的功能，请换个关键词。</div>
+</section>
 </section>
 
-<section class="panel group-command-summary" aria-labelledby="group-command-summary-title">
-  <details class="settings-fold">
-    <summary id="group-command-summary-title">本群实际指令</summary>
+<section class="panel group-command-summary group-section-panel" id="group-commands" data-group-section-panel="group-commands" aria-labelledby="group-command-summary-title">
+  <div class="section-heading">
+    <h2 id="group-command-summary-title">本群实际指令</h2>
+    {{ group_link('command-editor', '编辑指令名称') }}
+  </div>
   {% if group_command_groups %}
   <div class="command-group-grid">
     {% for command_group in group_command_groups %}
@@ -325,12 +324,13 @@
     {% endfor %}
   </div>
   {% else %}<div class="empty-state">当前群还没有可显示的分群指令。</div>{% endif %}
-  </details>
 </section>
 
-<section class="panel command-editor-panel" id="command-editor" aria-labelledby="command-editor-title">
-  <details class="settings-fold">
-    <summary id="command-editor-title">编辑指令名称</summary>
+<section class="panel command-editor-panel group-section-panel" id="command-editor" data-group-section-panel="command-editor" aria-labelledby="command-editor-title">
+  <div class="section-heading">
+    <h2 id="command-editor-title">编辑指令名称</h2>
+    {{ group_link('group-commands', '本群实际指令') }}
+  </div>
   {% for editor in command_editors|default([], true) %}
   <section class="command-editor-group" id="command-editor-{{ editor.feature_key }}">
     <div class="section-heading compact-heading"><div><h3>{{ editor.title }}</h3></div></div>
@@ -393,8 +393,6 @@
   {% else %}
   <div class="empty-state">当前没有可编辑的指令名称。</div>
   {% endfor %}
-  </details>
-</section>
 </section>
 
 {% if clone_sources %}
@@ -642,17 +640,17 @@
   {% elif field.kind in ['text', 'list'] %}
   <label>{{ field.label }}<textarea name="{{ field.key }}" rows="{{ 4 if field.kind == 'list' else 3 }}" maxlength="{{ field.max_length }}">{{ display_value(field, value) }}</textarea>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
   {% elif field.kind == 'secret' %}
-  <label>{{ field.label }}<input type="password" name="{{ field.key }}" value="" maxlength="{{ field.max_length }}" autocomplete="new-password" placeholder="{{ '已保存，留空保留' if item['values'].get('api_key_configured') else ('填写本服密钥' if item.spec.key == 'rcon' else '本地服务可留空') }}"></label>
+  <label>{{ field.label }}<input type="password" name="{{ field.key }}" value="" maxlength="{{ field.max_length }}" autocomplete="new-password" placeholder="{{ '已保存，留空保留' if item['values'].get('api_key_configured') else '本地服务可留空' }}"></label>
   {% elif field.kind == 'int' %}
   <label{% if field.key == 'max_attempts' and item.spec.key == 'audit' %} data-math-setting{% endif %}>{{ field.label }}<input type="number" name="{{ field.key }}" value="{{ value }}" min="{{ field.minimum }}" max="{{ field.maximum }}" required>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
   {% else %}
-  <label>{{ field.label }}<input name="{{ field.key }}"{% if field.key == 'rcon_port' %} inputmode="numeric" placeholder="1–65535"{% elif field.key == 'rcon_ip' %} placeholder="IPv4"{% endif %} value="{{ value }}" maxlength="{{ field.max_length }}" {% if field.default %}required{% endif %}>{% if field.help %}<small>{{ field.help }}</small>{% endif %}{% if item.spec.key == 'group_config' and field.key == 'member_name_prefix' %}<button type="button" class="button ghost small" data-clear-member-prefix>清除前缀并恢复个人名称</button>{% endif %}</label>
+  <label>{{ field.label }}<input name="{{ field.key }}" value="{{ value }}" maxlength="{{ field.max_length }}" {% if field.default %}required{% endif %}>{% if field.help %}<small>{{ field.help }}</small>{% endif %}{% if item.spec.key == 'group_config' and field.key == 'member_name_prefix' %}<button type="button" class="button ghost small" data-clear-member-prefix>清除前缀并恢复个人名称</button>{% endif %}</label>
   {% endif %}
 {%- endmacro %}
 
 {% include '_group_ai_reply.html' %}
 {% for item in features if item.spec.key not in managed_feature_keys and item.spec.key not in ('entertainment', 'ai_reply') %}
-    <article class="feature-card group-section-panel" id="feature-{{ item.spec.key }}" data-group-section-panel="feature-{{ item.spec.key }}">
+    <article class="feature-card group-section-panel group-settings-panel" id="feature-{{ item.spec.key }}" data-group-section-panel="feature-{{ item.spec.key }}">
       <div class="feature-title">
         <div><h3>{{ feature_labels.get(item.spec.key, item.spec.label) }}</h3><p>{{ item.spec.description }}</p></div>
         {# ``item`` is a dict. Use bracket access because ``values`` is also
@@ -687,19 +685,15 @@
         <fieldset {% if not can_edit %}disabled{% endif %}>
         {% set groups = setting_groups.get(item.spec.key, []) %}
         {% set folded_keys = groups|map(attribute=1)|sum(start=()) %}
+        {% if item.spec.key == 'rcon' %}{% set folded_keys = folded_keys + rcon_endpoint_fields %}{% endif %}
         {% for field in item.spec.fields if field.key not in folded_keys and field.key != 'signin_profiles' %}
           {% if item.spec.key == 'bunker_calculator' and field.key == 'api_type' %}<details class="bunker-image-settings"><summary>识图接口设置</summary>{% endif %}
           {{ setting_field(item, field) }}
         {% endfor %}
         {% if item.spec.key == 'bunker_calculator' %}</details>{% endif %}
-        {% if item.spec.key == 'rcon' %}
-        <div class="rcon-test-row">
-          <button type="button" class="button secondary" data-rcon-test>测试通联</button>
-          <output aria-live="polite" data-rcon-result>更换 IP、端口或协议后请重新填写密钥。</output>
-        </div>
-        {% endif %}
+        {% if item.spec.key == 'rcon' %}{% include '_group_rcon.html' %}{% endif %}
         {% for heading, keys in groups %}
-        <details class="settings-fold">
+        <details class="settings-fold"{% if item.spec.key == 'stats' and 'bind_command' in keys %} id="steam-binding"{% endif %}>
           <summary>{{ heading }}</summary>
           <div class="settings-options">
             {% if item.spec.key == 'rcon' %}

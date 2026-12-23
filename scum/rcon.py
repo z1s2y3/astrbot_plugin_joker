@@ -27,13 +27,22 @@ def endpoint(address):
 
 
 class Channel:
-    def __init__(self, settings):
+    def __init__(self, settings, purpose=""):
         self.settings = settings
-        protocol = "https" if settings.get("use_https") else "http"
-        ip = settings.get("rcon_ip")
-        port = settings.get("rcon_port")
+        connection = settings
+        if "connections" in settings:
+            selected = settings.get(f"{purpose}_connection") or settings.get("default_connection")
+            rows = settings.get("connections")
+            # A missing target must never redirect an operation to another server.
+            connection = next((
+                row for row in (rows if isinstance(rows, list) else [])
+                if isinstance(row, dict) and selected and row.get("id") == selected
+            ), {})
+        protocol = "https" if connection.get("use_https") else "http"
+        ip = connection.get("rcon_ip")
+        port = connection.get("rcon_port")
         self.address = f"{protocol}://{ip}:{port}"
-        self.key = settings.get("api_key", "")
+        self.key = connection.get("api_key", "")
         self.enabled = bool(settings.get("enabled") and ip and port and self.key)
 
     def allows(self, feature):

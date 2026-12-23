@@ -178,32 +178,4 @@
       window.clearTimeout(timer); delete form.dataset.saving; resetBusy(form);
     }
   });
-  document.querySelectorAll("[data-rcon-test]").forEach((button) => {
-    const form = button.form;
-    const output = form.querySelector("[data-rcon-result]");
-    let revision = 0;
-    form.addEventListener("input", () => {
-      revision++;
-      output.textContent = "设置已更改，请重新测试。";
-    });
-    button.addEventListener("click", async () => {
-      const current = revision;
-      const body = new FormData(form);
-      body.set("test_connection", "1");
-      button.disabled = true;
-      output.textContent = "正在读取游戏时间…";
-      try {
-        const response = await fetch(form.action, {
-          method: "POST", body, credentials: "same-origin", redirect: "error",
-          headers: { Accept: "application/json" }, signal: AbortSignal.timeout(20000)
-        });
-        const data = await response.json();
-        if (revision === current) output.textContent = data.detail || "测试失败，请重新登录后重试。";
-      } catch {
-        if (revision === current) output.textContent = "测试未完成，请检查网络和登录状态。";
-      } finally {
-        button.disabled = false;
-      }
-    });
-  });
 })();

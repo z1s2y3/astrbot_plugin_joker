@@ -17,7 +17,7 @@ try:
 except ImportError:
     from feature_catalog import migrate_rcon_admission, retire_game_gateway, retire_server_config
 
-from .feature_schema import FEATURE_BY_KEY
+from .feature_schema import FEATURE_BY_KEY, RCON_PROFILE_FIELDS
 try:
     from ..qqadmin.member_identity import normalize_member_rules, rules_as_json_lines
 except ImportError:  # pragma: no cover - standalone web test loader
@@ -169,7 +169,8 @@ PORTAL_COMMAND_FIELDS: dict[str, frozenset[str]] = {
         "allow_group_steam_binding", "recall_group_steam_binding_message",
         "group_steam_binding_recall_seconds",
     }),
-    "rcon": frozenset(field.key for field in FEATURE_BY_KEY["rcon"].fields) | {"api_key_ciphertext", "api_key_configured"},
+    "rcon": frozenset(field.key for field in FEATURE_BY_KEY["rcon"].fields)
+    | RCON_PROFILE_FIELDS | {"api_key_ciphertext", "api_key_configured"},
     "scum": frozenset(
         {
             "keyword_command",

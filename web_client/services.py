@@ -24,6 +24,8 @@ from sqlalchemy.orm import Session
 
 from .feature_schema import (
     FEATURE_BY_KEY,
+    RCON_ENDPOINT_FIELDS,
+    RCON_PROFILE_FIELDS,
     SCUM_COMMAND_ALIASES,
     SCUM_COMMAND_ALIAS_GROUPS,
     SCUM_COMMAND_DEFAULTS,
@@ -50,6 +52,7 @@ from .settings import Settings
 from .sync_projection import project_group_config
 from .execution_control import get_execution_client_last_seen, get_execution_client_liveness_map
 from .ai_secrets import redact_ai_settings, store_ai_settings
+from .rcon_settings import rcon_for_view, store_rcon_settings
 
 
 logger = logging.getLogger(__name__)
@@ -1782,6 +1785,8 @@ def get_feature_values(
     }
     if feature_key in {"ai_reply", "bunker_calculator", "rcon"}:
         displayed["api_key_configured"] = bool(stored.get("api_key_ciphertext") or stored.get("api_key"))
+    if feature_key == "rcon":
+        displayed.update(rcon_for_view(stored))
     if feature_key == "gift_stock":
         displayed["stock_count"] = stored.get("stock_count", 0)
         displayed["card_input"] = ""
@@ -1986,7 +1991,7 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
                 {
                     "command": command,
                     "usage": usage,
-                    "audience": permission_label(audience, default_permission),
+                    "audience": "机器人主人" if audience == "bot_owner" else permission_label(audience, default_permission),
                     "enabled": bool(is_enabled),
                 }
             )
@@ -2038,6 +2043,17 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
         ("/群统计", "直接发送", enabled("stats"), "member"),
         ("/邀请统计 /我的邀请 /查看邀请排行 /查看邀请记录", "可选 QQ号", enabled("stats"), "member"),
     ], configured_permission("stats", "member"))
+
+    rcon = detail("rcon")
+    add_group("SCUM · RCON", [
+        ("/游戏时间", "直接发送", enabled("rcon") and rcon.get("clock") is True),
+        ("/地堡刷新", "直接发送", enabled("rcon") and rcon.get("bunkers") is True),
+        ("/我的余额", "绑定 SteamID 后发送", enabled("rcon") and rcon.get("balance") is True),
+        ("/兑换礼品卡", "私聊发送 群号 卡密", enabled("rcon") and rcon.get("redeem") is True),
+        ("/熊币奖惩", "QQ号 +100 或 -100", enabled("rcon") and rcon.get("adjust") is True, "bot_owner"),
+        ("/建家授权", "QQ号 分钟", enabled("rcon") and rcon.get("build") is True, "bot_owner"),
+        ("/RCON查单", "QQ号 流水号", enabled("rcon"), "bot_owner"),
+    ])
 
     add_group("群成员资料", [
         ("/群资料状态 /群名片状态 /群称号状态", "直接发送", enabled("group_config"), "admin"),
@@ -2935,6 +2951,9 @@ def apply_feature_values(
     if feature_key not in FEATURE_BY_KEY:
         raise PortalError("未知功能模块")
     allowed = {field.key for field in FEATURE_BY_KEY[feature_key].fields}
+    if feature_key == "rcon" and "connections" in values:
+        allowed.difference_update(RCON_ENDPOINT_FIELDS)
+        allowed.update(RCON_PROFILE_FIELDS)
     if feature_key == "stats" and "signin_profiles" not in values:
         allowed.discard("signin_profiles")
     if set(values) != allowed:
@@ -3083,12 +3102,13 @@ def apply_feature_values(
             from .ai_secrets import store_stock
             next_values = store_stock(next_values, module_config, encrypt=remote_data_mode())
             module_config = {}
-        if feature_key in {"ai_reply", "bunker_calculator", "rcon"}:
+        if feature_key == "rcon":
+            next_values = store_rcon_settings(next_values, module_config, encrypt=remote_data_mode())
+            for key in ("api_key", "api_key_ciphertext", "clear_api_key"):
+                module_config.pop(key, None)
+        if feature_key in {"ai_reply", "bunker_calculator"}:
             next_values = store_ai_settings(next_values, module_config, encrypt=remote_data_mode())
-            if feature_key == "rcon" and next_values.get("enabled"):
-                if not all(next_values.get(key) for key in ("rcon_ip", "rcon_port", "api_key_configured")):
-                    raise PortalError("启用通联需要 IP、端口和 API Key。更换地址或协议后请重新填写密钥。")
-            if feature_key != "rcon" and next_values.get("enabled") and (feature_key == "ai_reply" or next_values.get("image_enabled", True)):
+            if next_values.get("enabled") and (feature_key == "ai_reply" or next_values.get("image_enabled", True)):
                 try:
                     from ai_connections import resolve_connection
                 except ImportError:
@@ -3129,7 +3149,7 @@ def apply_feature_values(
             channel = features.get("rcon")
             if values.get("approval_mode") == "steamid" and values.get("enabled"):
                 if not isinstance(channel, dict) or not channel.get("enabled"):
-                    raise PortalError("请先在「SCUM → RCON 通联」启用本群服务器连接。")
+                    raise PortalError("请先在「SCUM 服务器 → RCON 通联」启用本群服务器连接。")
             if isinstance(channel, dict):
                 channel.pop("admission", None)
         features[feature_key] = module_config

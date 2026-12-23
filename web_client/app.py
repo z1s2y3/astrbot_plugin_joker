@@ -69,7 +69,9 @@ from .execution_control import (
     record_execution_client,
     save_execution_control,
 )
-from .feature_schema import FEATURE_BY_KEY, display_value, parse_field_value
+from .feature_schema import FEATURE_BY_KEY, RCON_ENDPOINT_FIELDS, RCON_ROUTES, display_value, parse_field_value
+from .rcon_settings import parse_rcon_form, rcon_probe
+from .group_navigation import FEATURE_LABELS, group_navigation
 from .global_config import (
     GENERAL_FIELDS,
     get_general_values,
@@ -982,7 +984,7 @@ def _static_asset_version() -> str:
 
     digest = hashlib.sha256()
     for asset_name in (
-        "app.css", "app.js", "ai-settings.js", "bunker-calculator.js", "ai-sources.js", "form-validation.js", "workspace.css", "workspace.js", "workspace-icons.svg",
+        "app.css", "app.js", "ai-settings.js", "bunker-calculator.js", "ai-sources.js", "form-validation.js", "rcon-settings.js", "workspace.css", "workspace.js", "workspace-icons.svg",
     ):
         asset_path = BASE_DIR / "static" / asset_name
         digest.update(asset_name.encode("ascii"))
@@ -997,6 +999,10 @@ def _static_asset_version() -> str:
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.globals["display_value"] = display_value
+templates.env.globals["rcon_endpoint_fields"] = RCON_ENDPOINT_FIELDS
+templates.env.globals["rcon_routes"] = RCON_ROUTES
+templates.env.globals["group_navigation"] = group_navigation
+templates.env.globals["feature_labels"] = FEATURE_LABELS
 try:
     from ai_connections import resolve_connection
     from ai_knowledge import SCUM_REFERENCES, custom_references
@@ -6294,7 +6300,9 @@ def create_app() -> FastAPI:
                 "video": {"video_enabled", "video_command"},
             }
             partial_entertainment = feature_key == "entertainment" and section in entertainment_groups
-            if partial_entertainment:
+            if feature_key == "rcon" and "rcon_editor" in form:
+                values = parse_rcon_form(form)
+            elif partial_entertainment:
                 current = get_feature_values(group_id, feature_key, db=db)
                 submitted = entertainment_groups[section]
                 values = {}
@@ -6375,7 +6383,6 @@ def create_app() -> FastAPI:
                     values["model"] = validate_model_name(values.get("model"), values.get("api_type", "ollama"))
                 validation_field = ""
             if feature_key == "rcon" and form.get("test_connection") == "1":
-                from .ai_secrets import store_ai_settings
                 from .sync_projection import project_group_config
                 try:
                     from scum.rcon import Channel, RconError
@@ -6384,7 +6391,7 @@ def create_app() -> FastAPI:
                 config = (remote_store.get_config(db, group_id) if remote_data_mode()
                           else group_config_module().get_group_config(group_id))
                 previous = project_group_config(config)["features"].get("rcon", {})
-                probe = store_ai_settings(values, previous, encrypt=False)
+                probe = rcon_probe(values, previous)
                 if not all(probe.get(key) for key in ("rcon_ip", "rcon_port", "api_key")):
                     raise PortalError("请填写服务器 IP、端口和 API Key。地址或协议变更后需重新填写密钥。")
                 probe["enabled"] = True

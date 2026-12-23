@@ -25,20 +25,18 @@
       {{ nav('/user', '我的群组', 'users') }}
       <details class="workspace-global-nav"><summary>账号导航</summary>
       {% endif %}
-      <nav class="sidebar-nav" aria-label="主要导航">
-        {{ nav('/user', '我的群组', 'users', request.url.path in ['/user', '/user/dashboard'], 'groups') }}
-      </nav>
-      <section class="sidebar-section dashboard-anchor-nav" aria-label="控制台快捷入口">
-        <div class="sidebar-label">控制台</div>
-        <nav class="sidebar-nav" aria-label="控制台快捷入口">
+      <section class="sidebar-section dashboard-anchor-nav">
+        <div class="sidebar-label">群组与授权</div>
+        <nav class="sidebar-nav" aria-label="群组与授权">
+        {% if group_id is not defined %}{{ nav('/user', '我的群组', 'users', request.url.path in ['/user', '/user/dashboard'], 'groups') }}{% endif %}
         {{ nav('/user#sync-summary', '同步状态', 'refresh-cw', false, 'sync-summary') }}
         {{ nav('/user#license-claim', '登记卡密', 'key-round', false, 'license-claim') }}
-        {{ nav('/user#account-security', '账号安全', 'shield-check', false, 'account-security') }}
         </nav>
       </section>
-      <section class="sidebar-section dashboard-account-nav" aria-label="账号与连接">
-        <div class="sidebar-label">账号与连接</div>
-        <nav class="sidebar-nav" aria-label="账号与连接">
+      <section class="sidebar-section dashboard-account-nav">
+        <div class="sidebar-label">账号与偏好</div>
+        <nav class="sidebar-nav" aria-label="账号与偏好">
+        {{ nav('/user#account-security', '账号安全', 'shield-check', false, 'account-security') }}
         {{ nav('/user/appearance', '外观', 'palette', request.url.path == '/user/appearance') }}
         {{ nav('/user/feedback', '用户反馈', 'message-square', request.url.path == '/user/feedback' or request.url.path.startswith('/user/feedback/')) }}
         </nav>

@@ -1,0 +1,63 @@
+{% set rcon = item['values'] %}
+<script defer src="/static/rcon-settings.js?v={{ static_asset_version }}"></script>
+{% set connections = rcon.get('connections', []) %}
+{% macro connection_card(row, expanded=false) %}
+<details class="settings-fold rcon-connection" data-rcon-connection{% if expanded %} open{% endif %}>
+  <summary>
+    <span data-connection-title>{{ row.name or '新连接' }}</span>
+    <small data-connection-address></small>
+    <span class="pill active" data-connection-default hidden>默认</span>
+  </summary>
+  <div class="rcon-fields">
+    <input type="hidden" name="connection_id" value="{{ row.id }}">
+    <label>连接名称
+      <input name="connection.{{ row.id }}.name" data-connection-name value="{{ row.name }}" maxlength="40" required placeholder="例如 生存服">
+    </label>
+    <label>服务器 IP
+      <input name="connection.{{ row.id }}.rcon_ip" data-connection-ip value="{{ row.rcon_ip }}" maxlength="15" inputmode="decimal" placeholder="公网 IPv4">
+    </label>
+    <label>RCON 端口
+      <input name="connection.{{ row.id }}.rcon_port" data-connection-port value="{{ row.rcon_port }}" maxlength="5" inputmode="numeric" placeholder="1–65535">
+    </label>
+    <label class="rcon-secret">API Key
+      <input name="connection.{{ row.id }}.api_key" type="password" autocomplete="new-password" maxlength="2048" placeholder="{{ '已保存，留空保留' if row.api_key_configured else '填写本服密钥' }}">
+    </label>
+    <label class="switch-row">使用 HTTPS<input type="checkbox" name="connection.{{ row.id }}.use_https" data-connection-https{% if row.use_https %} checked{% endif %}></label>
+    <label class="switch-row">清除已保存的密钥<input type="checkbox" name="connection.{{ row.id }}.clear_api_key"></label>
+    <div class="rcon-test-row">
+      <button type="button" class="button secondary small" data-rcon-test>测试通联</button>
+      <output aria-live="polite" data-rcon-result></output>
+      <button type="button" class="button ghost small" data-rcon-remove>移除连接</button>
+    </div>
+  </div>
+</details>
+{% endmacro %}
+
+<section class="rcon-editor" data-rcon-editor aria-label="RCON 连接管理">
+  <input type="hidden" name="rcon_editor" value="1">
+  <input type="hidden" name="connections_version" value="{{ rcon.get('connections_version', '') }}">
+  <div class="rcon-heading">
+    <h4>服务器连接 <span data-rcon-count>{{ connections|length }}</span></h4>
+    <button type="button" class="button secondary small" data-rcon-add>＋ 添加连接</button>
+  </div>
+  <small>端口取自服务器启动日志。更换 IP、端口或协议后，请重新填写该连接的密钥。</small>
+  <div class="rcon-list" data-rcon-list>
+    {% for row in connections %}{{ connection_card(row, connections|length == 1) }}{% endfor %}
+  </div>
+  <template data-rcon-template>{{ connection_card({'id': 'new', 'name': ''}, true) }}</template>
+  <div class="rcon-routing" data-rcon-routing{% if connections|length < 2 %} hidden{% endif %}>
+    <label>默认连接
+      <select name="default_connection" data-rcon-target{% if connections %} required{% endif %}>
+        {% for row in connections %}<option value="{{ row.id }}"{% if rcon.default_connection == row.id %} selected{% endif %}>{{ row.name }}</option>{% endfor %}
+      </select>
+    </label>
+    {% for key, label in rcon_routes.items() %}
+    <label>{{ label }}
+      <select name="{{ key }}" data-rcon-target>
+        <option value="">使用默认连接</option>
+        {% for row in connections %}<option value="{{ row.id }}"{% if rcon.get(key) == row.id %} selected{% endif %}>{{ row.name }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endfor %}
+  </div>
+</section>
