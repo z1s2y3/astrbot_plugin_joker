@@ -133,7 +133,7 @@ _STEAM_BIND_COMMAND = re.compile(
     r"/?\s*绑定\s*steam(?:\s*id)?(?=$|[\s:：0-9])[\s:：]*(.*)",
     re.IGNORECASE | re.DOTALL,
 )
-from .scum.rcon import Channel, RconError
+from .scum.rcon import Channel, RconError, match_rcon_command
 from .scum import (
     lookup_user_list_steam_id,
     resolve_group_database_path,
@@ -304,7 +304,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.520")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.521")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3523,7 +3523,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.520")
+        logger.debug("Joker 插件初始化完成，版本 1.11.521")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -12429,6 +12429,8 @@ class MyPlugin(Star):
         group_id = self._get_group_id_from_event(event)
         if not group_id:
             return
+        if match_rcon_command(self._get_event_message_text(event)) == "redeem":
+            return
         self._remember_group_bot(str(group_id), event)
 
         # The group feature is the source of truth for message storage.  Do
@@ -18668,7 +18670,6 @@ class MyPlugin(Star):
         audience: str = "member",
     ) -> str:
         """Render the first-level group-management feature names only."""
-        _ = sections, audience
         feature_names = (
             "入群审核",
             "入群欢迎",
@@ -18687,6 +18688,8 @@ class MyPlugin(Star):
             "群设置",
             "黑名单记录",
         )
+        if any(category == "SCUM查询" for category, _ in sections or []):
+            feature_names += ("SCUM查询",)
         return "\n".join([str(category_command), "────────────", *feature_names])
 
     @staticmethod
@@ -18977,6 +18980,25 @@ class MyPlugin(Star):
             ("娱乐", [("互动", entertainment_commands)]),
         ]
 
+        if group_id:
+            world = self._rcon(group_id, "world")
+            economy = self._rcon(group_id, "economy")
+            game_commands = [
+                usage
+                for enabled, usage in (
+                    (
+                        economy.allows("balance"),
+                        "/我的余额、/查询熊币（熊币、金币、碎片）",
+                    ),
+                    (world.allows("clock"), "/游戏时间"),
+                    (world.allows("bunkers"), "/地堡刷新"),
+                    (economy.allows("redeem"), "/兑换礼品卡 群号 卡密（仅私聊）"),
+                )
+                if enabled
+            ]
+            if game_commands:
+                sections.append(("SCUM查询", [("RCON 通联", game_commands)]))
+
         help_settings = self._get_group_help_settings(group_id)
         help_command = str(help_settings.get("command", "群管功能"))
         help_permission = help_settings.get("permission", "member")
@@ -19037,6 +19059,7 @@ class MyPlugin(Star):
     def _group_help_category_aliases() -> dict[str, str]:
         return {
             "scum": "SCUM查询",
+            "rcon": "SCUM查询",
             "scum查询": "SCUM查询",
             "查询": "SCUM查询",
             "管理": "群管理",
@@ -19729,57 +19752,119 @@ class MyPlugin(Star):
         player = {key: row.get(key) for key in ("steam_id", "user_name", "nick_name")}
         return {"success": True, "code": "ok", "player": player, "message": "验证成功"}
 
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=11950)
     async def rcon_commands(self, event: AstrMessageEvent):
-        parts = self._get_event_message_text(event).strip().split()
-        if not parts or parts[0] not in {"/游戏时间", "/地堡刷新", "/我的余额", "/熊币奖惩", "/建家授权", "/RCON查单"}:
+        message = self._get_event_message_text(event)
+        command = match_rcon_command(message)
+        if not command:
             return
         group = self._get_group_id_from_event(event)
-        if not group or self._get_scum_group_access_error(event):
-            return
-        purpose = "world" if parts[0] in {"/游戏时间", "/地堡刷新"} else "economy"
-        channel = self._rcon(group, purpose)
-        permission = {
-            "/游戏时间": "clock", "/地堡刷新": "bunkers", "/我的余额": "balance",
-            "/熊币奖惩": "adjust", "/建家授权": "build",
-        }.get(parts[0])
-        if not channel.enabled or (permission and not channel.allows(permission)):
-            return
-        event.stop_event()
-        if not self._claim_group_event_action(event, "rcon", " ".join(parts)):
-            return
-        command = parts[0]
         user = self._get_sender_id_from_event(event)
+        if (
+            not group
+            or not user
+            or user == self._get_event_self_id(event)
+            or not self._portal_execution_client_allowed()
+            or not self._event_allows_primary_group_bot(event, group)
+            or not self._check_group_authorized(event)
+            or not self._is_group_powered_on(event)
+        ):
+            return
+        # Separate rapid read requests by message ID. Keep the content lease
+        # for grants that can arrive through multiple QQ accounts.
+        read_only = command in {"clock", "bunkers", "balance", "receipt"}
+        claim = command if command == "redeem" else message
+        if read_only and self._get_event_message_id(event) not in (None, "", 0, "0"):
+            claim = ""
+        if not self._claim_group_event_action(event, "rcon", claim):
+            event.stop_event()
+            return
         try:
-            if command in {"/游戏时间", "/地堡刷新"}:
-                reply = await channel.world(command)
-            elif command == "/我的余额":
-                binding = get_steam_binding(group, user_id=user) or {}
-                if not binding.get("steam_id"):
-                    raise RconError(f"请私聊发送 /绑定SteamID {group} 17位SteamID")
-                row = await channel.player(binding["steam_id"])
-                reply = f"{row.get('user_name', '')} · 熊币 {row['amount']} · 金币 {row['coins']} · 碎片 {row.get('fragments', '未知')}"
-            elif not self._is_owner(event):
-                reply = "仅机器人主人可操作"
-            elif command == "/RCON查单":
-                if len(parts) != 3 or not re.fullmatch(r"joker-[a-f0-9]{32}", parts[2]):
-                    raise RconError("用法：/RCON查单 QQ号 流水号")
-                binding = get_steam_binding(group, user_id=parts[1]) or {}
-                reply = await channel.receipt(parts[2], binding.get("steam_id"))
-            else:
-                if len(parts) != 3 or not parts[1].isdigit() or not re.fullmatch(r"[+-]?[0-9]{1,15}", parts[2]):
-                    raise RconError("用法：/熊币奖惩 QQ号 +100 或 -100，/建家授权 QQ号 分钟")
-                binding = get_steam_binding(group, user_id=parts[1]) or {}
-                value = int(parts[2])
-                action = "建家" if command == "/建家授权" else "熊币奖惩"
-                if not value or (action == "建家" and not 1 <= value <= 525600):
-                    raise RconError("数量不能为零，建家时间为 1 至 525600 分钟")
-                reply = await channel.issue(group, binding.get("steam_id", ""), action, value, self._get_event_message_id(event))
+            reply = await self._execute_rcon_command(
+                event, group, user, command, message
+            )
         except RconError as exc:
-            reply = str(exc)
-        except (KeyError, TypeError, ValueError):
-            reply = "RCON 返回数据异常"
-        yield self._yield_plain(event, reply)
+            reply = exc.user_message()
+        except (LookupError, TypeError, ValueError, OSError, RuntimeError, ArithmeticError, AttributeError) as exc:
+            logger.warning(
+                "RCON 指令异常 group=%s command=%s error=%s",
+                group,
+                command,
+                type(exc).__name__,
+            )
+            reply = "RCON 处理失败，请联系管理员核对服务器状态。"
+        try:
+            yield self._yield_plain(event, reply)
+        finally:
+            event.stop_event()
+
+    async def _execute_rcon_command(self, event, group, user, command, message):
+        from .qqadmin.audit import get_pending_verification
+
+        if command == "redeem":
+            return f"礼品卡请私聊机器人发送 /兑换礼品卡 {group} 卡密。"
+        if get_pending_verification(group, user):
+            return "请先完成入群验证，再使用游戏指令。"
+        original = str(
+            getattr(getattr(event, "message_obj", None), "message_str", "") or ""
+        ).strip()
+        if (
+            message.startswith(("/", "／")) or original.startswith(("/", "／"))
+        ) and not self._is_slash_prefix_allowed(event):
+            return "本群已关闭斜杠前缀，请去掉 / 后重新发送。"
+        if command in {"receipt", "adjust", "build"} and not self._is_owner(event):
+            return "仅机器人主人可操作。"
+        purpose = "world" if command in {"clock", "bunkers"} else "economy"
+        channel = self._rcon(group, purpose)
+        if not channel.settings.get("enabled"):
+            return "本群尚未启用 RCON，请管理员在「SCUM 服务器 → RCON 通联」开启。"
+        if not channel.enabled:
+            return "本群 RCON 连接配置不完整，请管理员核对所选服务器、端口和密钥。"
+        if command != "receipt" and not channel.allows(command):
+            return "本群已关闭该指令，请管理员检查「SCUM 服务器 → RCON 通联」中的功能开关。"
+
+        parts = message.split()
+        if purpose == "world":
+            reply = await channel.world(
+                "/游戏时间" if command == "clock" else "/地堡刷新"
+            )
+        elif command == "balance":
+            steam = (get_steam_binding(group, user_id=user) or {}).get("steam_id")
+            if not steam:
+                return f"你尚未绑定 SteamID，请私聊机器人发送 /绑定SteamID {group} <17位SteamID64>。"
+            reply = await channel.balance(steam)
+            if (get_steam_binding(group, user_id=user) or {}).get("steam_id") != steam:
+                return "查询期间 SteamID 绑定已变更，请重新查询。"
+        else:
+            if command == "receipt":
+                if (
+                    len(parts) != 3
+                    or not parts[1].isdigit()
+                    or not re.fullmatch(r"joker-[a-f0-9]{32}", parts[2])
+                ):
+                    return "用法：/RCON查单 QQ号 流水号"
+            elif (
+                len(parts) != 3
+                or not parts[1].isdigit()
+                or not re.fullmatch(r"[+-]?[0-9]{1,15}", parts[2])
+            ):
+                return "用法：/熊币奖惩 QQ号 +100 或 -100，/建家授权 QQ号 分钟"
+            steam = (get_steam_binding(group, user_id=parts[1]) or {}).get("steam_id")
+            if not steam:
+                return "目标 QQ 尚未在本群绑定 SteamID。"
+            if command == "receipt":
+                reply = await channel.receipt(parts[2], steam)
+            else:
+                value = int(parts[2])
+                action = "建家" if command == "build" else "熊币奖惩"
+                if not value or (command == "build" and not 1 <= value <= 525600):
+                    return "数量不能为零，建家时间为 1 至 525600 分钟。"
+                return await channel.issue(
+                    group, steam, action, value, self._get_event_message_id(event)
+                )
+        if self._rcon(group, purpose).settings != channel.settings:
+            return "查询期间服务器配置已更新，请重新查询。"
+        return reply
 
     async def _redeem_rcon_card(self, event, message):
         parts = message.split(maxsplit=2)
@@ -19792,6 +19877,8 @@ class MyPlugin(Star):
         if not self._can_send_group_message(group):
             return "该群服务不可用"
         user = self._get_sender_id_from_event(event)
+        if not user:
+            return "无法确认群成员身份"
         client = self._get_event_action_client(event, group)
         try:
             member = await client.call_action(action="get_group_member_info", group_id=int(group), user_id=int(user), no_cache=True)
@@ -19806,7 +19893,7 @@ class MyPlugin(Star):
         try:
             return await channel.issue(group, binding["steam_id"], "兑换", card, self._get_event_message_id(event))
         except RconError as exc:
-            return str(exc)
+            return exc.user_message()
 
 
     @staticmethod
@@ -24966,7 +25053,7 @@ class MyPlugin(Star):
         # here so the group privacy handler remains the sole group path.
         if self._is_group_event(event):
             return
-        if message.strip() and message.split(maxsplit=1)[0] == "/兑换礼品卡":
+        if match_rcon_command(message) == "redeem":
             await self._send_plain(event, await self._redeem_rcon_card(event, message))
             event.stop_event()
             return

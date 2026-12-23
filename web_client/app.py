@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -15,11 +16,12 @@ from pathlib import Path
 from time import perf_counter, sleep
 from time import time as unix_time
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -1807,6 +1809,42 @@ def _deliver_feedback_notification(
         db.close()
 
 
+MAX_SYNC_JSON_BYTES = 10_000_000
+
+
+async def _read_sync_json(request: Request) -> Any:
+    """Enforce the same limit for chunked uploads without a Content-Length."""
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_SYNC_JSON_BYTES:
+            raise HTTPException(status_code=413, detail="请求内容过大")
+        body.extend(chunk)
+    return json.loads(body)
+
+
+def _prune_history_batch(cursor: int) -> tuple[int | None, bool]:
+    with get_session_factory().begin() as db:
+        retention = get_console_settings(db)["retention"]
+        removed = remote_store.prune_console_events(db, retention)
+        next_cursor = remote_store.prune_expired_messages(db, cursor)
+        return next_cursor, removed == remote_store.RETENTION_BATCH_SIZE
+
+
+async def _maintain_history():
+    cursor = 0
+    while True:
+        try:
+            next_cursor, more_logs = await run_in_threadpool(
+                _prune_history_batch, cursor
+            )
+            cursor = next_cursor or 0
+            delay = 1 if next_cursor is not None or more_logs else 300
+        except Exception:
+            logger.exception("清理过期聊天记录和运行日志失败")
+            delay = 300
+        await asyncio.sleep(delay)
+
+
 def create_app() -> FastAPI:
     settings = Settings.from_env()
 
@@ -1823,7 +1861,15 @@ def create_app() -> FastAPI:
             )
         finally:
             session_db.close()
-        yield
+        if settings.data_mode != "remote":
+            yield
+            return
+        maintenance = asyncio.create_task(_maintain_history())
+        try:
+            yield
+        finally:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
 
     app = FastAPI(
         title=settings.portal_name,
@@ -1835,22 +1881,17 @@ def create_app() -> FastAPI:
     app.state.session_max_age = settings.session_max_age
     # Keep one lock per group instead of one global queue. Ten unrelated groups
     # can sync in parallel, while writes for the same group remain ordered.
-    app.state.sync_group_locks = {}
+    app.state.sync_group_locks = WeakValueDictionary()
     app.state.sync_group_locks_guard = asyncio.Lock()
     app.state.sync_write_slots = asyncio.Semaphore(max(1, min(4, settings.database_pool_size // 2)))
     app.state.update_upload_lock = asyncio.Lock()
     # Runtime panels are informational and can be refreshed in short batches.
     # Do not let several Windows heartbeats rebuild every group panel at once.
     app.state.runtime_summary_last_queued = {}
-    # Old Windows clients can still use the former five-second heartbeat.
-    # Cache only an entirely idle exchange briefly so those requests do not
-    # repeat the same database projection while a newer plugin is being rolled
-    # out. Any local config/runtime/log payload bypasses this cache.
-    app.state.idle_exchange_cache = {}
-    # Repeated uploads from an unbound Windows client should not occupy a
-    # database worker for every retry. Keep this short so a newly authorized
-    # group becomes eligible quickly.
-    app.state.message_cache_rejected_until = {}
+    # Admit expensive requests before parsing JSON or opening a history cursor.
+    app.state.sync_read_slots = asyncio.Semaphore(4)
+    app.state.history_read_slots = asyncio.Semaphore(2)
+    app.state.image_read_slots = asyncio.Semaphore(4)
     app.state.dummy_password_hash = hash_password("dummy-password-for-timing-check")
     app.add_middleware(
         PortalSessionMiddleware,
@@ -1920,8 +1961,15 @@ def create_app() -> FastAPI:
             size_limit = reply_asset_service.MAX_REPLY_REQUEST_BYTES
         else:
             size_limit = (
-                10_000_000 if request.url.path.startswith("/api/sync/") else 1_000_000
+                MAX_SYNC_JSON_BYTES if request.url.path.startswith("/api/sync/") else 1_000_000
             )
+        slots = None
+        if request.method == "POST" and request.url.path.startswith("/api/sync/"):
+            slots = app.state.sync_read_slots
+        elif request.url.path.endswith("/messages"):
+            slots = app.state.history_read_slots
+        elif "/messages/media/" in request.url.path:
+            slots = app.state.image_read_slots
         if admin_redirect is not None:
             response = admin_redirect
         elif content_length > size_limit:
@@ -1939,6 +1987,20 @@ def create_app() -> FastAPI:
             else:
                 async with app.state.update_upload_lock:
                     response = await call_next(request)
+        elif slots is not None:
+            try:
+                await asyncio.wait_for(slots.acquire(), timeout=2)
+            except TimeoutError:
+                response = JSONResponse(
+                    {"detail": "服务器繁忙，请稍后重试", "code": "sync_storage_busy"},
+                    status_code=503,
+                    headers={"Retry-After": "5"},
+                )
+            else:
+                try:
+                    response = await call_next(request)
+                finally:
+                    slots.release()
         else:
             response = await call_next(request)
         location = response.headers.get("location", "")
@@ -2362,7 +2424,7 @@ def create_app() -> FastAPI:
         if pepper_mismatch is not None:
             return pepper_mismatch
         try:
-            payload = await request.json()
+            payload = await _read_sync_json(request)
         except (UnicodeDecodeError, ValueError):
             return JSONResponse(
                 {"status": "error", "code": "invalid_pull_target"},
@@ -2414,7 +2476,7 @@ def create_app() -> FastAPI:
         if pepper_mismatch is not None:
             return pepper_mismatch
         try:
-            payload = await request.json()
+            payload = await _read_sync_json(request)
         except (UnicodeDecodeError, ValueError):
             return JSONResponse({"detail": "心跳数据格式无效"}, status_code=400)
         if not isinstance(payload, dict):
@@ -2463,10 +2525,10 @@ def create_app() -> FastAPI:
         if pepper_mismatch is not None:
             return pepper_mismatch
         try:
-            payload = await request.json()
+            payload = await _read_sync_json(request)
         except (UnicodeDecodeError, ValueError):
             return JSONResponse({"detail": "同步数据格式无效"}, status_code=400)
-        # ``Request.json`` accepts any JSON value.  Reject arrays/scalars
+        # The JSON decoder accepts any JSON value.  Reject arrays/scalars
         # before accessing optional fields below so a malformed but otherwise
         # authenticated request returns a useful 400 instead of a server 500.
         if not isinstance(payload, dict):
@@ -2522,44 +2584,6 @@ def create_app() -> FastAPI:
         sync_scope_complete = payload.get("sync_scope_complete", False)
         if not isinstance(sync_scope_complete, bool):
             return JSONResponse({"detail": "同步范围状态格式无效"}, status_code=400)
-        idle_exchange_key = None
-        if (
-            config_source_complete
-            and auth_source_complete
-            and not groups
-            and not runtime_summaries
-            and not console_events
-            and not apply_failures
-        ):
-            idle_exchange_key = (
-                client_id,
-                tuple(
-                    sorted(
-                        str(group_id).strip()
-                        for group_id in known_group_ids
-                        if remote_store.GROUP_ID_RE.fullmatch(str(group_id).strip())
-                    )
-                ),
-                tuple(
-                    sorted(
-                        str(group_id).strip()
-                        for group_id in local_group_ids
-                        if remote_store.GROUP_ID_RE.fullmatch(str(group_id).strip())
-                    )
-                ),
-                authoritative_group_ids,
-                game_auth_source_complete,
-                sync_scope_complete,
-            )
-            now = unix_time()
-            cached_exchange = app.state.idle_exchange_cache.get(idle_exchange_key)
-            if (
-                isinstance(cached_exchange, tuple)
-                and len(cached_exchange) == 2
-                and float(cached_exchange[0]) > now
-                and isinstance(cached_exchange[1], dict)
-            ):
-                return deepcopy(cached_exchange[1])
         # The Windows process reports only errors that happened *after* a
         # previous exchange succeeded (local JSON write or ACK).  Keep the
         # exact-revision guard in remote_store so an old report cannot turn a
@@ -2586,19 +2610,21 @@ def create_app() -> FastAPI:
                 if remote_store.GROUP_ID_RE.fullmatch(str(group_id).strip())
             }
             now = unix_time()
+            recent = app.state.runtime_summary_last_queued
+            if len(recent) >= 5000:
+                recent = {key: at for key, at in recent.items() if now - at < 20}
+                app.state.runtime_summary_last_queued = recent
             selected = {
                 str(group_id).strip(): runtime
                 for group_id, runtime in runtime_summaries.items()
                 if str(group_id).strip() in accepted_ids
-                and now
-                - app.state.runtime_summary_last_queued.get(
-                    str(group_id).strip(), 0.0
-                )
-                >= 20.0
+                and now - recent.get(str(group_id).strip(), 0.0) >= 20.0
             }
             if selected:
                 for group_id in selected:
-                    app.state.runtime_summary_last_queued[group_id] = now
+                    if len(recent) >= 10000:
+                        recent.pop(next(iter(recent)))
+                    recent[group_id] = now
                 background_tasks.add_task(
                     _process_sync_runtime_summaries,
                     client_id,
@@ -2641,20 +2667,6 @@ def create_app() -> FastAPI:
                     client_id,
                     game_auth_rows,
                     game_auth_source_complete,
-                )
-            if idle_exchange_key is not None and isinstance(result, dict):
-                now = unix_time()
-                if len(app.state.idle_exchange_cache) > 1000:
-                    app.state.idle_exchange_cache = {
-                        key: value
-                        for key, value in app.state.idle_exchange_cache.items()
-                        if isinstance(value, tuple)
-                        and len(value) == 2
-                        and float(value[0]) > now
-                    }
-                app.state.idle_exchange_cache[idle_exchange_key] = (
-                    now + 8.0,
-                    deepcopy(result),
                 )
             return result
         except SyncQueueBusy:
@@ -2746,7 +2758,7 @@ def create_app() -> FastAPI:
         if pepper_mismatch is not None:
             return pepper_mismatch
         try:
-            payload = await request.json()
+            payload = await _read_sync_json(request)
         except (UnicodeDecodeError, ValueError):
             return JSONResponse({"detail": "同步数据格式无效"}, status_code=400)
         # See exchange above: JSON arrays and scalar values are not valid sync
@@ -2784,7 +2796,7 @@ def create_app() -> FastAPI:
         if pepper_mismatch is not None:
             return pepper_mismatch
         try:
-            payload = await request.json()
+            payload = await _read_sync_json(request)
         except (UnicodeDecodeError, ValueError):
             return JSONResponse({"detail": "成员目录格式无效"}, status_code=400)
         if not isinstance(payload, dict):
@@ -2808,23 +2820,9 @@ def create_app() -> FastAPI:
         client_id, client_id_error = _extract_sync_client_id(request, payload)
         if client_id_error is not None:
             return client_id_error
-        rejected_key = f"directory:{client_id}:{scope_type}:{group_id or scope_id}"
-        rejected_until = app.state.message_cache_rejected_until.get(rejected_key, 0.0)
-        now = unix_time()
-        if rejected_until > now:
-            return JSONResponse(
-                {
-                    "detail": "该群尚未绑定当前 Windows 执行端",
-                    "code": "group_client_not_bound",
-                    "status": "rejected",
-                    "stored_count": 0,
-                },
-                status_code=409,
-            )
         if scope_type != "private" and not await run_in_threadpool(
             _portal_group_upload_allowed, group_id
         ):
-            app.state.message_cache_rejected_until[rejected_key] = now + 30.0
             return JSONResponse(
                 {
                     "detail": "该群尚未绑定当前 Windows 执行端",
@@ -2865,7 +2863,6 @@ def create_app() -> FastAPI:
                 expected_count,
             )
         elif isinstance(result, dict) and result.get("status") == "rejected":
-            app.state.message_cache_rejected_until[rejected_key] = now + 15.0
             logger.debug(
                 "Linux 未保存 Windows 群成员数据 group=%s code=%s received=%s",
                 group_id or scope_id,
@@ -2910,7 +2907,7 @@ def create_app() -> FastAPI:
         if pepper_mismatch is not None:
             return pepper_mismatch
         try:
-            payload = await request.json()
+            payload = await _read_sync_json(request)
         except (UnicodeDecodeError, ValueError):
             return JSONResponse({"detail": "消息缓存格式无效"}, status_code=400)
         if not isinstance(payload, dict):
@@ -2941,23 +2938,9 @@ def create_app() -> FastAPI:
         client_id, client_id_error = _extract_sync_client_id(request, payload)
         if client_id_error is not None:
             return client_id_error
-        rejected_key = f"{client_id}:{scope_type}:{group_id or scope_id}"
-        rejected_until = app.state.message_cache_rejected_until.get(rejected_key, 0.0)
-        now = unix_time()
-        if rejected_until > now:
-            return JSONResponse(
-                {
-                    "detail": "该群尚未绑定当前 Windows 执行端",
-                    "code": "group_client_not_bound",
-                    "status": "rejected",
-                    "stored_count": 0,
-                },
-                status_code=409,
-            )
         if scope_type != "private" and not await run_in_threadpool(
             _portal_group_upload_allowed, group_id
         ):
-            app.state.message_cache_rejected_until[rejected_key] = now + 30.0
             return JSONResponse(
                 {
                     "detail": "该群尚未绑定当前 Windows 执行端",
@@ -2967,12 +2950,6 @@ def create_app() -> FastAPI:
                 },
                 status_code=409,
             )
-        if len(app.state.message_cache_rejected_until) > 10000:
-            app.state.message_cache_rejected_until = {
-                key: deadline
-                for key, deadline in app.state.message_cache_rejected_until.items()
-                if deadline > now
-            }
         result = await _run_serialized_sync_write(
             _process_message_cache_upload,
             client_id,
@@ -2993,8 +2970,6 @@ def create_app() -> FastAPI:
                 status_code=503,
             )
         if result.get("status") != "ok":
-            if result.get("code") == "group_client_not_bound":
-                app.state.message_cache_rejected_until[rejected_key] = now + 30.0
             return JSONResponse(
                 {"detail": "该群尚未绑定当前 Windows 执行端", **result},
                 status_code=409,
@@ -5987,6 +5962,36 @@ def create_app() -> FastAPI:
             headers={"Cache-Control": "private, no-store"},
         )
 
+    @app.get("/user/groups/{group_id}/messages/media/{event_id}/{index}")
+    @app.get("/admin/groups/{group_id}/messages/media/{event_id}/{index}")
+    def group_message_image(
+        group_id: str,
+        event_id: int,
+        index: int,
+        request: Request,
+        db: Annotated[Session, Depends(get_db)],
+    ):
+        user = _require_user(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        access = _owned_group_or_redirect(request, db, user, group_id)
+        if isinstance(access, RedirectResponse):
+            return access
+        data = remote_store.get_message_preview(db, group_id, event_id, index)
+        header, _, encoded = data.partition(",")
+        match = re.fullmatch(r"data:(image/(?:png|jpeg|webp|gif|bmp));base64", header)
+        if not match or not encoded or len(data) > 700000:
+            return Response(status_code=404)
+        try:
+            image = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return Response(status_code=404)
+        return Response(
+            image,
+            media_type=match.group(1),
+            headers={"Cache-Control": "private, no-store"},
+        )
+
     @app.get("/user/groups/{group_id}/messages")
     @app.get("/admin/groups/{group_id}/messages")
     def group_message_timeline(
@@ -6404,6 +6409,7 @@ def create_app() -> FastAPI:
                     errors = {"unauthorized": "密钥验证失败，请核对端口和 API Key",
                               "server_not_bound": "服务器尚未绑定",
                               "server_not_ready": "服务器尚未就绪",
+                              "stale_data": "服务器采样已过期，请检查服务器时钟和代理缓存",
                               "game_time_unavailable": "游戏时间暂不可用"}
                     raise PortalError(errors.get(str(exc), "通联失败，请检查服务器地址、协议及网络")) from None
                 return JSONResponse({"status": "ok", "detail": f"通联成功 · 游戏时间 {value} · 当前测试未保存设置"})

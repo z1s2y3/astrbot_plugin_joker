@@ -15,7 +15,7 @@ import time
 from threading import Lock
 
 from sqlalchemy import and_, delete, desc, false, func, or_, select
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, defer, load_only
 
 from .models import (
     GameAuthorization,
@@ -60,6 +60,8 @@ _MAX_BIGINT = 2**63 - 1
 MAX_PENDING_CHANGES_PER_EXCHANGE = 1
 MAX_RECONCILIATION_HINTS_PER_EXCHANGE = 1
 MAX_REFRESH_HINTS_PER_EXCHANGE = 16
+RETENTION_BATCH_SIZE = 500
+RUNTIME_MESSAGE_LIMIT = 100
 LOCAL_GROUP_MISSING_STATUS = "unavailable"
 LOCAL_GROUP_MISSING_ERROR = "local_group_missing"
 # The Windows process can keep an authenticated HTTP heartbeat alive while a
@@ -1124,6 +1126,55 @@ def get_runtime_json(db: Session, group_id: str) -> Any:
     )
 
 
+def _message_cutoff(days: object) -> datetime | None:
+    retention = _safe_bigint(days)
+    if not 1 <= retention <= 3650:
+        return None
+    return utcnow() - timedelta(days=retention)
+
+
+def _group_message_cutoff(snapshot: GroupConfigSnapshot) -> datetime | None:
+    config = snapshot.config_json
+    features = config.get("features") if isinstance(config, dict) else None
+    settings = features.get("message_cache") if isinstance(features, dict) else None
+    return (
+        _message_cutoff(settings.get("retention_days"))
+        if isinstance(settings, dict)
+        else None
+    )
+
+
+def _compact_message_panel(panel: dict, cutoff: datetime | None) -> None:
+    """Keep a small text preview after the full events have been persisted."""
+    records = []
+    rows = panel.get("records")
+    if not isinstance(rows, list):
+        return
+    for row in sorted(
+        (item for item in rows if isinstance(item, dict)),
+        key=lambda item: _safe_bigint(item.get("timestamp")),
+        reverse=True,
+    ):
+        if cutoff and _event_datetime(row.get("timestamp")) < cutoff:
+            continue
+        preview = dict(row)
+        items = row.get("media_items")
+        preview["media_items"] = (
+            [
+                item
+                for item in items[:8]
+                if isinstance(item, dict)
+                and str(item.get("url", "")).startswith("https://")
+            ]
+            if isinstance(items, list)
+            else []
+        )
+        records.append(preview)
+        if len(records) >= RUNTIME_MESSAGE_LIMIT:
+            break
+    panel.update(records=records, count=len(records))
+
+
 def store_runtime_summary(
     db: Session,
     client_id: object,
@@ -1165,6 +1216,7 @@ def store_runtime_summary(
         db.add(state)
 
     incoming_runtime = _safe_runtime_summary(raw_runtime)
+    cutoff = _group_message_cutoff(snapshot)
     previous_runtime = getattr(state, "runtime_json", None)
     if isinstance(previous_runtime, str):
         try:
@@ -1229,6 +1281,7 @@ def store_runtime_summary(
             persisted_message_rows if isinstance(persisted_message_rows, list) else []
         )
         if isinstance(row, dict)
+        and (not cutoff or _event_datetime(row.get("timestamp")) >= cutoff)
         and (
             backfill_pending
             or _runtime_message_key(row) not in previous_message_keys
@@ -1243,6 +1296,8 @@ def store_runtime_summary(
         )
     if isinstance(persisted_message_rows, list):
         incoming_runtime["_message_event_backfill_v1"] = True
+    if isinstance(persisted_cache, dict):
+        _compact_message_panel(persisted_cache, cutoff)
     if incoming_runtime == previous_runtime:
         return True
     updated_at = utcnow()
@@ -1483,7 +1538,9 @@ def _message_event_payload(raw: dict[str, Any]) -> dict[str, Any]:
         for raw_item in raw_media_items[:8]:
             if not isinstance(raw_item, dict):
                 continue
-            url = bounded_text(raw_item.get("url"), 700000)
+            url = str(raw_item.get("url") or "").strip()
+            if url.startswith("https://"):
+                url = url[:2048]
             if not (
                 url.startswith("https://")
                 or (url.startswith("data:image/") and ";base64," in url and len(url) <= 700000)
@@ -1624,6 +1681,7 @@ def store_runtime_message_events(
         select(
             GroupConfigSnapshot.client_id,
             GroupConfigSnapshot.id,
+            GroupConfigSnapshot.config_json["features"]["message_cache"]["retention_days"].as_string().label("days"),
         ).where(GroupConfigSnapshot.group_id == normalized_group)
     ).mappings().one_or_none()
     if snapshot is None:
@@ -1641,7 +1699,12 @@ def store_runtime_message_events(
             _append_runtime_message(incoming, seen, mirror_sources, raw)
     if not incoming:
         return 0
-    _persist_group_message_events(db, bound_client, normalized_group, incoming)
+    cutoff = _message_cutoff(snapshot["days"])
+    retained = [
+        row for row in incoming if not cutoff or _event_datetime(row.get("timestamp")) >= cutoff
+    ]
+    _persist_group_message_events(db, bound_client, normalized_group, retained)
+    # Acknowledge expired rows too, so offline clients stop retrying them.
     return len(incoming)
 
 
@@ -1731,9 +1794,10 @@ def store_runtime_messages(
         if isinstance(existing_panel, dict)
         else []
     )
+    cutoff = _group_message_cutoff(snapshot)
     incoming_candidates = [
         item for item in list(messages or [])[:100]
-        if isinstance(item, dict)
+        if isinstance(item, dict) and (not cutoff or _event_datetime(item.get("timestamp")) >= cutoff)
     ]
     # A single Windows upload can contain copies received by multiple QQ
     # accounts.  Filter those before writing the durable event stream; doing
@@ -1910,6 +1974,12 @@ def store_runtime_messages(
             normalized_group_id,
             type(exc).__name__,
         )
+    else:
+        if runtime.get("_message_event_backfill_v1"):
+            panel = dict(panel)
+            _compact_message_panel(panel, _group_message_cutoff(snapshot))
+            runtime = {**runtime, "message_cache": panel}
+            snapshot.runtime_json = runtime
     # Member cards used to increment a cached counter indefinitely, so a
     # deleted/expired local Windows record could leave the UI saying “4 条”
     # while the detail view correctly had only 2.  Recalculate the affected
@@ -2018,9 +2088,14 @@ def list_group_message_history(
             raw_runtime = json.loads(raw_runtime)
         except (TypeError, ValueError, json.JSONDecodeError):
             raw_runtime = {}
+    cutoff = _group_message_cutoff(snapshot)
     runtime_rows: list[dict[str, Any]] = []
     if isinstance(raw_runtime, dict):
-        safe = _safe_runtime_summary({"message_cache": raw_runtime.get("message_cache", {})})
+        panel = raw_runtime.get("message_cache")
+        if isinstance(panel, dict) and raw_runtime.get("_message_event_backfill_v1"):
+            panel = dict(panel)
+            _compact_message_panel(panel, cutoff)
+        safe = _safe_runtime_summary({"message_cache": panel})
         panel = safe.get("message_cache", {})
         rows = panel.get("records", []) if isinstance(panel, dict) else []
         runtime_rows = [
@@ -2037,13 +2112,18 @@ def list_group_message_history(
     ]
     if normalized_user:
         event_filters.append(PortalConsoleEvent.user_id == normalized_user)
-    events = list(
-        db.scalars(
-            select(PortalConsoleEvent)
-            .where(*event_filters)
-            .order_by(desc(PortalConsoleEvent.occurred_at), desc(PortalConsoleEvent.id))
-            .limit(row_limit)
-        )
+    if cutoff:
+        event_filters.append(PortalConsoleEvent.occurred_at >= cutoff)
+        runtime_rows = [
+            row for row in runtime_rows if _event_datetime(row.get("timestamp")) >= cutoff
+        ]
+    # PyMySQL otherwise buffers every inline picture before the first row.
+    events = db.scalars(
+        select(PortalConsoleEvent)
+        .where(*event_filters)
+        .order_by(desc(PortalConsoleEvent.occurred_at), desc(PortalConsoleEvent.id))
+        .limit(row_limit)
+        .execution_options(yield_per=4)
     )
     durable_rows: list[dict[str, Any]] = []
     for event in events:
@@ -2063,6 +2143,22 @@ def list_group_message_history(
         payload = getattr(event, "message_payload", None)
         if isinstance(payload, dict):
             record.update(payload)
+            if isinstance(payload.get("media_items"), list):
+                media = []
+                for index, item in enumerate(payload["media_items"][:8]):
+                    if not isinstance(item, dict):
+                        continue
+                    if str(item.get("url", "")).startswith("data:image/"):
+                        media.append(
+                            {
+                                "kind": "image",
+                                "name": str(item.get("name", ""))[:160],
+                                "preview": f"{event.id}/{index}",
+                            }
+                        )
+                    else:
+                        media.append(item)
+                record["media_items"] = media
         durable_rows.append(record)
 
     merged = durable_rows + runtime_rows
@@ -2078,6 +2174,45 @@ def list_group_message_history(
         if len(records) >= row_limit:
             break
     return records
+
+
+def get_message_preview(db: Session, group_id: str, event_id: int, index: int) -> str:
+    """Resolve one inline image only for the current group and owning client."""
+    if not 0 <= index < 8 or not 0 < event_id <= _MAX_BIGINT:
+        return ""
+    row = db.execute(
+        select(
+            PortalConsoleEvent.message_payload,
+            PortalConsoleEvent.occurred_at,
+            GroupConfigSnapshot.config_json["features"]["message_cache"][
+                "retention_days"
+            ].as_string(),
+        )
+        .join(
+            GroupConfigSnapshot,
+            GroupConfigSnapshot.group_id == PortalConsoleEvent.group_id,
+        )
+        .where(
+            PortalConsoleEvent.id == event_id,
+            PortalConsoleEvent.group_id == group_id,
+            PortalConsoleEvent.client_id == GroupConfigSnapshot.client_id,
+            PortalConsoleEvent.action == "群消息缓存",
+        )
+    ).one_or_none()
+    if row is None:
+        return ""
+    payload, occurred_at, days = row
+    cutoff = _message_cutoff(days)
+    if cutoff and occurred_at < cutoff:
+        return ""
+    items = payload.get("media_items") if isinstance(payload, dict) else None
+    if (
+        not isinstance(items, list)
+        or index >= len(items)
+        or not isinstance(items[index], dict)
+    ):
+        return ""
+    return str(items[index].get("url") or "")
 
 
 def request_group_message_history_replay(
@@ -2831,14 +2966,18 @@ def _group_client_sync(
     )
     if for_update:
         statement = statement.with_for_update()
+    else:
+        statement = statement.options(defer(GroupClientSync.runtime_json))
     return db.scalar(statement)
 
 
 def _update_group_sync_summary(db: Session, snapshot: GroupConfigSnapshot) -> None:
     states = db.scalars(
-        select(GroupClientSync).where(
-            GroupClientSync.group_id == str(snapshot.group_id)
+        select(GroupClientSync)
+        .options(
+            load_only(GroupClientSync.applied_revision, GroupClientSync.sync_error)
         )
+        .where(GroupClientSync.group_id == str(snapshot.group_id))
     ).all()
     if not states:
         return
@@ -3439,6 +3578,7 @@ def apply_bot_exchange(
             (str(state.group_id), str(state.client_id)): state
             for state in db.scalars(
                 select(GroupClientSync)
+                .options(defer(GroupClientSync.runtime_json))
                 .where(GroupClientSync.group_id.in_(client_portal_group_ids))
             )
         }
@@ -4213,23 +4353,74 @@ def ingest_console_events(
     if not accepted:
         return accepted_event_ids if return_event_ids else 0
 
-    # Keep the table bounded even when the portal receives events for many
-    # groups.  This query is portable across MySQL and SQLite test databases.
+    db.flush()
+    prune_console_events(db, retention)
+    return accepted_event_ids if return_event_ids else accepted
+
+
+def prune_console_events(db: Session, retention: int) -> int:
+    """Prune one batch of logs. Group history has its own per-group policy."""
     try:
         keep = max(100, min(10000, int(retention)))
     except (TypeError, ValueError):
         keep = 2000
-    db.flush()
     stale_ids = list(
         db.scalars(
             select(PortalConsoleEvent.id)
+            .where(PortalConsoleEvent.action != "群消息缓存")
             .order_by(desc(PortalConsoleEvent.occurred_at), desc(PortalConsoleEvent.id))
             .offset(keep)
+            .limit(RETENTION_BATCH_SIZE)
         )
     )
     if stale_ids:
-        db.execute(delete(PortalConsoleEvent).where(PortalConsoleEvent.id.in_(stale_ids)))
-    return accepted_event_ids if return_event_ids else accepted
+        db.execute(
+            delete(PortalConsoleEvent).where(PortalConsoleEvent.id.in_(stale_ids))
+        )
+    return len(stale_ids)
+
+
+def prune_expired_messages(db: Session, after_id: int) -> int | None:
+    """Return the next snapshot cursor, or None after a complete pass."""
+    snapshots = list(
+        db.execute(
+            select(
+                GroupConfigSnapshot.id,
+                GroupConfigSnapshot.group_id,
+                GroupConfigSnapshot.config_json["features"]["message_cache"][
+                    "retention_days"
+                ].as_string(),
+            )
+            .where(GroupConfigSnapshot.id > after_id)
+            .order_by(GroupConfigSnapshot.id)
+            .limit(32)
+        )
+    )
+    remaining = RETENTION_BATCH_SIZE
+    for snapshot_id, group_id, days in snapshots:
+        cutoff = _message_cutoff(days)
+        if cutoff:
+            expired = (
+                PortalConsoleEvent.group_id == group_id,
+                PortalConsoleEvent.action == "群消息缓存",
+                PortalConsoleEvent.occurred_at < cutoff,
+            )
+            ids = list(
+                db.scalars(
+                    select(PortalConsoleEvent.id).where(*expired).limit(remaining)
+                )
+            )
+            if ids:
+                db.execute(
+                    delete(PortalConsoleEvent).where(
+                        *expired, PortalConsoleEvent.id.in_(ids)
+                    )
+                )
+                remaining -= len(ids)
+                if not remaining:
+                    return snapshot_id - 1
+        after_id = snapshot_id
+    return after_id if len(snapshots) == 32 else None
 
 
 def _console_filter_datetime(value: Any) -> datetime | None:
@@ -4390,7 +4581,8 @@ def list_console_events(
         safe_offset = 0
     return list(
         db.scalars(
-            query.order_by(desc(PortalConsoleEvent.occurred_at), desc(PortalConsoleEvent.id))
+            query.options(defer(PortalConsoleEvent.message_payload))
+            .order_by(desc(PortalConsoleEvent.occurred_at), desc(PortalConsoleEvent.id))
             .offset(safe_offset)
             .limit(safe_limit)
         )

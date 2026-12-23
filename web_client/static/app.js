@@ -780,8 +780,12 @@ const initGroupCollectionSearch = () => {
       }
     });
     mediaItems.forEach((rawItem) => {
-      const rawUrl = rawItem && typeof rawItem === "object" ? rawItem.url : "";
-      if (!isSafeMessageMediaUrl(rawUrl)) return;
+      let rawUrl = rawItem && typeof rawItem === "object" ? rawItem.url : "";
+      if (/^[1-9][0-9]{0,18}\/[0-7]$/.test(rawItem?.preview || "")) {
+        const endpoint = document.querySelector("[data-group-message-history-url]")?.dataset.groupMessageHistoryUrl;
+        if (!endpoint) return;
+        rawUrl = `${endpoint}/media/${rawItem.preview}`;
+      } else if (!isSafeMessageMediaUrl(rawUrl)) return;
       const kind = String(rawItem.kind || "file").toLowerCase();
       const title = String(rawItem.name || "").trim();
       const link = document.createElement("a");
@@ -917,6 +921,8 @@ const initGroupCollectionSearch = () => {
     );
     if (!baseEndpoint) return;
     const requestId = ++selectedMessageRequest;
+    selectedMessageRecords = [];
+    memberMessageBody?.replaceChildren();
     if (memberMessageStatus instanceof HTMLElement) {
       memberMessageStatus.textContent = "正在读取该成员完整消息明细…";
     }
@@ -929,6 +935,7 @@ const initGroupCollectionSearch = () => {
         const response = await fetch(
           baseEndpoint + suffix + "sync=" + (attempt === 0 ? "1" : "0"),
           {
+            cache: "no-store",
             headers: { Accept: "application/json" },
             credentials: "same-origin",
           },
@@ -961,10 +968,10 @@ const initGroupCollectionSearch = () => {
       }
     } catch (_) {
       if (requestId !== selectedMessageRequest || userId !== selectedMessageUser) return;
-      selectedMessageRecords = null;
-      renderMemberMessages();
+      selectedMessageRecords = [];
+      memberMessageBody?.replaceChildren();
       if (memberMessageStatus instanceof HTMLElement) {
-        memberMessageStatus.textContent = "完整明细暂时读取失败，当前显示已轮询到的消息；请稍后再次点击查看。";
+        memberMessageStatus.textContent = "成员消息读取失败，请稍后再次点击查看。";
       }
     }
   };
@@ -1061,6 +1068,7 @@ const initGroupCollectionSearch = () => {
     if (groupMessageStatus instanceof HTMLElement) groupMessageStatus.textContent = "正在读取 Linux 已保存聊天记录…";
     try {
       const response = await fetch(`${endpoint}?limit=10000`, {
+        cache: "no-store",
         headers: { Accept: "application/json" }, credentials: "same-origin",
       });
       const payload = await response.json();
@@ -1071,8 +1079,10 @@ const initGroupCollectionSearch = () => {
         groupMessageStatus.textContent = `已显示 ${groupMessageRecords.length} 条已保存群聊天记录；新消息会先写入 Windows，再按时间戳增量上传。`;
       }
     } catch (_) {
+      groupMessageRecords = [];
+      groupMessageList?.replaceChildren();
       if (groupMessageStatus instanceof HTMLElement) {
-        groupMessageStatus.textContent = "聊天记录暂时读取失败；Windows 本地缓存不会被清空，请稍后点击刷新显示。";
+        groupMessageStatus.textContent = "聊天记录读取失败，请稍后点击刷新。";
       }
     } finally {
       groupMessageLoading = false;

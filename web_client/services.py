@@ -2048,7 +2048,7 @@ def _group_command_groups(config: dict[str, Any]) -> list[dict[str, Any]]:
     add_group("SCUM · RCON", [
         ("/游戏时间", "直接发送", enabled("rcon") and rcon.get("clock") is True),
         ("/地堡刷新", "直接发送", enabled("rcon") and rcon.get("bunkers") is True),
-        ("/我的余额", "绑定 SteamID 后发送", enabled("rcon") and rcon.get("balance") is True),
+        ("/我的余额", "绑定 SteamID 后查询熊币、金币、碎片，也可直接发送 查询熊币", enabled("rcon") and rcon.get("balance") is True),
         ("/兑换礼品卡", "私聊发送 群号 卡密", enabled("rcon") and rcon.get("redeem") is True),
         ("/熊币奖惩", "QQ号 +100 或 -100", enabled("rcon") and rcon.get("adjust") is True, "bot_owner"),
         ("/建家授权", "QQ号 分钟", enabled("rcon") and rcon.get("build") is True, "bot_owner"),
@@ -2394,6 +2394,16 @@ def _normalize_runtime_rows(panel: str, rows: object) -> list[dict[str, Any]]:
                 media_items: list[dict[str, str]] = []
                 for item in raw_value[:8]:
                     if not isinstance(item, dict):
+                        continue
+                    preview = str(item.get("preview", ""))
+                    if re.fullmatch(r"[1-9][0-9]{0,18}/[0-7]", preview):
+                        media_items.append(
+                            {
+                                "kind": "image",
+                                "preview": preview,
+                                "name": str(item.get("name", ""))[:160],
+                            }
+                        )
                         continue
                     url = str(item.get("url", "") or "").strip()
                     if not (

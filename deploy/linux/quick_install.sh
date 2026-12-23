@@ -1765,6 +1765,14 @@ migrate_update_root "$UPDATE_ROOT"
 prune_update_packages "$UPDATE_ROOT"
 prune_update_logs
 
+# Reserve at least half of a small host for MySQL, the proxy and the OS.
+web_mem_max=1024
+host_mem_mib=$(awk '/^MemTotal:/ {print int($2 / 1024); exit}' /proc/meminfo 2>/dev/null || true)
+if [[ "$host_mem_mib" =~ ^[0-9]+$ ]] && (( host_mem_mib > 0 && host_mem_mib < 2048 )); then
+  web_mem_max=$((host_mem_mib / 2))
+fi
+web_mem_high=$((web_mem_max * 3 / 4))
+
 cat >"/etc/systemd/system/$SERVICE_NAME.service" <<EOF
 [Unit]
 Description=Joker remote customer portal
@@ -1783,9 +1791,11 @@ Restart=always
 RestartSec=2
 TimeoutStartSec=90
 TimeoutStopSec=15
-MemoryHigh=768M
-MemoryMax=1024M
+MemoryAccounting=true
+MemoryHigh=${web_mem_high}M
+MemoryMax=${web_mem_max}M
 TasksMax=256
+Environment=MALLOC_ARENA_MAX=2
 Environment=PYTHONUNBUFFERED=1
 # Nginx terminates HTTPS; keep Uvicorn reachable only from the local proxy.
 Environment=JOKER_WEB_HOST=127.0.0.1

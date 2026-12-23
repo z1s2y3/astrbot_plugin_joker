@@ -17,6 +17,11 @@ Restart=always
 RestartSec=2
 TimeoutStartSec=90
 TimeoutStopSec=15
+MemoryAccounting=true
+MemoryHigh=768M
+MemoryMax=1024M
+TasksMax=256
+Environment=MALLOC_ARENA_MAX=2
 Environment=PYTHONUNBUFFERED=1
 # Nginx terminates TLS.  Do not expose Uvicorn directly on a public address.
 Environment=JOKER_WEB_HOST=127.0.0.1

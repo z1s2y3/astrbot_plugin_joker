@@ -2,14 +2,96 @@
 import asyncio
 import hashlib
 import ipaddress
+import math
 import re
+import time
+from copy import deepcopy
 from urllib.parse import urlsplit
 
 import httpx
 
+COMMANDS = {
+    "游戏时间": "clock",
+    "地堡刷新": "bunkers",
+    "我的余额": "balance",
+    "熊币奖惩": "adjust",
+    "建家授权": "build",
+    "rcon查单": "receipt",
+    "兑换礼品卡": "redeem",
+}
+BALANCE_ALIASES = {
+    "查询熊币",
+    "查熊币",
+    "熊币查询",
+    "我的熊币",
+    "熊币",
+    "查询余额",
+    "查余额",
+    "余额查询",
+    "余额",
+    "我的金币",
+    "查询金币",
+    "我的碎片",
+    "查询碎片",
+}
+
+
+def match_rcon_command(text: str) -> str | None:
+    """Match a complete token before or after AstrBot strips the wake prefix."""
+    parts = text.strip().split(maxsplit=1)
+    if not parts:
+        return None
+    token = parts[0].removeprefix("/").removeprefix("／").casefold()
+    if token in BALANCE_ALIASES and len(parts) == 1:
+        return "balance"
+    return COMMANDS.get(token)
+
 
 class RconError(Exception):
-    pass
+    def user_message(self):
+        code = str(self)
+        messages = {
+            "unauthorized": "RCON 认证失败，请管理员检查所选服务器的密钥和端口。",
+            "player_not_found": "当前服务器查不到绑定的玩家，请核对 SteamID 和所选服务器。",
+            "ambiguous_steam_id": "当前服务器存在重复的 SteamID 记录，请联系管理员。",
+            "invalid_steam_id": "绑定的 SteamID 格式无效，请重新核对。",
+            "request_not_found": "当前服务器查不到这笔流水，请核对流水号和所选服务器。",
+            "value_changed": "余额已变化，请重新查询后再操作。",
+            "database_busy": "玩家数据库繁忙，请稍后重试。",
+            "database_unavailable": "玩家数据库暂不可用，请联系管理员。",
+            "server_not_bound": "游戏服尚未完成授权绑定，请联系管理员。",
+            "server_not_ready": "游戏服尚未就绪，请稍后重试。",
+            "game_time_unavailable": "游戏时间暂不可用，请稍后重新查询。",
+            "bunkers_unavailable": "地堡数据暂不可用，请稍后重新查询。",
+            "stale_data": "服务器返回的数据已过期，请稍后重新查询。",
+        }
+        if code in messages:
+            return messages[code]
+        if re.fullmatch("[a-z_]{1,60}", code):
+            return f"RCON 请求失败（{code}），请联系管理员。"
+        return code
+
+
+def _check_freshness(data, headers, path):
+    """Reject cached replies and expired live samples, including proxy hits."""
+    if (
+        data.get("state") in ("cached", "stale")
+        or data.get("cached") is True
+        or data.get("stale") is True
+    ):
+        raise RconError("stale_data")
+    if path == "/bunkers" and data.get("state", "live") != "live":
+        raise RconError("stale_data")
+    try:
+        age = float(data.get("ageSeconds", 0))
+        if int(headers.get("Age", "0")) > 0 or not 0 <= age <= 15:
+            raise RconError("stale_data")
+        if path in {"/game-time", "/bunkers"} or "sampledAt" in data:
+            sample = float(data.get("sampledAt"))
+            if not math.isfinite(sample) or abs(time.time() - sample) > 15:
+                raise RconError("stale_data")
+    except (TypeError, ValueError, OverflowError):
+        raise RconError("stale_data") from None
 
 
 def endpoint(address):
@@ -28,7 +110,7 @@ def endpoint(address):
 
 class Channel:
     def __init__(self, settings, purpose=""):
-        self.settings = settings
+        self.settings = deepcopy(settings)
         connection = settings
         if "connections" in settings:
             selected = settings.get(f"{purpose}_connection") or settings.get("default_connection")
@@ -55,13 +137,19 @@ class Channel:
             async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
                 response = await client.request(
                     "POST" if body else "GET", endpoint(self.address) + path,
-                    headers={"X-API-Key": self.key}, params=params, json=body,
+                    headers={
+                        "X-API-Key": self.key,
+                        "Cache-Control": "no-cache, no-store, max-age=0",
+                        "Pragma": "no-cache",
+                    }, params=params, json=body,
                 )
                 data = response.json()
             if not isinstance(data, dict):
                 raise ValueError
         except (httpx.HTTPError, ValueError):
             raise RconError("连接失败或响应异常") from None
+        if body is None and (data.get("ok") is True or path == "/requests"):
+            _check_freshness(data, response.headers, path)
         if (body or path == "/requests") and data.get("state") in ("queued", "running", "review"):
             return data
         if response.status_code != 200 or data.get("ok") is not True:
@@ -79,6 +167,22 @@ class Channel:
         if writable and writable not in (data.get("editableFields") or []):
             raise RconError("服务器未开放该奖励字段")
         return row
+
+    async def balance(self, steam):
+        row = await self.player(steam)
+        name = str(row.get("user_name") or row.get("nick_name") or "我的余额")
+        name = " ".join(name.split()).replace(steam, "****" + steam[-4:])[:60]
+        lines = []
+        for field, label in (
+            ("amount", "熊币"),
+            ("coins", "金币"),
+            ("fragments", "碎片"),
+        ):
+            value = str(row.get(field, "")).strip()
+            lines.append(
+                f"{label} {value if re.fullmatch(r'-?[0-9]{1,19}', value) else '暂不可用'}"
+            )
+        return f"{name} · {time.strftime('%H:%M:%S')} 查询\n" + " · ".join(lines)
 
     async def world(self, command):
         if command == "/游戏时间":
@@ -145,5 +249,5 @@ class Channel:
                 except RconError:
                     status = "结果未知，请查单，勿重复发放"
             else:
-                status = f"请核对（{exc}）"
+                status = f"请核对（{exc.user_message()}）"
         return f"{action} {status} · 流水 {order}"
