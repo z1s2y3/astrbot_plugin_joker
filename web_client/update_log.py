@@ -9,6 +9,24 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.529",
+        "date": "2026-12-24",
+        "title": "建家授权改用中文回执",
+        "items": (
+            "玩家先私聊绑定 SteamID，管理员再在群内发送 /授权建家 QQ号 分钟。成功时显示授权或续期时长及服务器返回的到期时间。",
+            "授权失败时说明机器人版本、玩家在线状态、建家位置或已有权限等原因。处理中和待核对时提醒勿重复提交。",
+            "群内回复隐藏流水号和接口错误码。管理员可在群管运行记录中筛选 RCON 查看详情。",
+        ),
+    },
+    {
+        "version": "1.11.528",
+        "date": "2026-12-23",
+        "title": "改进 SCUM RCON 请求状态提示",
+        "items": (
+            "服务端明确拒绝时保留失败回执，区分未受理请求和已生成的流水。机器人尚未就绪时提示管理员检查绑定和心跳。",
+        ),
+    },
+    {
         "version": "1.11.527",
         "date": "2026-12-23",
         "title": "加快群消息关键词过滤前置处理",

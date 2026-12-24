@@ -3,11 +3,14 @@ import asyncio
 from contextlib import closing, contextmanager
 from datetime import date
 from hashlib import sha256
+import logging
 from pathlib import Path
 import sqlite3
 import time
 
-from .rcon import RconError
+from .rcon import RconError, RconReceipt
+
+logger = logging.getLogger(__name__)
 
 LABELS = {"amount": "熊币", "coins": "金币", "fragments": "碎片"}
 
@@ -60,7 +63,8 @@ def _reserve_private_card(folder, order, previous_order, group, inventory):
             db.execute("UPDATE private_cards SET sending_until=? WHERE id=?", (lease, order))
             return card, lease
         if db.execute("SELECT 1 FROM claims WHERE id=?", (previous_order,)).fetchone():
-            raise RconError(f"本期已有旧版服务器奖励记录，请联系管理员核对流水 {previous_order}。")
+            logger.warning("旧版签到奖励待核对 group=%s order=%s", group, previous_order)
+            raise RconError("本期已有旧版服务器奖励记录，请联系管理员核对。")
         if inventory is None:
             try:
                 inventory = (folder / f"{group}.txt").read_text(encoding="utf-8-sig")
@@ -135,16 +139,17 @@ async def deliver(channel, group, user, steam, preview, schedule, field, folder=
             raise RconError("本期已预留游戏激活卡密，请核对原发放记录。")
         prior = db.execute("SELECT steam,field,reward FROM claims WHERE id=?", (order,)).fetchone()
         if prior and prior != (steam, field, reward):
-            raise RconError(f"本期已有不同的发放记录，请核对 {order}")
+            logger.warning("签到奖励记录冲突 group=%s user=%s order=%s", group, user, order)
+            raise RconError("本期已有不同的发放记录，请联系管理员核对。")
         if not prior:
             db.execute("INSERT INTO claims (id, steam, field, reward) VALUES (?, ?, ?, ?)", (order, steam, field, reward))
     try:
         response = None if prior else await channel.request(path, body=body)
-        status = await channel.receipt(order, steam, response)
+        receipt = await channel.receipt(order, steam, response, action="签到奖励发放")
     except RconError as exc:
-        raise RconError(f"奖励待核对（{exc}），流水 {order}。再次签到将查询原流水。") from None
-    if status != "已完成":
-        raise RconError(f"{status} · 流水 {order}")
-    if prior:
-        return f"已核对本期原奖励 · 流水 {order}"
-    return f"{description} · 流水 {order}"
+        logger.warning("签到奖励待核对 group=%s user=%s order=%s error=%s", group, user, order, exc)
+        raise RconError(f"签到奖励待核对。{exc.user_message()}再次签到将查询原记录。") from None
+    if receipt.state != "succeeded":
+        logger.warning("签到奖励未完成 group=%s user=%s %s", group, user, receipt.log_detail())
+        raise RconError(receipt.message)
+    return RconReceipt(order, receipt.state, "已核对本期原奖励" if prior else description)

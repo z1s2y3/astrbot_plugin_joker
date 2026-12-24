@@ -145,7 +145,7 @@ _SIGNIN_HISTORY_ALIASES = {"我的签到记录", "查签到", "查询签到记�
 _SIGNIN_RESET_ALIASES = {
     "签到重置", "重置签到记录", "删除签到", "删除签到记录", "重置今日签到", "今日签到重置", "清除今日签到"
 }
-from .scum.rcon import Channel, RconError, match_rcon_command
+from .scum.rcon import Channel, RconError, RconReceipt, match_rcon_command
 from .qqadmin.stats import reset_signin_with_log
 from .scum import (
     lookup_user_list_steam_id,
@@ -317,7 +317,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.527")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.529")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3568,7 +3568,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.527")
+        logger.debug("Joker 插件初始化完成，版本 1.11.529")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -19879,11 +19879,13 @@ class MyPlugin(Star):
         if not self._claim_group_event_action(event, "rcon", claim):
             event.stop_event()
             return
+        diagnostic = ""
         try:
             reply = await self._execute_rcon_command(
                 event, group, user, command, message
             )
         except RconError as exc:
+            diagnostic = f" | 接口错误 {exc}"
             reply = exc.user_message()
         except (LookupError, TypeError, ValueError, OSError, RuntimeError, ArithmeticError, AttributeError) as exc:
             logger.warning(
@@ -19899,11 +19901,18 @@ class MyPlugin(Star):
         if command in {"adjust", "build", "receipt"} and len(parts) == 3:
             if re.fullmatch(r"[0-9]{5,20}", parts[1]):
                 target = parts[1]
-            if re.fullmatch(r"[+-]?[0-9]{1,15}|joker-[a-f0-9]{32}", parts[2]):
+            if re.fullmatch(r"[+-]?[0-9]{1,15}", parts[2]):
+                detail = parts[2] + " | "
+            elif command == "receipt" and diagnostic and re.fullmatch(r"joker-[a-f0-9]{32}", parts[2]):
                 detail = parts[2] + " | "
         labels = {"adjust": "调整熊币", "build": "授权建家", "receipt": "发放查单",
                   "clock": "游戏时间", "bunkers": "地堡刷新", "balance": "查询余额", "redeem": "兑换指引"}
-        self._log_player_action(group, user, "RCON " + labels[command], target, detail + str(reply))
+        if isinstance(reply, RconReceipt):
+            log_reason = detail + reply.log_detail()
+            reply = reply.message
+        else:
+            log_reason = detail + reply + diagnostic
+        self._log_player_action(group, user, "RCON " + labels[command], target, log_reason)
         try:
             yield self._yield_plain(event, reply)
         finally:
@@ -19961,17 +19970,19 @@ class MyPlugin(Star):
                 or not parts[1].isdigit()
                 or not re.fullmatch(r"[+-]?[0-9]{1,15}", parts[2])
             ):
-                return "用法：/调整熊币 QQ号 +100 或 -100，/授权建家 QQ号 分钟"
+                if command == "build":
+                    return "用法：/授权建家 QQ号 分钟。请先让玩家在本群绑定 SteamID。"
+                return "用法：/调整熊币 QQ号 +100 或 -100"
             steam = (get_steam_binding(group, user_id=parts[1]) or {}).get("steam_id")
             if not steam:
-                return "目标 QQ 尚未在本群绑定 SteamID。"
+                return f"该玩家尚未绑定 SteamID，请玩家私聊机器人发送 /绑定SteamID {group} 17位SteamID64。"
             if command == "receipt":
                 reply = await channel.receipt(parts[2], steam)
             else:
                 value = int(parts[2])
                 action = "建家" if command == "build" else "熊币奖惩"
-                if not value or (command == "build" and not 1 <= value <= 525600):
-                    return "数量不能为零，建家时间为 1 至 525600 分钟。"
+                if command == "adjust" and not value:
+                    return "调整的熊币数量不能为零。"
                 return await channel.issue(
                     group, steam, action, value, self._get_event_message_id(event)
                 )
@@ -20399,13 +20410,16 @@ class MyPlugin(Star):
             }) or reply
             if external_reward:
                 label = "签到奖励" if mode == "card" else "服务器奖励"
+                reward_message = receipt.message if isinstance(receipt, RconReceipt) else receipt
                 reply = (
                     f"签到成功 · {user_name or user_id}\n"
                     f"连续 {result['consecutive_days']} 天　·　本月 {result['month_signins']} 天\n\n"
-                    f"{label}　{receipt}"
+                    f"{label}　{reward_message}"
                 )
             plan = result.get("profile_id") or "默认"
             detail = receipt if external_reward else f"{result['reward']} 积分，余额 {result['points']}"
+            if isinstance(detail, RconReceipt):
+                detail = detail.log_detail()
             return reply, f"{now[:10]} | {plan} | {detail}"
         return result["message"], ""
 
@@ -31042,8 +31056,14 @@ class MyPlugin(Star):
                 result += f"  {log['target_name']}({log['target_id']})"
             if "before" in log or "after" in log:
                 result += f" | 变动: {log.get('before', '?')} -> {log.get('after', '?')}"
-            if log['reason']:
-                result += f"| 原因: {log['reason']}"
+            # Group chat can display historical logs created before RCON
+            # diagnostics were separated from public replies.
+            reason = str(log.get("reason") or "").partition(" | 接口错误 ")[0]
+            has_diagnostics = "joker-" in reason or (
+                str(log["action"]).startswith("RCON ") and re.search(r"[a-z]+_[a-z]+", reason)
+            )
+            if reason and not has_diagnostics:
+                result += f"| 原因: {reason}"
             result += "\n"
 
         yield self._yield_plain(event,result)

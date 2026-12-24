@@ -385,7 +385,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
             b("balance", "玩家余额", False, "绑定 SteamID 后发送 /我的余额 或 查询熊币，实时查询熊币、金币、碎片。", group_only=True),
             b("bunkers", "地堡开放与关闭时间", False, "/地堡刷新", group_only=True),
             b("clock", "游戏内时间", False, "/游戏时间", group_only=True),
-            b("build", "授权建家", False, "本群管理员或获 RCON 授权的分群管理员发送 /授权建家 QQ号 分钟", group_only=True),
+            b("build", "授权建家", False, "玩家先私聊机器人发送 /绑定SteamID 群号 17位SteamID64。管理员在群内发送 /授权建家 QQ号 分钟（1 至 525600），已有权限可续期。流水号见群管运行记录。", group_only=True),
             b("adjust", "调整熊币", False, "本群管理员或获 RCON 授权的分群管理员发送 /调整熊币 QQ号 +100 或 -100", group_only=True),
         ),
     ),
