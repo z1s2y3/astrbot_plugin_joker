@@ -9,6 +9,14 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.531",
+        "date": "2026-12-24",
+        "title": "修复 RCON 日志自动同步后的分页统计",
+        "items": (
+            "RCON 与 SteamID 日志收到新记录后会同步更新搜索和分页，首次打开日志为空时也会预先初始化控件。",
+        ),
+    },
+    {
         "version": "1.11.530",
         "date": "2026-12-24",
         "title": "群管、RCON 与娱乐导航重构",

@@ -1120,7 +1120,11 @@ const initGroupCollectionSearch = () => {
     }, 15_000);
   }
     const addSearch = (container, rows, labelText, emptyText) => {
-      if (!(container instanceof HTMLElement) || !rows.length) return;
+      if (!(container instanceof HTMLElement)) return;
+      const liveRuntimeTable = container.querySelector(
+        "tbody[data-runtime-operation-list], tbody[data-rcon-operation-list], tbody[data-rcon-error-list]"
+      );
+      if (!rows.length && !liveRuntimeTable) return;
       const input = document.createElement("input");
       input.type = "search";
       input.className = "collection-search-input";
@@ -1242,6 +1246,13 @@ const initGroupCollectionSearch = () => {
           empty.hidden = true;
         }
       };
+      container.addEventListener("joker:table-rows-updated", () => {
+        rows = Array.from(container.querySelectorAll("tbody tr")).filter((row) => (
+          row instanceof HTMLElement && !row.querySelector(".muted")
+        ));
+        currentPage = 1;
+        filter();
+      });
       input.addEventListener("input", filter);
       renderPager();
     };
@@ -1748,6 +1759,7 @@ const initGroupCollectionSearch = () => {
       if (operationStatus instanceof HTMLElement) {
         operationStatus.textContent = `已同步 ${groupRecords.length} 条群管操作${wanted ? `；当前：${wanted}` : ""}`;
       }
+      operationBody.closest(".table-wrap")?.dispatchEvent(new CustomEvent("joker:table-rows-updated"));
     };
     const renderRconLogs = (operations, errors) => {
       const records = Array.isArray(operations?.recent) ? operations.recent : [];
@@ -1824,6 +1836,8 @@ const initGroupCollectionSearch = () => {
         rconBadge.textContent = "已自动同步";
         rconBadge.classList.remove("is-error");
       }
+      rconOperationBody?.closest(".table-wrap")?.dispatchEvent(new CustomEvent("joker:table-rows-updated"));
+      rconErrorBody?.closest(".table-wrap")?.dispatchEvent(new CustomEvent("joker:table-rows-updated"));
     };
     const renderMessages = (records) => {
       if (!(messageBody instanceof HTMLElement)) return;

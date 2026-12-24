@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.530",
+    [string]$Version = "1.11.531",
     [string]$ArchiveSuffix = "all-in-one",
     [switch]$PreservePreviousReleases
 )
