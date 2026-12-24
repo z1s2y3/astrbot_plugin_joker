@@ -126,15 +126,20 @@
   <nav class="group-nav-quick" aria-label="群管常用入口">
     {{ group_link('group-overview', '群概览') }}
     {{ group_link('group-feature-overview', '功能总览') }}
-    {{ group_link('member-management', '成员管理') }}
-    {{ group_link('group-message-history', '聊天记录') }}
   </nav>
   <nav class="sidebar-nav group-nav-compact" aria-label="群功能导航">
-    {% for category, symbol, entries in directory %}
-    <details class="group-nav-category" name="group-navigation">
-      <summary>{{ icon(symbol) }}{{ category }}</summary>
-      <div class="group-nav-subtree-items">
-        {% for target, label, item in entries %}{{ group_link(target, label) }}{% endfor %}
+    {% for domain_key, domain, symbol, sections in directory %}
+    <details class="group-nav-category" name="group-navigation" data-nav-domain="{{ domain_key }}">
+      <summary>{{ icon(symbol) }}{{ domain }}</summary>
+      <div class="group-nav-domain-sections">
+        {% for section, entries in sections %}
+        <details class="group-nav-subcategory" name="group-navigation-{{ domain_key }}">
+          <summary>{{ section }}</summary>
+          <div class="group-nav-subtree-items">
+            {% for target, label, item in entries %}{{ group_link(target, label) }}{% endfor %}
+          </div>
+        </details>
+        {% endfor %}
       </div>
     </details>
     {% endfor %}
@@ -287,26 +292,33 @@
     <input type="search" data-feature-search aria-label="搜索群功能" placeholder="搜索功能、设置或指令" autocomplete="off">
   </div>
   <div class="group-directory" data-feature-directory>
-    {% for category, symbol, entries in directory %}
-    <section class="directory-section">
-      <h3>{{ icon(symbol) }}{{ category }}</h3>
-      {% for target, label, item in entries %}
-      {% set fields = item.spec.fields if item else () %}
-      {% if target == 'feature-stats' %}
-        {% set fields = fields|rejectattr('key', 'in', steam_binding_fields + ('signin_profiles',))|list %}
-      {% elif target == 'steam-binding' %}
-        {% set fields = managed_features.stats.spec.fields|selectattr('key', 'in', steam_binding_fields)|list %}
-      {% endif %}
-      <a href="#{{ target }}" data-group-section-switch="{{ target }}" class="directory-link"
-         {% if item %}title="{{ item.spec.description }}"{% endif %}
-         {% if fields %}data-keywords="{{ item.spec.label if item else '' }} {{ fields|map(attribute='label')|join(' ') }} {{ fields|map(attribute='help')|join(' ') }}"{% endif %}>
-        <span>{{ label }}</span>
-        {% if item %}
-        {% set enabled = item['values'].get('enabled', false) %}
-        <small class="directory-state{% if enabled %} is-enabled{% endif %}">{{ '已开启' if enabled else '未开启' }}</small>
-        {% else %}<span class="directory-arrow" aria-hidden="true">›</span>{% endif %}
-      </a>
+    {% for domain_key, domain, symbol, sections in directory %}
+    <section class="directory-domain" data-directory-domain="{{ domain_key }}">
+      <h3>{{ icon(symbol) }}{{ domain }}</h3>
+      <div class="directory-sections">
+      {% for section, entries in sections %}
+      <section class="directory-section">
+        <h4>{{ section }}</h4>
+        {% for target, label, item in entries %}
+        {% set fields = item.spec.fields if item else () %}
+        {% if target == 'feature-stats' %}
+          {% set fields = fields|rejectattr('key', 'in', steam_binding_fields + ('signin_profiles',))|list %}
+        {% elif target == 'steam-binding' %}
+          {% set fields = managed_features.stats.spec.fields|selectattr('key', 'in', steam_binding_fields)|list %}
+        {% endif %}
+        <a href="#{{ target }}" data-group-section-switch="{{ target }}" class="directory-link"
+           {% if item %}title="{{ item.spec.description }}"{% endif %}
+           {% if fields %}data-keywords="{{ item.spec.label if item else '' }} {{ fields|map(attribute='label')|join(' ') }} {{ fields|map(attribute='help')|join(' ') }}"{% endif %}>
+          <span>{{ label }}</span>
+          {% if item %}
+          {% set enabled = item['values'].get('enabled', false) %}
+          <small class="directory-state{% if enabled %} is-enabled{% endif %}">{{ '已开启' if enabled else '未开启' }}</small>
+          {% else %}<span class="directory-arrow" aria-hidden="true">›</span>{% endif %}
+        </a>
+        {% endfor %}
+      </section>
       {% endfor %}
+      </div>
     </section>
     {% endfor %}
   </div>
@@ -553,9 +565,10 @@
     <div><strong>{{ mute_runtime.get('currently_muted', 0) }}</strong><span>当前禁言</span></div>
     <div><strong>{{ recall_runtime.get('total_recalls', 0) }}</strong><span>累计撤回</span></div>
     <div><strong>{{ blacklist_runtime.get('active', 0) }}</strong><span>生效黑名单</span></div>
-    <div><strong>{{ operations_runtime.get('count', 0) }}</strong><span>最近操作</span></div>
+    <div><strong data-group-operation-count>{{ operations_runtime.get('recent', [])|selectattr('domain', 'equalto', 'group')|list|length }}</strong><span>最近群管操作</span></div>
+    <div><strong data-rcon-operation-count>{{ operations_runtime.get('recent', [])|selectattr('domain', 'equalto', 'rcon')|list|length }}</strong><span>最近 RCON 与绑定操作</span></div>
     <div><strong class="runtime-message-count">{{ cache_runtime.get('count', 0) }}</strong><span>最近消息</span></div>
-    <div><strong>{{ error_runtime.get('count', 0) }}</strong><span>功能错误</span></div>
+    <div><strong data-group-error-count>{{ error_runtime.get('recent', [])|selectattr('domain', 'equalto', 'group')|list|length }}</strong><span>群管错误</span></div>
   </div>
   <div class="runtime-panel-grid">
     <div class="runtime-panel-block"><h3>入群审核</h3><p>通过 {{ audit_runtime.get('approved', 0) }} · 拒绝 {{ audit_runtime.get('rejected', 0) }} · 活跃验证 {{ audit_runtime.get('active_challenges', 0) }}</p>
@@ -573,15 +586,25 @@
     <div class="runtime-panel-block"><h3>群消息缓存</h3><p>已同步 {{ cache_runtime.get('count', 0) }} 条。点击成员列表中的“查看消息”可筛选该成员；文字、表情、图片、语音、视频、文件和转发会显示摘要，平台提供的图片链接可直接预览。</p>
       <div class="table-wrap message-cache-table" data-page-size="20"><table><thead><tr><th>时间</th><th>QQ号</th><th>昵称</th><th>内容</th><th>媒体类型</th><th>状态</th><th>撤回信息</th></tr></thead><tbody>{% for row in cache_runtime.get('records', [])[:50] %}<tr data-message-user-id="{{ row.get('user_id') or '' }}" data-message-types="{{ row.get('message_types') or '' }}"><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('user_id') or '-' }}</td><td>{{ row.get('user_name') or '-' }}</td><td class="breakable">{{ row.get('content') or ('[图片]' if row.get('has_image') else '-') }}</td><td>{% if row.get('message_types') %}{% for kind in row.get('message_types').split(',') if kind %}{{ {'face':'表情','image':'图片','record':'语音','video':'视频','file':'文件','forward':'转发','node':'转发','at':'艾特','text':'文字'}.get(kind, kind) }}{% if not loop.last %}、{% endif %}{% endfor %}{% else %}文字{% endif %}{% if row.get('image_count') %} · 图片 {{ row.get('image_count') }}{% endif %}{% if row.get('record_count') %} · 语音 {{ row.get('record_count') }}{% endif %}{% if row.get('video_count') %} · 视频 {{ row.get('video_count') }}{% endif %}{% if row.get('file_count') %} · 文件 {{ row.get('file_count') }}{% endif %}{% if row.get('forward_count') %} · 转发 {{ row.get('forward_count') }}{% endif %}</td><td>{{ '已撤回' if row.get('recalled') else '正常' }}</td><td>{% if row.get('recalled') %}{{ row.get('recall_reason') or '系统撤回' }}{% if row.get('recalled_at_text') %}<br><small>{{ row.get('recalled_at_text') }}</small>{% endif %}{% else %}-{% endif %}</td></tr>{% else %}<tr><td colspan="7" class="muted">暂无消息缓存。只有 Windows 已开启群消息记录并完成同步后，才会显示新消息；历史上未被缓存的消息无法从 QQ 服务器补回。</td></tr>{% endfor %}</tbody></table></div>
     </div>
-    <div class="runtime-panel-block"><h3>功能错误日志</h3><p>Windows 执行失败时记录功能、错误码和简短原因；密码、路径和完整堆栈不会上传。</p>
-      <div class="table-wrap"><table><thead><tr><th>时间</th><th>功能</th><th>操作</th><th>错误码</th><th>原因</th><th>次数</th></tr></thead><tbody>{% for row in error_runtime.get('recent', [])[:30] %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('feature') or '-' }}</td><td>{{ row.get('operation') or '-' }}</td><td><code>{{ row.get('code') or '-' }}</code></td><td class="breakable">{{ row.get('message') or '-' }}</td><td>{{ row.get('count', 1) }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无功能错误记录</td></tr>{% endfor %}</tbody></table></div>
+    <div class="runtime-panel-block"><h3>群管功能错误</h3><p>显示群管功能的错误码和简短原因。RCON 错误在独立日志中查看。</p>
+      <div class="table-wrap"><table><thead><tr><th>时间</th><th>功能</th><th>操作</th><th>错误码</th><th>原因</th><th>次数</th></tr></thead><tbody>{% for row in error_runtime.get('recent', [])[:30] if row.get('domain') != 'rcon' %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('feature') or '-' }}</td><td>{{ row.get('operation') or '-' }}</td><td><code>{{ row.get('code') or '-' }}</code></td><td class="breakable">{{ row.get('message') or '-' }}</td><td>{{ row.get('count', 1) }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无群管错误记录</td></tr>{% endfor %}</tbody></table></div>
     </div>
-    <div class="runtime-panel-block"><h3>群管操作记录</h3><p>与群聊天、终端收发分开保存。可查看签到、重置、SteamID、RCON 及群管操作结果。</p>
-      <div class="collection-toolbar compact-toolbar"><label>功能分类<select data-operation-category><option value="">全部功能</option><option value="签到">签到</option><option value="RCON">RCON</option><option value="SteamID">SteamID</option><option value="入群审核">入群审核</option><option value="成员处理">成员处理</option><option value="黑名单">黑名单</option><option value="撤回">撤回</option><option value="定时任务">定时任务</option><option value="其他">其他</option></select></label><small data-operation-status>Windows 新操作会自动显示。</small></div>
-      <div class="table-wrap"><table><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作</th><th>目标成员</th><th>原因</th></tr></thead><tbody data-runtime-operation-list>{% for row in operations_runtime.get('recent', [])[:50] %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('category') or '其他' }}</td><td>{{ row.get('operator_name') or row.get('operator_id') or '-' }}</td><td>{{ row.get('action') or '-' }}</td><td>{{ row.get('target_name') or row.get('target_id') or '-' }}</td><td class="breakable">{{ row.get('reason') or '-' }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无群管操作记录</td></tr>{% endfor %}</tbody></table></div>
+    <div class="runtime-panel-block"><h3>群管操作记录</h3><p>显示签到、成员管理、审核、黑名单和自动化操作。RCON 与 SteamID 记录在独立分类中。</p>
+      <div class="collection-toolbar compact-toolbar"><label>群管分类<select data-operation-category><option value="">全部群管功能</option><option value="签到">签到</option><option value="入群审核">入群审核</option><option value="成员处理">成员处理</option><option value="黑名单">黑名单</option><option value="撤回">撤回</option><option value="定时任务">定时任务</option><option value="其他">其他</option></select></label><small data-operation-status>Windows 新操作会自动显示。</small></div>
+      <div class="table-wrap"><table><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作</th><th>目标成员</th><th>原因</th></tr></thead><tbody data-runtime-operation-list>{% for row in operations_runtime.get('recent', [])[:50] if row.get('domain') != 'rcon' %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('category') or '其他' }}</td><td>{{ row.get('operator_name') or row.get('operator_id') or '-' }}</td><td>{{ row.get('action') or '-' }}</td><td>{{ row.get('target_name') or row.get('target_id') or '-' }}</td><td class="breakable">{{ row.get('reason') or '-' }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无群管操作记录</td></tr>{% endfor %}</tbody></table></div>
     </div>
   </div>
   {% endif %}
+</section>
+
+<section class="panel management-panel group-section-panel rcon-log-panel" id="rcon-logs" data-group-section-panel="rcon-logs" aria-labelledby="rcon-log-title">
+  <div class="section-heading"><div><h2 id="rcon-log-title">RCON 与 SteamID 日志</h2><p>集中查看服务器命令、玩家绑定和发放查单记录，附带 Windows 返回信息、流水号与功能错误。</p></div><strong class="runtime-live-badge" data-rcon-log-live>自动同步</strong></div>
+  <div class="runtime-panel-block"><h3>服务器与绑定操作</h3><p data-rcon-operation-status>最近同步 {{ operations_runtime.get('recent', [])|selectattr('domain', 'equalto', 'rcon')|list|length }} 条。</p>
+    <div class="table-wrap" data-rcon-operation-table><table><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作</th><th>目标</th><th>返回信息 / 流水号</th></tr></thead><tbody data-rcon-operation-list>{% for row in operations_runtime.get('recent', [])[:50] if row.get('domain') == 'rcon' %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('category') or 'RCON' }}</td><td>{{ row.get('operator_name') or row.get('operator_id') or '-' }}</td><td>{{ row.get('action') or '-' }}</td><td>{{ row.get('target_name') or row.get('target_id') or '-' }}</td><td class="breakable">{{ row.get('reason') or '-' }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无 RCON 或 SteamID 操作记录</td></tr>{% endfor %}</tbody></table></div>
+  </div>
+  <div class="runtime-panel-block"><h3>RCON 异常诊断</h3><p data-rcon-error-status>按功能来源筛选 Windows 错误诊断。</p>
+    <div class="table-wrap"><table><thead><tr><th>时间</th><th>功能</th><th>操作</th><th>错误码</th><th>原因</th><th>次数</th></tr></thead><tbody data-rcon-error-list>{% for row in error_runtime.get('recent', []) if row.get('domain') == 'rcon' %}<tr><td>{{ row.get('timestamp_text') or '-' }}</td><td>{{ row.get('feature') or '-' }}</td><td>{{ row.get('operation') or '-' }}</td><td><code>{{ row.get('code') or '-' }}</code></td><td class="breakable">{{ row.get('message') or '-' }}</td><td>{{ row.get('count', 1) }}</td></tr>{% else %}<tr><td colspan="6" class="muted">暂无 RCON 异常诊断</td></tr>{% endfor %}</tbody></table></div>
+  </div>
 </section>
 
 {% macro entertainment_panel(item, section, panel_id, title, description, field_keys, group_prefix, group_id, csrf_token, can_edit) -%}
@@ -714,7 +737,7 @@
           <summary>{{ heading }}</summary>
           <div class="settings-options">
             {% if item.spec.key == 'rcon' %}
-            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限见「SCUM 服务器 → SteamID 绑定设置」。' if 'sync_card' in keys else '本群管理员或获授权的分群管理员可用 /发放查单 QQ号 流水号 查询发放结果。' }}</small>
+            <small>{{ '成员私聊发送 /绑定SteamID ' ~ group_id ~ ' 17位SteamID。群内提交权限见「RCON 数据 → 玩家与绑定 → SteamID 绑定设置」。' if 'sync_card' in keys else '本群管理员或获授权的分群管理员可用 /发放查单 QQ号 流水号 查询发放结果。' }}</small>
             {% endif %}
             {% for field in item.spec.fields if field.key in keys %}
               {{ setting_field(item, field) }}

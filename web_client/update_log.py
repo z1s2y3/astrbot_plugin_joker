@@ -9,6 +9,16 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.530",
+        "date": "2026-12-24",
+        "title": "群管、RCON 与娱乐导航重构",
+        "items": (
+            "导航分为「群管功能」「RCON 数据」和「娱乐功能」。签到与积分归入群管，抽奖归入娱乐，SteamID 绑定和游戏奖励归入 RCON 数据。",
+            "群功能总览与全局配置同步采用三级分类，常用入口不再重复列出成员管理和聊天记录。",
+            "RCON 与 SteamID 操作日志独立展示服务器返回信息、流水号和 RCON 异常诊断。",
+        ),
+    },
+    {
         "version": "1.11.529",
         "date": "2026-12-24",
         "title": "建家授权改用中文回执",

@@ -317,7 +317,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.529")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.530")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3568,7 +3568,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.529")
+        logger.debug("Joker 插件初始化完成，版本 1.11.530")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -19939,11 +19939,11 @@ class MyPlugin(Star):
         purpose = "world" if command in {"clock", "bunkers"} else "economy"
         channel = self._rcon(group, purpose)
         if not channel.settings.get("enabled"):
-            return "本群尚未启用 RCON，请管理员在「SCUM 服务器 → RCON 通联」开启。"
+            return "本群尚未启用 RCON，请管理员在「RCON 数据 → 服务器连接 → RCON 通联」开启。"
         if not channel.enabled:
             return "本群 RCON 连接配置不完整，请管理员核对所选服务器、端口和密钥。"
         if command != "receipt" and not channel.allows(command):
-            return "本群已关闭该指令，请管理员检查「SCUM 服务器 → RCON 通联」中的功能开关。"
+            return "本群已关闭该指令，请管理员检查「RCON 数据 → 服务器连接 → RCON 通联」中的功能开关。"
 
         parts = message.split()
         if purpose == "world":
@@ -30256,7 +30256,7 @@ class MyPlugin(Star):
             return
 
         if vtype == "steamid" and not self._rcon(group_id).enabled:
-            yield self._yield_plain(event, "请先在「SCUM 服务器 → RCON 通联」启用本群服务器连接。")
+            yield self._yield_plain(event, "请先在「RCON 数据 → 服务器连接 → RCON 通联」启用本群服务器连接。")
             return
         set_verification_settings(group_id, "approval_mode", vtype)
         type_name = {"math": "算数验证", "id": "ID验证", "steamid": "SteamID 私聊验证"}[vtype]
@@ -30280,7 +30280,7 @@ class MyPlugin(Star):
         # 有参数，设置审批模式
         mode = parts[1].lower()
         if mode == "steamid" and not self._rcon(group_id).enabled:
-            yield self._yield_plain(event, "请先在「SCUM 服务器 → RCON 通联」启用本群服务器连接。")
+            yield self._yield_plain(event, "请先在「RCON 数据 → 服务器连接 → RCON 通联」启用本群服务器连接。")
             return
         if mode not in ["direct", "code", "math", "id", "steamid"]:
             yield self._yield_plain(event,"审批模式只能是: direct, code, math, id, steamid")

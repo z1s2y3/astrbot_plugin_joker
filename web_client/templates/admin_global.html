@@ -1,4 +1,5 @@
 {% extends "admin_base.html" %}
+{% from "_workspace.html" import icon %}
 {% set directory = group_navigation(features, global_only=true) %}
 {% block title %}全局配置 · {{ portal_name }}{% endblock %}
 {% block sidebar_extra %}
@@ -6,9 +7,13 @@
   <div class="sidebar-label">全局设置</div>
   <nav class="sidebar-nav" aria-label="全局设置">
     <a class="sidebar-link" href="#global-general">基础设置</a>
-    {% for category, symbol, entries in directory %}
-    <div class="sidebar-label">{{ category }}</div>
-    {% for target, label, item in entries %}<a class="sidebar-link" href="#global-{{ item.spec.key }}">{{ label }}</a>{% endfor %}
+    {% for domain_key, domain, symbol, sections in directory %}
+    <div class="sidebar-label">{{ domain }}</div>
+    {% for section, entries in sections %}
+    {% if entries %}<details class="global-nav-subcategory"><summary>{{ section }}</summary>
+      {% for target, label, item in entries %}<a class="sidebar-link" href="#global-{{ item.spec.key }}">{{ label }}</a>{% endfor %}
+    </details>{% endif %}
+    {% endfor %}
     {% endfor %}
   </nav>
 </section>
@@ -31,9 +36,12 @@
   <button class="button secondary" type="submit">保存全局基础设置</button></fieldset></form>
 </section>
 
-{% for category, symbol, entries in directory %}
+{% for domain_key, domain, symbol, sections in directory %}
 <section class="global-feature-section">
-<div class="section-heading"><h2>{{ category }}</h2></div>
+<div class="section-heading"><h2>{{ icon(symbol) }}{{ domain }}</h2></div>
+{% for section, entries in sections if entries %}
+<section class="global-feature-subsection">
+<h3>{{ section }}</h3>
 <div class="feature-grid">
 {% for target, label, item in entries %}<article class="feature-card" id="global-{{ item.spec.key }}">
   <div class="feature-title"><div><h3>{{ label }}</h3><p>{{ item.spec.description }}</p></div>{% if item['values'].get('enabled') %}<span class="pill active">✅️ 默认开启</span>{% else %}<span class="pill">❌️ 默认关闭</span>{% endif %}</div>
@@ -48,5 +56,7 @@
   <button class="button secondary wide" type="submit">保存全局{{ label }}</button></fieldset></form>
 </article>{% endfor %}
 </div></section>
+{% endfor %}
+</section>
 {% endfor %}
 {% endblock %}

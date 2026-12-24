@@ -1,7 +1,7 @@
-"""Shared directory for the group sidebar and the feature overview."""
+"""Shared, three-domain directory for group and global configuration pages."""
 
 FEATURE_LABELS = {
-    "stats": "签到设置",
+    "stats": "签到与积分",
     "sub_admin": "分群管理员",
     "timed_message": "定时任务",
     "entertainment": "娱乐总设置",
@@ -9,44 +9,66 @@ FEATURE_LABELS = {
     "message_cache": "消息缓存设置",
 }
 
-# Feature keys resolve against the live schema. Other entries name individual
-# panels or subviews, which do not count as separate feature switches.
-GROUP_SECTIONS = (
-    ("群设置与指令", "settings", (
-        "group_config", ("group-commands", "本群实际指令"),
-        ("command-editor", "编辑指令名称"), ("clone-config", "复制配置"),
-    )),
-    ("成员与入群", "users", (
-        ("member-management", "成员管理"), "sub_admin", "audit", "welcome",
-    )),
-    ("群安全与处置", "shield-check", (
-        "keyword_filter", "recall", "mute", "kick", "blacklist", ("blacklist-data", "黑名单记录"),
-    )),
-    ("回复与自动化", "message-square", (
-        "reply", "player_reply", "ai_reply", "timed_message", "text_to_image",
-    )),
-    ("SCUM 服务器", "plug", (
-        "rcon", ("steam-binding", "SteamID 绑定设置"), ("steam-bindings", "SteamID 绑定列表"),
-        "gift_stock", "bunker_calculator",
-    )),
-    ("签到与抽奖", "list", (
-        "stats", ("signin-profiles", "签到方案"), ("signin-records", "签到记录"), ("stats-data", "签到数据"),
-        "lottery", ("lottery-awards", "抽奖奖项"), ("lottery-campaigns", "抽奖活动"),
-    )),
-    ("互动游戏", "layout-dashboard", (
-        "entertainment", ("entertainment-dice", "骰子"), ("entertainment-rps", "猜拳"),
-        ("entertainment-random", "随机选择"), ("entertainment-coin", "抛硬币"),
-    )),
-    ("影音与日常", "music", (
-        ("entertainment-music", "点歌"), ("entertainment-video", "视频搜索"),
-        ("entertainment-like", "QQ 点赞"), ("entertainment-fortune", "今日运势"),
-        ("entertainment-luck", "幸运数字"), ("entertainment-answer", "答案之书"),
-        ("entertainment-time", "当前时间"),
-    )),
-    ("消息与记录", "history", (
-        ("group-message-history", "聊天记录"), "message_cache",
-        ("console-log", "群消息收发"), ("runtime-data", "群管运行记录"),
-    )),
+# Each domain contains sections, and each section contains feature switches or
+# group-only panels. Keep this as the single source for both the sidebar and
+# the searchable feature directory.
+GROUP_DOMAINS = (
+    (
+        "group-management", "群管功能", "shield-check", (
+            ("基础设置与指令", (
+                "group_config", ("group-commands", "本群实际指令"),
+                ("command-editor", "编辑指令名称"), ("clone-config", "复制配置"),
+            )),
+            ("成员与入群", (
+                ("member-management", "成员管理"), "sub_admin", "audit", "welcome",
+            )),
+            ("安全与处置", (
+                "keyword_filter", "recall", "mute", "kick", "blacklist",
+                ("blacklist-data", "黑名单记录"),
+            )),
+            ("回复与自动化", (
+                "reply", "player_reply", "ai_reply", "timed_message", "text_to_image",
+            )),
+            ("签到与积分", (
+                "stats", ("signin-profiles", "签到方案"),
+                ("signin-records", "签到记录"), ("stats-data", "签到数据"),
+            )),
+            ("群消息与记录", (
+                ("group-message-history", "聊天记录"), "message_cache",
+                ("console-log", "群消息收发"), ("runtime-data", "群管运行记录"),
+            )),
+        ),
+    ),
+    (
+        "rcon-data", "RCON 数据", "plug", (
+            ("服务器连接", ("rcon", "bunker_calculator")),
+            ("玩家与绑定", (
+                ("steam-binding", "SteamID 绑定设置"),
+                ("steam-bindings", "SteamID 绑定列表"),
+            )),
+            ("游戏奖励", ("gift_stock",)),
+            ("操作与异常日志", (("rcon-logs", "RCON 与 SteamID 日志"),)),
+        ),
+    ),
+    (
+        "entertainment", "娱乐功能", "music", (
+            ("互动游戏", (
+                "entertainment", ("entertainment-dice", "骰子"),
+                ("entertainment-rps", "猜拳"), ("entertainment-random", "随机选择"),
+                ("entertainment-coin", "抛硬币"),
+            )),
+            ("抽奖活动", (
+                "lottery", ("lottery-awards", "抽奖奖项"),
+                ("lottery-campaigns", "抽奖活动"),
+            )),
+            ("影音与日常", (
+                ("entertainment-music", "点歌"), ("entertainment-video", "视频搜索"),
+                ("entertainment-like", "QQ 点赞"), ("entertainment-fortune", "今日运势"),
+                ("entertainment-luck", "幸运数字"), ("entertainment-answer", "答案之书"),
+                ("entertainment-time", "当前时间"),
+            )),
+        ),
+    ),
 )
 
 
@@ -54,31 +76,38 @@ def group_navigation(features, can_view_console=False, clone_sources=(), *, glob
     remaining = {item["spec"].key: item for item in features}
     entertainment = remaining.get("entertainment")
     stats = remaining.get("stats")
-    sections = []
-    for title, icon, keys in GROUP_SECTIONS:
-        entries = []
-        for key in keys:
-            if isinstance(key, str):
-                item = remaining.pop(key, None)
-                if item:
-                    entries.append(("feature-" + key, FEATURE_LABELS.get(key, item["spec"].label), item))
-                continue
-            if global_only:
-                continue
-            target, label = key
-            if target == "console-log" and not can_view_console:
-                continue
-            if target == "clone-config" and not clone_sources:
-                continue
-            if target.startswith("entertainment-") and not entertainment:
-                continue
-            if target in {"steam-binding", "steam-bindings", "signin-profiles", "signin-records", "stats-data"} and not stats:
-                continue
-            entries.append((target, label, None))
-        if entries:
-            sections.append((title, icon, entries))
+    domains = []
+    for domain_key, title, icon, sections in GROUP_DOMAINS:
+        visible_sections = []
+        for section_title, keys in sections:
+            entries = []
+            for key in keys:
+                if isinstance(key, str):
+                    item = remaining.pop(key, None)
+                    if item:
+                        entries.append(("feature-" + key, FEATURE_LABELS.get(key, item["spec"].label), item))
+                    continue
+                if global_only:
+                    continue
+                target, label = key
+                if target == "console-log" and not can_view_console:
+                    continue
+                if target == "clone-config" and not clone_sources:
+                    continue
+                if target.startswith("entertainment-") and not entertainment:
+                    continue
+                if target in {"steam-binding", "steam-bindings", "signin-profiles", "signin-records", "stats-data"} and not stats:
+                    continue
+                entries.append((target, label, None))
+            if entries:
+                visible_sections.append((section_title, entries))
+        if visible_sections:
+            domains.append((domain_key, title, icon, visible_sections))
     if remaining:
-        sections.append(("其他功能", "settings", [
-            ("feature-" + key, item["spec"].label, item) for key, item in remaining.items()
+        domains.append(("other", "其他群管功能", "settings", [
+            ("其他功能", [
+                ("feature-" + key, item["spec"].label, item)
+                for key, item in remaining.items()
+            ])
         ]))
-    return sections
+    return domains

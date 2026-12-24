@@ -373,7 +373,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     ),
     FeatureSpec(
         "rcon", "RCON 通联",
-        "管理本群的 SCUM 服务器，按用途选择连接并设置指令权限。",
+        "管理本群的 RCON 服务器连接，按用途选择服务器并设置指令权限。",
         (
             b("enabled", "启用本群 RCON 通联", group_only=True),
             FieldSpec("rcon_ip", "服务器 IP", "string", "", "填写公网 IPv4 地址", max_length=15, group_only=True),

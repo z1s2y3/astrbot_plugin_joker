@@ -278,9 +278,15 @@ document.addEventListener("submit", (event) => {
       // Keep only the active category expanded, including after a save or a deep link.
       const navigation = document.querySelector(".group-nav-compact");
       navigation?.querySelectorAll(".group-nav-category").forEach((category) => {
-        category.open = [...category.querySelectorAll("a")].some(
+        const selected = [...category.querySelectorAll("a")].some(
           (link) => link.dataset.groupSectionSwitch === key
         );
+        category.open = selected;
+        category.querySelectorAll(".group-nav-subcategory").forEach((subcategory) => {
+          subcategory.open = selected && [...subcategory.querySelectorAll("a")].some(
+            (link) => link.dataset.groupSectionSwitch === key
+          );
+        });
       });
       switches.forEach((link) => {
         const selected = link.dataset.groupSectionSwitch === key;
@@ -354,15 +360,21 @@ document.addEventListener("submit", (event) => {
       }
       const filterDirectory = () => {
         const query = featureSearch.value.trim().toLowerCase();
-        for (const section of directory.children) {
-          const title = section.querySelector("h3").textContent;
-          const links = [...section.querySelectorAll("a")];
-          for (const link of links) {
-            const label = link.querySelector("span").textContent;
-            const keywords = [title, label, link.title, link.dataset.keywords].join(" ").toLowerCase();
-            link.hidden = !keywords.includes(query);
+        for (const domain of directory.querySelectorAll(".directory-domain")) {
+          const domainTitle = domain.querySelector(":scope > h3")?.textContent || "";
+          for (const section of domain.querySelectorAll(".directory-section")) {
+            const sectionTitle = section.querySelector("h4")?.textContent || "";
+            const links = [...section.querySelectorAll("a")];
+            for (const link of links) {
+              const label = link.querySelector("span")?.textContent || "";
+              const keywords = [domainTitle, sectionTitle, label, link.title, link.dataset.keywords]
+                .join(" ").toLowerCase();
+              link.hidden = !keywords.includes(query);
+            }
+            section.hidden = links.every((link) => link.hidden);
           }
-          section.hidden = links.every((link) => link.hidden);
+          domain.hidden = [...domain.querySelectorAll(".directory-section")]
+            .every((section) => section.hidden);
         }
         empty.hidden = !!directory.querySelector("a:not([hidden])");
       };
@@ -1673,6 +1685,14 @@ const initGroupCollectionSearch = () => {
     const operationBody = panel.querySelector("[data-runtime-operation-list]");
     const operationCategory = panel.querySelector("[data-operation-category]");
     const operationStatus = panel.querySelector("[data-operation-status]");
+    const groupOperationCount = panel.querySelector("[data-group-operation-count]");
+    const groupErrorCount = panel.querySelector("[data-group-error-count]");
+    const rconOperationBody = document.querySelector("[data-rcon-operation-list]");
+    const rconOperationCount = panel.querySelector("[data-rcon-operation-count]");
+    const rconOperationStatus = document.querySelector("[data-rcon-operation-status]");
+    const rconErrorBody = document.querySelector("[data-rcon-error-list]");
+    const rconErrorStatus = document.querySelector("[data-rcon-error-status]");
+    const rconBadge = document.querySelector("[data-rcon-log-live]");
     let version = "";
     let inFlight = false;
     let allMessages = [];
@@ -1696,14 +1716,18 @@ const initGroupCollectionSearch = () => {
       if (!(operationBody instanceof HTMLElement)) return;
       const wanted = operationCategory instanceof HTMLSelectElement ? operationCategory.value : "";
       const records = Array.isArray(operations?.recent) ? operations.recent : [];
-      const visible = records.filter((item) => !wanted || String(item?.category || "其他") === wanted);
+      const groupRecords = records.filter((item) => item?.domain !== "rcon");
+      const visible = groupRecords.filter((item) => !wanted || String(item?.category || "其他") === wanted);
+      if (groupOperationCount instanceof HTMLElement) {
+        groupOperationCount.textContent = String(groupRecords.length);
+      }
       operationBody.replaceChildren();
       if (!visible.length) {
         const row = document.createElement("tr");
         const cell = document.createElement("td");
         cell.colSpan = 6;
         cell.className = "muted";
-        cell.textContent = records.length ? "没有符合当前功能分类的群管操作。" : "暂无群管操作记录";
+        cell.textContent = groupRecords.length ? "没有符合当前功能分类的群管操作。" : "暂无群管操作记录";
         row.append(cell);
         operationBody.append(row);
       } else {
@@ -1722,7 +1746,83 @@ const initGroupCollectionSearch = () => {
         operationBody.append(fragment);
       }
       if (operationStatus instanceof HTMLElement) {
-        operationStatus.textContent = `已同步 ${records.length} 条群管操作${wanted ? `；当前：${wanted}` : ""}`;
+        operationStatus.textContent = `已同步 ${groupRecords.length} 条群管操作${wanted ? `；当前：${wanted}` : ""}`;
+      }
+    };
+    const renderRconLogs = (operations, errors) => {
+      const records = Array.isArray(operations?.recent) ? operations.recent : [];
+      const rconRecords = records.filter((item) => item?.domain === "rcon");
+      if (rconOperationCount instanceof HTMLElement) {
+        rconOperationCount.textContent = String(rconRecords.length);
+      }
+      if (rconOperationBody instanceof HTMLElement) {
+        rconOperationBody.replaceChildren();
+        if (!rconRecords.length) {
+          const row = document.createElement("tr");
+          const cell = document.createElement("td");
+          cell.colSpan = 6;
+          cell.className = "muted";
+          cell.textContent = "暂无 RCON 或 SteamID 操作记录";
+          row.append(cell);
+          rconOperationBody.append(row);
+        } else {
+          const fragment = document.createDocumentFragment();
+          rconRecords.slice(0, 100).forEach((item) => {
+            if (!item || typeof item !== "object") return;
+            const row = document.createElement("tr");
+            appendCell(row, item.timestamp_text || item.timestamp);
+            appendCell(row, item.category || "RCON");
+            appendCell(row, item.operator_name || item.operator_id);
+            appendCell(row, item.action);
+            appendCell(row, item.target_name || item.target_id);
+            appendCell(row, item.reason, "breakable");
+            fragment.append(row);
+          });
+          rconOperationBody.append(fragment);
+        }
+      }
+      if (rconOperationStatus instanceof HTMLElement) {
+        rconOperationStatus.textContent = `最近同步 ${rconRecords.length} 条 RCON 与 SteamID 操作。`;
+      }
+
+      const diagnostics = Array.isArray(errors?.recent) ? errors.recent : [];
+      const rconErrors = diagnostics.filter((item) => item?.domain === "rcon");
+      const groupErrors = diagnostics.filter((item) => item?.domain !== "rcon");
+      if (groupErrorCount instanceof HTMLElement) {
+        groupErrorCount.textContent = String(groupErrors.length);
+      }
+      if (rconErrorBody instanceof HTMLElement) {
+        rconErrorBody.replaceChildren();
+        if (!rconErrors.length) {
+          const row = document.createElement("tr");
+          const cell = document.createElement("td");
+          cell.colSpan = 6;
+          cell.className = "muted";
+          cell.textContent = "暂无 RCON 异常诊断";
+          row.append(cell);
+          rconErrorBody.append(row);
+        } else {
+          const fragment = document.createDocumentFragment();
+          rconErrors.slice(0, 100).forEach((item) => {
+            if (!item || typeof item !== "object") return;
+            const row = document.createElement("tr");
+            appendCell(row, item.timestamp_text || item.timestamp);
+            appendCell(row, item.feature);
+            appendCell(row, item.operation);
+            appendCell(row, item.code);
+            appendCell(row, item.message, "breakable");
+            appendCell(row, item.count || 1);
+            fragment.append(row);
+          });
+          rconErrorBody.append(fragment);
+        }
+      }
+      if (rconErrorStatus instanceof HTMLElement) {
+        rconErrorStatus.textContent = `${rconErrors.length} 条 RCON 异常诊断。`;
+      }
+      if (rconBadge instanceof HTMLElement) {
+        rconBadge.textContent = "已自动同步";
+        rconBadge.classList.remove("is-error");
       }
     };
     const renderMessages = (records) => {
@@ -1830,6 +1930,7 @@ const initGroupCollectionSearch = () => {
           renderMessages(payload.runtime.message_cache?.records || []);
           window.__jokerRuntimeOperations = payload.runtime.operations || {};
           renderOperations(window.__jokerRuntimeOperations);
+          renderRconLogs(window.__jokerRuntimeOperations, payload.runtime.errors || {});
           if (badge instanceof HTMLElement) {
             badge.textContent = "已自动同步";
             badge.classList.remove("is-error");
@@ -1840,6 +1941,11 @@ const initGroupCollectionSearch = () => {
           badge.textContent = "同步重试中";
           badge.title = error?.message || "运行数据接口暂时不可用";
           badge.classList.add("is-error");
+        }
+        if (rconBadge instanceof HTMLElement) {
+          rconBadge.textContent = "同步重试中";
+          rconBadge.title = error?.message || "运行数据接口暂时不可用";
+          rconBadge.classList.add("is-error");
         }
       } finally {
         inFlight = false;

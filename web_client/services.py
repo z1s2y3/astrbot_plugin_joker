@@ -2475,6 +2475,26 @@ def _normalize_runtime_rows(panel: str, rows: object) -> list[dict[str, Any]]:
             row["last_sent_time_text"] = _format_runtime_timestamp(
                 row.get("last_sent_time", 0), "-"
             )
+        if panel == "operations":
+            category = str(row.get("category", "")).strip()
+            action = str(row.get("action", "")).casefold()
+            row["domain"] = (
+                "rcon"
+                if category in {"RCON", "SteamID"}
+                or action.startswith("rcon ")
+                or "steamid" in action
+                else "group"
+            )
+        elif panel == "errors":
+            feature = str(row.get("feature", "")).casefold()
+            operation = str(row.get("operation", "")).casefold()
+            row["domain"] = (
+                "rcon"
+                if feature in {"rcon", "scum"}
+                or operation.startswith("rcon_")
+                or "steamid" in operation
+                else "group"
+            )
         result.append(row)
     # The Windows side normally sends these feeds newest-first, but sorting at
     # the Linux rendering boundary also handles older snapshots and database
