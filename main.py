@@ -175,7 +175,12 @@ from .auth import (
 from .qqadmin.send_guard import can_send_group_message, auth_allows_group_message
 from .qqadmin.console_log import print_group_action, print_private_action
 from .qqadmin.feature_diagnostics import record_feature_error
-from .qqadmin.member_identity import apply_member_name_prefix, strip_member_name_prefix
+from .qqadmin.member_identity import (
+    apply_member_name_prefix,
+    steam_card_display_name,
+    strip_member_name_prefix,
+)
+from .qqadmin.steam_signin import refresh_steam_binding_name
 from .qqadmin.task_scheduler import BackgroundTaskScheduler
 from .feature_catalog import (
     CONFIGURABLE_FEATURES,
@@ -317,7 +322,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.531")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.532")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -3401,7 +3406,8 @@ class MyPlugin(Star):
         # Member card/title updates are best-effort background work. Never
         # block a normal message or command on a slow NapCat profile request.
         self._member_identity_tasks = set()
-        self._member_identity_task_keys = set()
+        self._member_identity_events = {}
+        self._steam_card_queries = asyncio.Semaphore(4)
         # SteamID enforcement must never hold the inbound message pipeline on
         # a slow/rejected NapCat moderation request.
         self._steam_enforcement_tasks = set()
@@ -3568,7 +3574,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.531")
+        logger.debug("Joker 插件初始化完成，版本 1.11.532")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -15566,7 +15572,8 @@ class MyPlugin(Star):
             pending_card = self._pending_group_card_updates.pop(
                 f"{group_id}:{user_id}", None
             )
-        if isinstance(pending_card, dict):
+        force_game_name = self._force_steam_game_name_enabled(group_id)
+        if isinstance(pending_card, dict) and not force_game_name:
             expires_at = float(pending_card.get("expires_at", 0) or 0)
             if expires_at > time.time():
                 game_name = str(pending_card.get("name", "") or "").strip()
@@ -15587,7 +15594,9 @@ class MyPlugin(Star):
         # returning member. Apply it as soon as the join notice arrives so a
         # rejoin does not wait for another SteamID verification message.
         try:
-            retained_binding = get_steam_binding(group_id, user_id=user_id) or {}
+            retained_binding = (
+                {} if force_game_name else get_steam_binding(group_id, user_id=user_id) or {}
+            )
             retained_game_name = str(
                 retained_binding.get("user_name", "") or ""
             ).strip()
@@ -15693,9 +15702,15 @@ class MyPlugin(Star):
 
         # Apply explicitly configured member card/title rules after blacklist
         # admission checks and before welcome/audit messaging.
-        await self._apply_member_identity_policy(
-            group_id, user_id, self._get_event_self_id(event)
-        )
+        if force_game_name:
+            # A fresh RCON lookup must not delay welcome or admission checks.
+            self._schedule_member_identity_policy(
+                group_id, user_id, self._get_event_self_id(event)
+            )
+        else:
+            await self._apply_member_identity_policy(
+                group_id, user_id, self._get_event_self_id(event)
+            )
 
         # ==================== 新成员自动禁言 ====================
         # The policy is kept in the per-group mute feature and its legacy
@@ -20007,16 +20022,20 @@ class MyPlugin(Star):
             ):
                 value = str(source.get(key, "") or "").strip()
                 if value:
-                    return value[:60]
+                    return value[:128]
         return ""
 
-    async def _set_group_card_from_game_name(
-        self, group_id: str, user_id: str, game_name: str, bot=None
-    ) -> bool:
-        """Set the QQ group card after a SteamID admission succeeds."""
-        game_name = str(game_name or "").strip()[:60]
+    def _force_steam_game_name_enabled(self, group_id: str) -> bool:
+        stats = get_group_feature_detail(group_id, "stats", self.config) or {}
+        return isinstance(stats, dict) and stats.get("force_steam_game_name") is True
+
+    def _steam_group_card_text(self, group_id: str, user_id: str, game_name: str) -> str:
+        """Shorten the display name only, before applying the group prefix."""
+        game_name = str(game_name or "").strip()
         if not game_name:
-            return False
+            return ""
+        if self._force_steam_game_name_enabled(group_id):
+            game_name = steam_card_display_name(game_name)
         try:
             detail = get_group_feature_detail(group_id, "group_config", self.config)
             name_prefix = str(
@@ -20033,26 +20052,37 @@ class MyPlugin(Star):
                 }
             else:
                 include_prefix_for_admins = bool(include_prefix_for_admins)
-            is_admin_member = self._cached_member_role(group_id, user_id) in {"admin", "owner"}
-            if name_prefix and (include_prefix_for_admins or not is_admin_member):
+            if name_prefix and (
+                include_prefix_for_admins
+                or self._cached_member_role(group_id, user_id) not in {"admin", "owner"}
+            ):
                 game_name = apply_member_name_prefix(name_prefix, game_name)
         except Exception:
             # A missing legacy group config must not block SteamID binding;
             # the unprefixed game name remains a valid fallback.
             pass
+        return game_name[:60]
+
+    async def _set_group_card_from_game_name(
+        self, group_id: str, user_id: str, game_name: str, bot=None
+    ) -> str:
+        """Return the actual QQ card on success, including any prefix."""
+        card = self._steam_group_card_text(group_id, user_id, game_name)
+        if not card:
+            return ""
         try:
             client = bot if callable(getattr(bot, "call_action", None)) else None
             if client is None:
                 client = self._get_group_action_client(group_id)
             if client is None:
-                return False
+                return ""
             result = self._normalize_action_result(await client.call_action(
                 action="set_group_card",
                 group_id=int(group_id),
                 user_id=int(user_id),
-                card=game_name,
+                card=card,
             ))
-            return self._api_result_succeeded(result)
+            return card if self._api_result_succeeded(result) else ""
         except Exception as exc:
             logger.warning(
                 "设置 Steam 游戏名群名片失败 group=%s user=%s error=%s",
@@ -20060,10 +20090,30 @@ class MyPlugin(Star):
                 user_id,
                 type(exc).__name__,
             )
-            return False
+            return ""
 
     def _steam_name_as_group_card_enabled(self, group_id: str) -> bool:
-        return self._rcon(group_id).allows("sync_card")
+        channel = self._rcon(group_id)
+        return channel.allows("sync_card") or (
+            channel.enabled and self._force_steam_game_name_enabled(group_id)
+        )
+
+    async def _binding_card_status(
+        self, group_id: str, user_id: str, game_name: str, bot
+    ) -> str:
+        if not game_name or not self._steam_name_as_group_card_enabled(group_id):
+            return ""
+        card = await self._set_group_card_from_game_name(
+            group_id, user_id, game_name, bot=bot
+        )
+        if card:
+            return "\n群名片已设置为：" + card
+        if self._force_steam_game_name_enabled(group_id):
+            return "\n群名片暂未设置成功，入群或发言时将自动重试。"
+        self._queue_group_card_update(group_id, user_id, game_name, bot=bot)
+        return "\n群名片将在成员状态刷新后重试设置为：" + self._steam_group_card_text(
+            group_id, user_id, game_name
+        )
 
     def _queue_group_card_update(
         self, group_id: str, user_id: str, game_name: str, bot=None
@@ -20789,19 +20839,10 @@ class MyPlugin(Star):
             self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, code or "提交失败")
 
         # Repeating the same binding can repair a failed group card update.
-        if (
-            (result.get("success") or code == "already_bound")
-            and game_name
-            and channel.allows("sync_card")
-        ):
-            bot = getattr(event, "bot", None)
-            if await self._set_group_card_from_game_name(
-                group_id, user_id, game_name, bot=bot
-            ):
-                message += "\n群名片已设置为：" + game_name
-            else:
-                self._queue_group_card_update(group_id, user_id, game_name, bot=bot)
-                message += "\n群名片将在成员状态刷新后重试设置为：" + game_name
+        if result.get("success") or code == "already_bound":
+            message += await self._binding_card_status(
+                group_id, user_id, game_name, getattr(event, "bot", None)
+            )
         yield self._yield_plain(event, message.replace(submitted_value, display_id))
         event.stop_event()
 
@@ -22140,6 +22181,71 @@ class MyPlugin(Star):
                 type(exc).__name__,
             )
 
+    async def _forced_steam_card_change(
+        self, group_id: str, user_id: str, account_id: str, binding: dict, client
+    ) -> str:
+        """Return a replacement only for a confirmed, mismatched group card."""
+        steam_id = binding["steam_id"]
+        async with self._steam_card_queries:
+            channel = self._rcon(group_id)
+            if not channel.enabled or not self._force_steam_game_name_enabled(group_id):
+                return ""
+            try:
+                player = await channel.player(steam_id)
+            except RconError:
+                return ""
+        game_name = self._steam_player_name_from_validation({"player": player})
+        if not game_name or game_name in {steam_id, user_id}:
+            return ""
+
+        # An empty card is a real edit. A missing card needs a fresh lookup,
+        # since AstrBot's sender.nickname may already contain the group card.
+        event = self._member_identity_events.get((account_id, group_id, user_id))
+        payload = self._get_event_raw_payload(event) if event else {}
+        sender = payload.get("sender") or getattr(
+            getattr(event, "message_obj", None), "sender", None
+        )
+        card = (
+            sender.get("card")
+            if isinstance(sender, dict)
+            else getattr(sender, "card", None)
+        )
+        if card is None:
+            response = await client.call_action(
+                action="get_group_member_info",
+                group_id=int(group_id),
+                user_id=int(user_id),
+                no_cache=True,
+            )
+            if not isinstance(response, dict) or not self._api_result_succeeded(
+                response
+            ):
+                return ""
+            member = response.get("data", response)
+            if (
+                not isinstance(member, dict)
+                or str(member.get("user_id", "")) != user_id
+                or str(member.get("group_id", group_id)) != group_id
+            ):
+                return ""
+            card = member.get("card", "")
+
+        # Binding and connection settings can change during either API call.
+        current = get_steam_binding(group_id, user_id=user_id) or {}
+        if (
+            current.get("steam_id") != steam_id
+            or self._rcon(group_id).settings != channel.settings
+            or not self._force_steam_game_name_enabled(group_id)
+            or not self._portal_execution_client_allowed()
+            or not self._can_send_group_message(group_id)
+        ):
+            return ""
+        if current.get("user_name") != game_name:
+            if not refresh_steam_binding_name(group_id, user_id, steam_id, game_name):
+                return ""
+        expected = self._steam_group_card_text(group_id, user_id, game_name)
+        return expected if card != expected else ""
+
     async def _apply_member_identity_policy(
         self, group_id: str, user_id: str, account_id: str = ""
     ) -> None:
@@ -22169,8 +22275,14 @@ class MyPlugin(Star):
                 }
             return bool(value)
 
+        binding = get_steam_binding(group_id, user_id=user_id) or {}
+        force_game_name = bool(
+            binding.get("steam_id")
+        ) and self._force_steam_game_name_enabled(group_id)
         if not config_bool(detail.get("enabled"), True):
-            return
+            if not force_game_name:
+                return
+            detail = {}
         # The portal exposes independent switches for automatic card and
         # special-title updates.  Manual command changes are still persisted
         # even when a switch is off; ordinary messages only apply a rule when
@@ -22188,7 +22300,6 @@ class MyPlugin(Star):
             include_prefix_for_admins = bool(include_prefix_for_admins)
         if not include_prefix_for_admins and self._cached_member_role(group_id, user_id) in {"admin", "owner"}:
             return
-        binding = get_steam_binding(group_id, user_id=user_id) or {}
         bound_name = str(binding.get("user_name", "") or "").strip()
         member_name = (
             bound_name
@@ -22211,10 +22322,15 @@ class MyPlugin(Star):
             if config_bool(detail.get("auto_member_title"), False)
             else None
         )
-        if not name and not title:
+        if not force_game_name and not name and not title:
             return
         try:
-            client = self._get_group_action_client(group_id, account_id)
+            event = self._member_identity_events.get((account_id, group_id, user_id))
+            client = (
+                self._get_event_action_client(event, group_id)
+                if event is not None
+                else self._get_group_action_client(group_id, account_id)
+            )
         except Exception as exc:
             logger.debug(
                 "获取群成员身份策略客户端失败 group=%s user=%s error=%s",
@@ -22225,6 +22341,10 @@ class MyPlugin(Star):
             return
         if not client:
             return
+        if force_game_name:
+            name = await self._forced_steam_card_change(
+                group_id, user_id, account_id, binding, client
+            )
         now = time.monotonic()
         cache = getattr(self, "_member_identity_apply_cache", {})
 
@@ -22232,11 +22352,13 @@ class MyPlugin(Star):
 
         async def apply_action(kind: str, value: str, action: str, **params) -> None:
             cache_key = (account_id or "default", group_id, user_id, kind, value)
-            cached_at = cache.get(cache_key)
+            # A fresh mismatch overrides the normal six-hour success cache.
+            cached_at = cache.get(cache_key) if kind != "steam_card" else None
             if cached_at and now - cached_at < getattr(self, "_member_identity_cache_ttl", 21600):
                 return
             failed_at = failure_cache.get(cache_key)
-            if failed_at and now - failed_at < 600:
+            cooldown = 30 if kind == "steam_card" else 600
+            if failed_at and now - failed_at < cooldown:
                 return
             try:
                 # NapCat/aiocqhttp may return an empty body for a successful
@@ -22248,7 +22370,8 @@ class MyPlugin(Star):
                 )
                 if not self._api_result_succeeded(result):
                     raise RuntimeError(self._onebot_failure_detail(result))
-                cache[cache_key] = now
+                if kind != "steam_card":
+                    cache[cache_key] = now
                 failure_cache.pop(cache_key, None)
             except Exception as exc:
                 # Do not make ordinary messages fail when a platform denies a
@@ -22283,9 +22406,10 @@ class MyPlugin(Star):
             return rendered[:60]
 
         if name:
-            name = render_identity(name)
+            if not force_game_name:
+                name = render_identity(name)
             await apply_action(
-                "name",
+                "steam_card" if force_game_name else "name",
                 name,
                 "set_group_card",
                 group_id=int(group_id),
@@ -22317,7 +22441,7 @@ class MyPlugin(Star):
         self._member_identity_failure_cache = failure_cache
 
     def _schedule_member_identity_policy(
-        self, group_id: str, user_id: str, account_id: str = ""
+        self, group_id: str, user_id: str, account_id: str = "", *, event=None
     ) -> None:
         """Apply group-card rules without delaying message/command handling."""
         group_id = self._normalize_positive_id(group_id)
@@ -22325,10 +22449,13 @@ class MyPlugin(Star):
         account_id = self._normalize_positive_id(account_id)
         if not group_id or not user_id:
             return
-        key = f"{account_id or 'default'}:{group_id}:{user_id}"
-        if key in self._member_identity_task_keys:
+        key = (account_id, group_id, user_id)
+        if key in self._member_identity_events:
+            # Coalesce bursts, retaining the latest card during an RCON lookup.
+            if event is not None:
+                self._member_identity_events[key] = event
             return
-        self._member_identity_task_keys.add(key)
+        self._member_identity_events[key] = event
 
         async def runner() -> None:
             try:
@@ -22343,7 +22470,7 @@ class MyPlugin(Star):
                     exc_info=True,
                 )
             finally:
-                self._member_identity_task_keys.discard(key)
+                self._member_identity_events.pop(key, None)
 
         task = asyncio.create_task(runner())
         self._member_identity_tasks.add(task)
@@ -22367,6 +22494,7 @@ class MyPlugin(Star):
             f"群资料状态｜群 {group_id}",
             f"机器人群主：{'是' if bot_is_owner else '否或暂时无法确认'}",
             f"自动群名片：{'开启' if bool(detail.get('auto_member_name', False)) else '关闭'}",
+            f"强制使用游戏名：{'开启' if self._force_steam_game_name_enabled(group_id) else '关闭'}",
             f"群名片全局前缀：{str(detail.get('member_name_prefix', '') or '') or '未设置'}",
             f"前缀修改管理员：{'是' if bool(detail.get('member_name_prefix_include_admins', True)) else '否'}",
             f"自动称号：{'开启' if bool(detail.get('auto_member_title', False)) else '关闭'}",
@@ -22409,6 +22537,7 @@ class MyPlugin(Star):
         strip_prefix = str(strip_prefix or "").strip()
         if not rules and not name_prefix and not strip_prefix:
             return 0, 0, "", False
+        force_game_name = self._force_steam_game_name_enabled(group_id)
         try:
             binding_by_user = {
                 str(item.get("user_id", "")).strip(): item
@@ -22454,7 +22583,9 @@ class MyPlugin(Star):
             ).strip() or target
             if strip_prefix:
                 base_name = strip_member_name_prefix(strip_prefix, base_name)
-            if value:
+            if force_game_name and bound_name:
+                value = steam_card_display_name(bound_name)
+            elif value:
                 value = (
                     str(value)
                     .replace("{user_id}", target)
@@ -25551,8 +25682,12 @@ class MyPlugin(Star):
             )
             if binding_is_usable:
                 binding_record = binding.get("binding")
-                if isinstance(binding_record, dict):
-                    game_name = game_name or str(
+                if (
+                    not game_name
+                    and isinstance(binding_record, dict)
+                    and not self._force_steam_game_name_enabled(group_id)
+                ):
+                    game_name = str(
                         binding_record.get("user_name", "") or ""
                     ).strip()
                 approve_join_request(
@@ -25561,21 +25696,12 @@ class MyPlugin(Star):
                     "system",
                     "SteamID 私聊 RCON 验证通过",
                 )
-                card_enabled = self._steam_name_as_group_card_enabled(group_id)
-                if game_name and card_enabled:
-                    if not await self._set_group_card_from_game_name(
-                        group_id, user_id, game_name, bot=getattr(event, "bot", None)
-                    ):
-                        self._queue_group_card_update(
-                            group_id,
-                            user_id,
-                            game_name,
-                            bot=getattr(event, "bot", None),
-                        )
+                card_status = await self._binding_card_status(
+                    group_id, user_id, game_name, getattr(event, "bot", None)
+                )
                 await self._send_plain(
                     event,
-                    f"已在本服查到该 SteamID，入群验证通过。"
-                    f"{('群名片已设置为：' + game_name) if game_name and card_enabled else ''}",
+                    "已在本服查到该 SteamID，入群验证通过。" + card_status,
                 )
                 display_name = await self._get_welcome_display_name(
                     group_id,
@@ -27590,10 +27716,16 @@ class MyPlugin(Star):
         # legacy ``message_obj.sender.user_id`` shape.
         if group_id:
             sender_id = self._get_sender_id_from_event(event)
-            if sender_id:
-                # Replaces the old blocking ``await self._apply_member_identity_policy(group_id, sender_id)``.
+            account_id = self._get_event_self_id(event)
+            raw_event = getattr(
+                getattr(event, "message_obj", None), "raw_message", None
+            )
+            is_message = not isinstance(raw_event, dict) or raw_event.get(
+                "post_type"
+            ) in (None, "message")
+            if sender_id and sender_id != account_id and is_message:
                 self._schedule_member_identity_policy(
-                    group_id, sender_id, self._get_event_self_id(event)
+                    group_id, sender_id, account_id, event=event
                 )
 
         if group_id:
@@ -33001,6 +33133,7 @@ class MyPlugin(Star):
 签到模式: {feature_detail.get('signin_mode', 'basic')} | 周期: {feature_detail.get('schedule_mode', 'daily')}
 签到命令: /{signin_commands['signin']}
 绑定查询: /{signin_commands['bind']} | 群内提交: {'允许' if feature_detail.get('allow_group_steam_binding') else '仅私聊'}
+强制使用游戏名作为群名片: {'开' if feature_detail.get('force_steam_game_name') is True else '关'}
 Steam 奖励: {feature_detail.get('steam_reward_mode', 'database')} | 数据库方案: {len(feature_detail.get('database_profiles', []) or [])}个
 独立签到方案: {len(feature_detail.get('signin_profiles', []) or [])}个
 方案指令: {'、'.join(profile_commands) if profile_commands else '未配置'}"""
@@ -33085,7 +33218,7 @@ Steam 奖励: {feature_detail.get('steam_reward_mode', 'database')} | 数据库�
             result += f"""群名称: {feature_detail.get('nickname') or group_id}
 标签: {'、'.join(str(tag) for tag in tags) if tags else '未设置'}
 优先级: {feature_detail.get('priority', 0)} | 时区: {feature_detail.get('timezone', 'Asia/Shanghai')}
-SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as_group_card', True) else '关'}
+SteamID 游戏名初始化群名片: {'开' if self._steam_name_as_group_card_enabled(group_id) else '关'}
 自动群名片: {'开' if feature_detail.get('auto_member_name', False) else '关'}（{len(feature_detail.get('member_names', []) or [])}条）
 群名片全局前缀: {str(feature_detail.get('member_name_prefix', '') or '') or '未设置'}
 自动称号: {'开' if feature_detail.get('auto_member_title', False) else '关'}（{len(feature_detail.get('member_titles', []) or [])}条）"""
@@ -34959,7 +35092,7 @@ SteamID 游戏名初始化群名片: {'开' if feature_detail.get('steam_name_as
                 task.cancel()
         await asyncio.gather(*identity_tasks, return_exceptions=True)
         identity_tasks.clear()
-        getattr(self, "_member_identity_task_keys", set()).clear()
+        getattr(self, "_member_identity_events", {}).clear()
         steam_tasks = getattr(self, "_steam_enforcement_tasks", set())
         for task in steam_tasks:
             if not task.done():

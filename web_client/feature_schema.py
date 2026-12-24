@@ -198,6 +198,7 @@ STEAM_BINDING_FIELDS = (
     "allow_group_steam_binding",
     "recall_group_steam_binding_message",
     "group_steam_binding_recall_seconds",
+    "force_steam_game_name",
 )
 
 
@@ -447,6 +448,15 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
                 0,
                 600,
                 "填 0 立即撤回。",
+            ),
+            b(
+                "force_steam_game_name",
+                "强制使用游戏名作为群名片",
+                False,
+                "已绑定 SteamID 的成员发言时，按本群 RCON 查到的最新游戏名恢复群名片。"
+                "超过 12 个字符时取末两字，例如「宇宙第一世界第二中国超第一帅世俗」显示为「世俗」。"
+                "保留群名片前缀，机器人需有修改名片的权限。",
+                group_only=True,
             ),
             i("signin_base_reward", "基础奖励", 10, 0, 1_000_000),
             i("signin_reward_3_days", "连续 3 天奖励", 30, 0, 1_000_000),

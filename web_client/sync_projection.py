@@ -17,7 +17,7 @@ try:
 except ImportError:
     from feature_catalog import migrate_rcon_admission, retire_game_gateway, retire_server_config
 
-from .feature_schema import FEATURE_BY_KEY, RCON_PROFILE_FIELDS
+from .feature_schema import FEATURE_BY_KEY, RCON_PROFILE_FIELDS, STEAM_BINDING_FIELDS
 try:
     from ..qqadmin.member_identity import normalize_member_rules, rules_as_json_lines
 except ImportError:  # pragma: no cover - standalone web test loader
@@ -164,11 +164,7 @@ SYNC_NESTED_POLICY_FIELDS: dict[str, frozenset[str]] = {
 # Keep this list in the shared projection module so the portal and the Windows
 # sync client apply the same ownership rule.
 PORTAL_COMMAND_FIELDS: dict[str, frozenset[str]] = {
-    "stats": frozenset({
-        "signin_command", "bind_command", "signin_profiles",
-        "allow_group_steam_binding", "recall_group_steam_binding_message",
-        "group_steam_binding_recall_seconds",
-    }),
+    "stats": frozenset({"signin_command", "signin_profiles", *STEAM_BINDING_FIELDS}),
     "rcon": frozenset(field.key for field in FEATURE_BY_KEY["rcon"].fields)
     | RCON_PROFILE_FIELDS | {"api_key_ciphertext", "api_key_configured"},
     "scum": frozenset(

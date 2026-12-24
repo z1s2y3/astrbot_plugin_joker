@@ -36,6 +36,12 @@ def _clean_text(value: Any, limit: int) -> str:
     return text[:limit]
 
 
+def steam_card_display_name(game_name: str) -> str:
+    """Keep the recognizable suffix of a long name for the QQ card only."""
+    name = " ".join(game_name.split())
+    return name[-2:].strip() if len(name) > 12 else name
+
+
 def apply_member_name_prefix(prefix: Any, name: Any, limit: int = MAX_MEMBER_NAME_LENGTH) -> str:
     """Return a stable group-card name with one global prefix.
 
@@ -203,4 +209,5 @@ __all__ = [
     "member_rule_for_user",
     "rules_as_json_lines",
     "apply_member_name_prefix",
+    "steam_card_display_name",
 ]

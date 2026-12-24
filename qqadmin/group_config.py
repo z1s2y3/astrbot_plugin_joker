@@ -441,6 +441,7 @@ def get_default_feature_config():
             "signin_reward_30_days": 500,
             "schedule_mode": "daily",
             "signin_command": "签到",
+            "force_steam_game_name": False,
             "signin_message": SIGNIN_SUCCESS_TEMPLATE,
             "signin_reset_success_message": "签到重置成功：{user_id} {date}（{detail}）。",
             "signin_reset_failure_message": "签到重置失败：{message}",

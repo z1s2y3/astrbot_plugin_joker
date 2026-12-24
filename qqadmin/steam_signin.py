@@ -253,6 +253,32 @@ def bind_steam_id(
     return result or {"success": False, "code": "write_failed", "message": "绑定记录保存失败。"}
 
 
+def refresh_steam_binding_name(
+    group_id: str, user_id: str, steam_id: str, game_name: str
+) -> bool:
+    """Update a verified name only while the same QQ still owns the binding."""
+    name = game_name.strip()[:128]
+    if not name or not normalize_steam_id(steam_id):
+        return False
+
+    updated = False
+
+    def update_name(old: object) -> object:
+        nonlocal updated
+        if not isinstance(old, dict):
+            return old
+        bindings = old.get("bindings")
+        record = bindings.get(steam_id) if isinstance(bindings, dict) else None
+        if isinstance(record, dict) and str(record.get("user_id", "")) == user_id:
+            record["user_name"] = name
+            old["updated_at"] = int(time.time())
+            updated = True
+        return old
+
+    update_group_data(group_id, STEAM_SIGNIN_DATA_KEY, update_name)
+    return updated
+
+
 def unbind_steam_id(
     group_id: str, target: object, *, expected_steam_id: str = ""
 ) -> dict[str, Any]:

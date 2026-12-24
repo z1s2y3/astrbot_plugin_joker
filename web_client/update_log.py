@@ -9,6 +9,16 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.532",
+        "date": "2026-12-24",
+        "title": "按 SteamID 自动恢复游戏名群名片",
+        "items": (
+            "在「RCON 数据 → 玩家与绑定 → SteamID 绑定设置」开启「强制使用游戏名作为群名片」。开关默认关闭，需配置本群 RCON 并授予机器人修改名片的权限。",
+            "成员修改或清空群名片后，下次发言自动恢复。游戏内改名后，发言时同步最新游戏名和绑定记录。",
+            "超过 12 个字符的游戏名取末两字作为群名片，保留群前缀。例如「宇宙第一世界第二中国超第一帅世俗」显示为「世俗」。",
+        ),
+    },
+    {
         "version": "1.11.531",
         "date": "2026-12-24",
         "title": "修复 RCON 日志自动同步后的分页统计",
