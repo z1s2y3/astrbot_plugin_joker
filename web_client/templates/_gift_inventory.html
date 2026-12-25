@@ -1,0 +1,94 @@
+{% from "_gift_form_macros.html" import token, list_position with context %}
+{% set states = {'sold':'已售出', 'paid':'已购买 · 待私发', 'reserved':'订单处理中', 'available':'未售出', 'unknown':'待确认', 'unavailable':'不可用'} %}
+{% macro delete_button(product, card=none) %}
+<form data-no-draft method="post" action="{{ endpoint }}" {% if card %}data-gift-card-delete data-gift-delete="删除卡密" data-gift-target="从「{{ product.name }}」库存删除卡密「{{ card.code }}」？"{% else %}data-feature-form data-gift-delete="删除商品" data-gift-target="删除商品「{{ product.name }}」及其全部 {{ product.count }} 张库存卡密？"{% endif %}>
+  {{ token() }}<input type="hidden" name="product_name" value="{{ product.name }}">
+  {% if card %}
+    {{ list_position() }}<input type="hidden" name="product_action" value="delete_card">
+    <input type="hidden" name="card_id" value="{{ card.id }}"><input type="hidden" name="delete_version" value="{{ card.delete_version }}">
+    <button type="submit" class="button danger small">删除卡密</button>
+  {% else %}
+    <input type="hidden" name="product_action" value="delete_product"><input type="hidden" name="delete_version" value="{{ product.delete_version }}">
+    <button type="submit" class="button danger small" aria-label="删除商品{{ product.name }}">删除商品</button>
+  {% endif %}
+</form>
+{% endmacro %}
+<div data-gift-inventory data-catalog-revision="{{ gift_catalog_revision }}" data-page-revision="{{ gift_page_revision }}" data-page="{{ gift_pagination.page }}" data-product="{{ gift_product_filter }}" data-shelf="{{ gift_filter }}">
+  {% if gift_products is not none and not gift_reuse_catalog %}
+  <section class="gift-catalog" aria-labelledby="gift-catalog-title">
+    <h3 id="gift-catalog-title">商品列表 <small>{{ gift_products|length }} 种</small></h3>
+    {% if gift_products %}
+    <ul>{% for p in gift_products %}
+      <li data-gift-product="{{ p.name }}" data-listed="{{ 1 if p.listed else 0 }}"{% if p.name == gift_product_filter %} class="selected"{% endif %}>
+        <a class="gift-product-link" aria-label="查看{{ p.name }}的卡密" href="?{{ {'gift_product': p.name}|urlencode }}#feature-gift_stock"{% if p.name == gift_product_filter %} aria-current="true"{% endif %}>
+          <strong>{{ p.name }}</strong><small>{{ p.price }} 熊币 · {{ '已下架 · ' if not p.listed else '' }}已录入 {{ p.count }} 张卡密</small>
+          <small>{{ '可售余量待同步' if p.available is none else '可售 ' ~ p.available ~ ' 张' }}</small>
+        </a>
+        {% if can_edit %}<div class="gift-row-actions">
+          <button type="button" class="button ghost small" data-gift-restock aria-label="为{{ p.name }}补货">补货</button>
+          <button type="button" class="button ghost small" data-gift-settings data-price="{{ p.price }}" data-description="{{ p.description }}" data-instructions="{{ p.instructions }}" aria-label="设置商品{{ p.name }}">设置</button>
+          {{ delete_button(p) }}
+        </div>{% endif %}
+      </li>
+    {% endfor %}</ul>
+    {% else %}<p>暂无礼品卡商品。</p>{% endif %}
+  </section>
+  {% endif %}
+  <div data-gift-page>
+    {% if gift_products is not none %}
+    <div class="gift-inventory-heading">
+      <h3>卡密库存{% if gift_product_filter %} · {{ gift_product_filter }}{% endif %}</h3>
+      {% if gift_product_filter %}<a href="?gift_shelf=all#feature-gift_stock">查看全部商品库存</a>{% endif %}
+    </div>
+    <div class="gift-toolbar">
+      <nav class="gift-tabs" aria-label="按上架状态筛选">
+        {% for value, label in [('all','全部卡密'),('on','已上架'),('off','已下架')] %}
+        <a href="?gift_shelf={{ value }}{% if gift_product_filter %}&amp;{{ {'gift_product': gift_product_filter}|urlencode }}{% endif %}#feature-gift_stock"{% if gift_filter == value %} aria-current="page"{% endif %}>{{ label }} <b>{{ gift_counts[value] }}</b></a>
+        {% endfor %}
+      </nav>
+      {% if can_edit and gift_rows %}
+      <form id="gift-bulk-delete" data-no-draft method="post" action="{{ endpoint }}" data-gift-card-delete data-gift-delete="批量删除卡密">
+        {{ token() }}{{ list_position() }}<input type="hidden" name="product_action" value="delete_cards">
+        <span data-gift-selected-count>已选 0 张</span>
+        <button type="submit" class="button danger small" disabled>批量删除</button>
+      </form>
+      {% endif %}
+      {% if gift_rows %}<input type="search" data-gift-search aria-label="搜索本页卡密" placeholder="本页搜索卡密、商品或备注" autocomplete="off">{% endif %}
+    </div>
+    {% endif %}
+    {% if products is none %}<p role="status">商品目录读取失败。</p>
+    {% elif gift_products is none %}<p>完整卡密仅向本群可编辑账号和后台管理员显示。</p>
+    {% elif not gift_rows %}<p class="gift-empty">{% if gift_counts.all %}当前上架筛选下没有卡密。{% elif can_edit and products %}暂无卡密，可在商品旁点击「补货」。{% elif can_edit %}添加商品时可一并录入首批卡密。{% else %}暂无卡密。{% endif %}</p>
+    {% else %}
+    <div class="table-wrap gift-table-wrap" data-server-paginated>
+      <table class="gift-table">
+        <thead><tr>{% if can_edit %}<th class="gift-select-cell" scope="col"><input type="checkbox" data-gift-select-all aria-label="全选本页可见卡密" title="全选本页可见卡密"></th>{% endif %}<th scope="col">卡密</th><th scope="col">商品 / 售价</th><th scope="col">商品介绍</th><th scope="col">上传时间（北京时间）</th><th scope="col">上架状态</th><th scope="col">购买状态</th><th scope="col">备注</th>{% if can_edit %}<th scope="col">操作</th>{% endif %}</tr></thead>
+        <tbody>{% for card in gift_rows %}{% set p = card.product %}
+          <tr>
+            {% if can_edit %}<td class="gift-select-cell"><input type="checkbox" name="selected_card" form="gift-bulk-delete" value="{{ [p.name, card.id, card.delete_version]|tojson|forceescape }}" aria-label="选择卡密 {{ card.code }}"></td>{% endif %}
+            <td class="gift-code"><code>{{ card.code }}</code></td>
+            <td><strong>{{ p.name }}</strong><small>{{ p.price }} 熊币</small></td>
+            <td class="gift-text">{{ p.description or '—' }}</td>
+            <td class="gift-time">{{ card.time_text }}</td>
+            <td><span class="gift-shelf {{ 'on' if card.listed else 'off' }}">{{ '已上架' if card.listed else '已下架' }}</span></td>
+            <td><span class="gift-state" data-state="{{ card.status }}">{{ states.get(card.status, '待确认') }}</span></td>
+            <td class="gift-text">{{ card.note_text }}</td>
+            {% if can_edit %}<td><div class="gift-row-actions"><button type="button" class="button ghost small" data-gift-edit data-product="{{ p.name }}" data-unit="{{ card.id }}" data-version="{{ card.version }}" data-code="{{ card.code }}" data-note="{{ card.note }}" data-status="{{ card.status }}">修改</button>
+              {% if p.listed %}<form data-no-draft method="post" action="{{ endpoint }}" data-feature-form>
+                {{ token() }}{{ list_position() }}<input type="hidden" name="product_action" value="card_listing">
+                <input type="hidden" name="product_name" value="{{ p.name }}"><input type="hidden" name="card_id" value="{{ card.id }}">
+                <input type="hidden" name="listing" value="{{ 'off' if card.listed else 'on' }}">
+                <button class="button ghost small" type="submit">{{ '下架' if card.listed else '上架' }}</button>
+              </form>{% else %}<small>商品已下架</small>{% endif %}
+              {{ delete_button(p, card) }}
+            </div></td>{% endif %}
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    <p class="gift-empty" data-gift-no-results hidden>本页没有匹配的卡密。</p>
+    <p class="gift-status-note">上架设置保存后立即显示，执行端同步后按新设置接单。购买状态以订单回执为准。</p>
+    {% with pagination = gift_pagination %}{% include "_pagination.html" %}{% endwith %}
+    {% endif %}
+  </div>
+</div>

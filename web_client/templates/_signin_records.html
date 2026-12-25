@@ -1,0 +1,86 @@
+{% set game_records = record_panel.game %}
+{% set section_id = record_panel.anchor %}
+<section id="{{ section_id }}" class="panel management-panel group-section-panel signin-record-panel" data-group-section-panel="{{ section_id }}">
+  <div class="section-heading">
+    <h2>{{ '游戏签到记录' if game_records else '本地签到记录' }}</h2>
+    <div class="row-actions">
+      <small role="status" data-signin-status></small>
+      <button type="button" class="button ghost small" data-signin-refresh>刷新记录</button>
+    </div>
+  </div>
+  {% if current_user.is_admin or can_edit %}
+    <form method="get" action="{{ group_prefix }}/{{ group_id }}#{{ section_id }}" class="list-filter-form" role="search" data-no-draft>
+      <label>查找签到<input type="search" name="{{ record_panel.filter_key }}" value="{{ record_panel.query }}" maxlength="80"
+        placeholder="{{ 'QQ、昵称、SteamID、方案、时间或流水号' if game_records else 'QQ、昵称、方案、时间或签到编号' }}"></label>
+      <button class="button secondary small" type="submit">查询</button>
+      {% if record_panel.query %}<a href="{{ group_prefix }}/{{ group_id }}#{{ section_id }}" class="button ghost small">清除</a>{% endif %}
+    </form>
+  {% endif %}
+  <div data-signin-results="{{ section_id }}">
+    {% if not (current_user.is_admin or can_edit) %}
+      <div class="empty-state">{{ edit_block_reason or '需要本群管理权限。' }}</div>
+    {% elif not stats_summary.signin_records_reported %}
+      <div class="empty-state">等待主执行端同步签到记录。</div>
+    {% else %}
+      <div class="signin-record-info">
+        <span>{{ '匹配' if record_panel.query else '共' }} <strong>{{ record_panel.pagination.total }}</strong> 条{% if record_panel.limited %} · 仅显示最近 5000 条内的数据{% endif %}</span>
+        {% if can_edit and record_panel.rows %}
+          <span>{{ '已发货币保留，重签可再领。' if game_records else '默认撤回该笔积分，已发卡密和缺少奖励明细的旧记录保留原奖励。' }}</span>
+        {% endif %}
+      </div>
+      {% if record_panel.rows %}
+      <div class="table-wrap" data-server-paginated>
+        <table>
+          <thead><tr><th>签到时间（北京）</th><th>成员</th>{% if game_records %}<th>当前 SteamID</th>{% endif %}<th>签到方案</th><th>奖励与明细</th>{% if can_edit %}<th>操作</th>{% endif %}</tr></thead>
+          <tbody>
+          {% for row in record_panel.rows %}
+            <tr data-signin-record="{{ row.user_id }}:{{ row.profile_id }}:{{ row.sign_date }}:{{ row.record_id }}">
+              <td class="signin-when" data-label="北京时间">
+                {% if row.time_text %}<time datetime="{{ row.time_text|replace(' ', 'T') }}+08:00">{{ row.time_text[:10] }} <strong>{{ row.time_text[11:] }}</strong></time>
+                {% else %}{{ row.sign_date }}<small>时间未记录</small>{% endif %}
+              </td>
+              <td data-label="成员">{{ row.user_name or '未设置昵称' }}<small>QQ {{ row.user_id }}</small></td>
+              {% if game_records %}<td data-label="当前 SteamID">{{ row.steam_id or '未绑定' }}</td>{% endif %}
+              <td data-label="签到方案">{{ row.profile_name }}{% if row.reward_day %}<small>第 {{ row.reward_day }} 天</small>{% endif %}</td>
+              <td data-label="奖励与明细">
+                <strong>{{ row.reward_text }}</strong>
+                {% if row.reward_order or (row.record_id and not row.record_id.startswith('legacy-')) %}
+                <details class="signin-receipt">
+                  <summary>{{ '发奖流水号' if row.reward_order else '签到编号' }}</summary>
+                  <code>{{ row.reward_order or row.record_id }}</code>
+                </details>
+                {% endif %}
+              </td>
+              {% if can_edit %}
+              <td data-label="操作">
+                {% if row.reset_pending %}
+                  <button type="button" class="button secondary small" data-signin-pending disabled>重置中…</button>
+                {% else %}
+                  <form method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" class="inline-form" data-no-draft>
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="action" value="reset_signin_mirror">
+                    <input type="hidden" name="return_section" value="{{ section_id }}">
+                    <input type="hidden" name="return_filter" value="{{ record_panel.query }}">
+                    <input type="hidden" name="return_page" value="{{ record_panel.pagination.page }}">
+                    {% for key in ['user_id', 'sign_date', 'profile_id', 'record_id'] %}
+                      <input type="hidden" name="{{ key }}" value="{{ row[key] }}">
+                    {% endfor %}
+                    {% if row.backend == 'local' and row.reward %}<label><input type="checkbox" name="keep_reward" value="1">保留积分</label>{% endif %}
+                    <button class="button danger small" type="submit" data-busy-label="正在重置…" data-confirm="确定重置 QQ {{ row.user_id }} 在 {{ row.time_text or row.sign_date }} 的「{{ row.profile_name }}」签到吗？该笔奖励为{{ row.reward_text }}。">重置签到</button>
+                  </form>
+                  {% if row.reset_error %}<small data-signin-error>{{ row.reset_error }}</small>{% endif %}
+                {% endif %}
+              </td>
+              {% endif %}
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% with pagination = record_panel.pagination %}{% include "_pagination.html" %}{% endwith %}
+      {% else %}
+        <div class="empty-state compact">{{ '没有匹配的签到记录' if record_panel.query else '暂无签到记录' }}</div>
+      {% endif %}
+    {% endif %}
+  </div>
+</section>

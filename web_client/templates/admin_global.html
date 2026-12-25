@@ -11,7 +11,7 @@
     <div class="sidebar-label">{{ domain }}</div>
     {% for section, entries in sections %}
     {% if entries %}<details class="global-nav-subcategory"><summary>{{ section }}</summary>
-      {% for target, label, item in entries %}<a class="sidebar-link" href="#global-{{ item.spec.key }}">{{ label }}</a>{% endfor %}
+      {% for target, label, item in entries %}<a class="sidebar-link" href="#global-{{ target.removeprefix('feature-') }}">{{ label }}</a>{% endfor %}
     </details>{% endif %}
     {% endfor %}
     {% endfor %}
@@ -43,10 +43,11 @@
 <section class="global-feature-subsection">
 <h3>{{ section }}</h3>
 <div class="feature-grid">
-{% for target, label, item in entries %}<article class="feature-card" id="global-{{ item.spec.key }}">
-  <div class="feature-title"><div><h3>{{ label }}</h3><p>{{ item.spec.description }}</p></div>{% if item['values'].get('enabled') %}<span class="pill active">✅️ 默认开启</span>{% else %}<span class="pill">❌️ 默认关闭</span>{% endif %}</div>
+{% for target, label, item in entries %}<article class="feature-card" id="global-{{ target.removeprefix('feature-') }}">
+  <div class="feature-title"><div><h3>{{ label }}</h3>{% if target != 'steam-binding' %}<p>{{ item.spec.description }}</p>{% endif %}</div>{% if target != 'steam-binding' %}{% if item['values'].get('enabled') %}<span class="pill active">✅️ 默认开启</span>{% else %}<span class="pill">❌️ 默认关闭</span>{% endif %}{% endif %}</div>
   <form method="post" action="/admin/global/features/{{ item.spec.key }}" class="settings-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><fieldset>
-  {% for field in item.spec.fields if not field.group_only %}{% set value = item['values'].get(field.key, field.default) %}
+  {% if item.spec.key == 'stats' %}<input type="hidden" name="stats_section" value="{{ 'steam-binding' if target == 'steam-binding' else 'local-signin' }}">{% endif %}
+  {% for field in item.spec.fields if not field.group_only and (item.spec.key != 'stats' or (field.key in steam_binding_fields) == (target == 'steam-binding')) %}{% set value = item['values'].get(field.key, field.default) %}
     {% if field.kind == 'bool' %}<label class="switch-row"><span><strong>{{ field.label }}</strong>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</span><input type="checkbox" name="{{ field.key }}" value="on" {% if value %}checked{% endif %}></label>
     {% elif field.kind == 'choice' %}<label>{{ field.label }}<select name="{{ field.key }}">{% for option_value, option_label in field.choices %}<option value="{{ option_value }}" {% if value == option_value %}selected{% endif %}>{{ option_label }}</option>{% endfor %}</select>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>
     {% elif field.kind in ['text', 'list'] %}<label>{{ field.label }}<textarea name="{{ field.key }}" rows="{{ 4 if field.kind == 'list' else 3 }}" maxlength="{{ field.max_length }}">{{ display_value(field, value) }}</textarea>{% if field.help %}<small>{{ field.help }}</small>{% endif %}</label>

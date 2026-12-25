@@ -39,6 +39,8 @@ REQUIRED_ARCHIVE_ENTRIES = {
     "01_plugin_source/astrbot_plugin_joker/web_client/__main__.py",
     "01_plugin_source/astrbot_plugin_joker/web_client/app.py",
     "01_plugin_source/astrbot_plugin_joker/web_client/release_service.py",
+    "01_plugin_source/astrbot_plugin_joker/web_client/group_storage.py",
+    "01_plugin_source/astrbot_plugin_joker/web_client/site_data.py",
     "01_plugin_source/astrbot_plugin_joker/web_client/models.py",
     "01_plugin_source/astrbot_plugin_joker/web_client/reply_asset_service.py",
     "01_plugin_source/astrbot_plugin_joker/web_client/theme_service.py",

@@ -6,7 +6,8 @@ import re
 from uuid import uuid4
 
 from .ai_secrets import redact_ai_settings, store_ai_settings
-from .feature_schema import FEATURE_BY_KEY, RCON_ENDPOINT_FIELDS, RCON_ROUTES, parse_field_value
+from .feature_schema import FEATURE_BY_KEY, RCON_ENDPOINT_FIELDS, RCON_SIGNIN_FIELDS, RCON_ROUTES, parse_field_value
+from .rcon_draw_config import draw_modules_for_view
 
 
 def _connections(settings: dict) -> list[dict]:
@@ -35,6 +36,7 @@ def rcon_for_view(settings: dict) -> dict:
         "connections": [redact_ai_settings(row) for row in rows],
         "connections_version": settings.get("connections_version", ""),
         "default_connection": settings.get("default_connection", rows[0]["id"] if rows else ""),
+        "draw_modules": draw_modules_for_view(settings),
         **{key: settings.get(key, "") for key in RCON_ROUTES},
     }
 
@@ -71,7 +73,7 @@ def parse_rcon_form(form) -> dict:
         return {"connections": rows}
     values = {
         field.key: parse_field_value(field, form.get(field.key), field.key in form)
-        for field in fields if field.key not in RCON_ENDPOINT_FIELDS
+        for field in fields if field.key not in RCON_ENDPOINT_FIELDS and field.key not in RCON_SIGNIN_FIELDS
     }
     values["connections"] = rows
     values["connections_version"] = form.get("connections_version", "")
@@ -94,6 +96,7 @@ def store_rcon_settings(values: dict, previous: dict, *, encrypt: bool) -> dict:
         if "connections" in previous:
             raise ValueError("本群已使用多连接配置，请刷新页面后再保存。")
         result = store_ai_settings(values, previous, encrypt=encrypt)
+        result["authorized"] = previous.get("authorized") is True
         if result["enabled"] and not all(result.get(key) for key in ("rcon_ip", "rcon_port", "api_key_configured")):
             raise ValueError("启用通联需要 IP、端口和 API Key。更换地址或协议后请重新填写密钥。")
         return result
@@ -126,6 +129,9 @@ def store_rcon_settings(values: dict, previous: dict, *, encrypt: bool) -> dict:
     secret = "api_key_ciphertext" if encrypt else "api_key"
     result = {
         **values,
+        # The platform administrator controls this entitlement separately
+        # from the group-owned RCON connection settings.
+        "authorized": previous.get("authorized") is True,
         "connections": list(rows.values()),
         "connections_version": previous.get("connections_version", ""),
         "rcon_ip": selected.get("rcon_ip", ""),

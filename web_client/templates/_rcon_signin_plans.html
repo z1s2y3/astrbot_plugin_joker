@@ -1,0 +1,58 @@
+{% macro game_editor(plan, operation, dialog_id, title) %}
+<dialog id="{{ dialog_id }}" class="signin-dialog" aria-labelledby="{{ dialog_id }}-title">
+  <header><h3 id="{{ dialog_id }}-title">{{ title }}</h3><button class="button ghost small" type="button" data-signin-close>关闭</button></header>
+  <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/rcon" class="settings-form" data-feature-form data-group-draft-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="rcon_section" value="{{ 'signin' if operation == 'default' else 'plan' }}">
+    {% if operation != 'default' %}
+      <input type="hidden" name="plan_operation" value="{{ operation }}">
+      <input type="hidden" name="plan_id" value="{{ plan.get('id', '') }}">
+    {% endif %}
+    <fieldset {% if not can_edit %}disabled{% endif %}>
+      {% if operation != 'default' %}<label>方案名称<input name="plan_name" value="{{ plan.get('name', '') }}" maxlength="80" required></label>{% endif %}
+      <div class="signin-game-fields">
+        {% for field in item.spec.fields if field.key in rcon_signin_fields %}
+          {{ setting_field({'spec': item.spec, 'values': plan}, field) }}
+        {% endfor %}
+      </div>
+      <div class="form-submit-row"><button class="button primary" type="submit">保存方案</button></div>
+    </fieldset>
+  </form>
+</dialog>
+{% endmacro %}
+
+<section class="panel group-section-panel" id="rcon-signin" data-group-section-panel="rcon-signin">
+  <div class="section-heading">
+    <div><h2>游戏签到</h2><p>每个方案独立签到，奖励发到成员绑定的 SteamID。</p></div>
+    <button type="button" class="button primary" data-signin-open="game-signin-create" {% if not can_edit %}disabled{% endif %}>＋ 新增游戏签到方案</button>
+  </div>
+  {% set plans = item['values'].get('signin_plans', []) %}
+  <div class="signin-profile-cards">
+    {% for plan in [item['values']] + plans %}
+      {% set default = loop.first %}
+      {% set dialog_id = 'game-signin-dialog' if default else 'game-signin-' ~ plan.id %}
+      <article class="signin-profile-card">
+        <div class="signin-plan-head">
+          {{ signin_heading('默认游戏签到' if default else plan.name, plan.get('rcon_signin_command') or '游戏签到',
+                            plan.schedule_mode, plan.rcon_signin, {'amount':'熊币','coins':'金币','fragments':'碎片'}.get(plan.server_reward, '熊币')) }}
+          <div class="row-actions">
+            <button type="button" class="button secondary small" data-signin-open="{{ dialog_id }}" {% if not can_edit %}disabled{% endif %}>编辑方案</button>
+            {% if not default and can_edit %}
+            <form method="post" action="{{ group_prefix }}/{{ group_id }}/features/rcon" data-no-draft>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="rcon_section" value="plan">
+              <input type="hidden" name="plan_operation" value="delete"><input type="hidden" name="plan_id" value="{{ plan.id }}">
+              <button class="button danger small" type="submit" data-confirm="确定删除游戏签到方案「{{ plan.name }}」吗？">删除</button>
+            </form>
+            {% endif %}
+          </div>
+        </div>
+        {{ signin_tiers(plan) }}
+      </article>
+    {% endfor %}
+  </div>
+  <div class="signin-links"><a href="#rcon-signin-records" data-group-section-switch="rcon-signin-records">全部游戏签到记录 →</a></div>
+  {% with record_panel = signin_record_panels|default([])|last %}{% include "_signin_recent.html" %}{% endwith %}
+  {{ game_editor(item['values'], 'default', 'game-signin-dialog', '编辑默认游戏签到') }}
+  {% for plan in plans %}{{ game_editor(plan, 'update', 'game-signin-' ~ plan.id, '编辑游戏签到方案') }}{% endfor %}
+  {{ game_editor({'rcon_signin': true, 'rcon_signin_command': ''}, 'add', 'game-signin-create', '新增游戏签到方案') }}
+</section>

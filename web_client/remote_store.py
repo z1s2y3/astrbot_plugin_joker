@@ -26,7 +26,9 @@ from .models import (
     utcnow,
 )
 from .console_service import normalize_console_keywords
-from .sync_projection import project_group_config
+from .group_storage import load_configs, valid_config
+from .site_data import needs_group_defaults, portal_defaults
+from .sync_projection import SYNC_NESTED_POLICY_FIELDS, project_group_config
 from .ai_secrets import materialize_ai_secrets, store_ai_settings
 
 
@@ -102,13 +104,20 @@ def _secure_projection(config: object, previous: object = None, *, from_worker: 
         # Older Windows clients omit this feature from their full snapshots and ACKs.
         features["gift_stock"] = deepcopy(previous_stock)
     if isinstance(features.get("gift_stock"), dict):
-        from .ai_secrets import store_stock
-        features["gift_stock"] = store_stock(features["gift_stock"], previous_stock or {})
+        from .gift_stock import store_stock
+        stock = features["gift_stock"]
+        if from_worker and isinstance(previous_stock, dict) and previous_stock.get("shop_client"):
+            # An older worker can echo a stale or missing catalog.
+            stock = previous_stock
+        features["gift_stock"] = store_stock(stock, previous_stock or {})
     for key in ("ai_reply", "bunker_calculator", "rcon"):
         ai = features.get(key)
         if isinstance(ai, dict):
             previous_ai = previous_features.get(key) if isinstance(previous_features, dict) else {}
             features[key] = store_ai_settings(ai, previous_ai)
+            if key == "rcon":
+                from .rcon_draw_config import store_draw_modules
+                features[key] = store_draw_modules(features[key], previous_ai or {})
     projected["features"] = features
     return projected
 
@@ -120,6 +129,23 @@ def _client_config(config: object) -> dict[str, Any]:
     result = materialize_ai_secrets(config)
     retire_server_config(result)
     return result
+
+
+def _keep_omitted_settings(incoming: dict, previous: dict) -> None:
+    """Older clients can omit whole modules and rule lists they do not support."""
+    saved = project_group_config(previous)
+    for key in SYNC_NESTED_POLICY_FIELDS:
+        if key in saved and key.removesuffix("_settings") not in incoming["features"]:
+            incoming.setdefault(key, saved[key])
+    for key, value in saved["features"].items():
+        incoming["features"].setdefault(key, value)
+    # Explicit empty collections are deletions. Never replay one-shot actions.
+    for key in (
+        "replies", "player_replies", "timed_messages", "timed_message_settings",
+        "sub_admins", "lottery", "member_names", "member_titles",
+    ):
+        if key in saved:
+            incoming.setdefault(key, saved[key])
 
 
 def cleanup_game_authorizations(db: Session, now: int | None = None) -> int:
@@ -440,22 +466,45 @@ def normalize_signin_records(rows: Any) -> list[dict[str, Any]]:
             continue
         if not re.fullmatch(r"[1-9][0-9]{4,19}", user_id):
             continue
-        if profile_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", profile_id):
+        if profile_id and not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,48}|~rcon(?:-[a-z0-9_-]{1,40})?", profile_id
+        ):
             continue
         steam_id = str(row.get("steam_id", "")).strip()
+        order = str(row.get("reward_order") or "").strip()
+        created_at = _safe_bigint(row.get("created_at"))
+        if created_at >= 1_000_000_000_000:
+            created_at //= 1000
+        name = bounded_text(row.get("profile_name"), 80)
+        if not name or (
+            name == profile_id
+            and re.fullmatch(r"~rcon.*|profile-[0-9a-f]{12}", profile_id)
+        ):
+            name = "历史方案" if profile_id else "默认签到"
+            if profile_id.startswith("~rcon") or row.get("backend") == "rcon":
+                name = "游戏签到"
         result.append(
             {
                 "user_id": user_id,
                 "user_name": bounded_text(row.get("user_name"), 80),
+                "reward_order": order
+                if re.fullmatch(r"joker-[a-f0-9]{32}", order)
+                else "",
+                "reward_day": max(
+                    0, min(1_000_000, _safe_bigint(row.get("reward_day")))
+                ),
                 "sign_date": sign_date,
                 "profile_id": profile_id,
                 "record_id": record_id,
-                "created_at": max(0, min(2**31 - 1, _safe_bigint(row.get("created_at")))),
-                "backend": row["backend"] if row.get("backend") in ("local", "rcon", "card") else "legacy",
+                "created_at": created_at if 0 < created_at < 32_503_680_000 else 0,
+                "backend": row["backend"]
+                if row.get("backend") in ("local", "rcon", "card")
+                else "legacy",
+                "reward_field": row.get("reward_field")
+                if row.get("reward_field") in ("amount", "coins", "fragments")
+                else "",
                 "reward": min(1_000_000, max(0, _safe_bigint(row.get("reward")))),
-                "profile_name": bounded_text(
-                    row.get("profile_name") or profile_id or "默认签到", 80
-                ),
+                "profile_name": name,
                 "steam_id": steam_id if re.fullmatch(r"[0-9]{17}", steam_id) else "",
             }
         )
@@ -484,6 +533,17 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
 
     def bounded_text(raw: Any, limit: int) -> str:
         return str(raw or "").replace("\r", " ").replace("\n", " ")[:limit]
+
+    gift = value.get("gift_inventory")
+    if isinstance(gift, dict) and isinstance(gift.get("catalog"), str) and re.fullmatch("[0-9a-f]{64}", gift["catalog"]):
+        used = gift.get("used")
+        if isinstance(used, dict) and len(used) <= 20_000 and all(
+            isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) and isinstance(row, list) and len(row) == 2
+            and row[0] in ("reserved", "sold", "paid", "unavailable")
+            and isinstance(row[1], str) and (re.fullmatch("[0-9a-f]{64}", row[1]) or (row[0] == "unavailable" and not row[1]))
+            for key, row in used.items()
+        ):
+            result["gift_inventory"] = {"catalog": gift["catalog"], "used": dict(used)}
 
     raw_execution = value.get("execution")
     if isinstance(raw_execution, dict):
@@ -651,6 +711,8 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
                     }
                 )
         raw_bindings = raw_stats.get("steam_bindings")
+        reset_errors = raw_stats.get("reset_errors")
+        reset_errors = reset_errors if isinstance(reset_errors, dict) else {}
         result["stats"] = {
             "available": True,
             "message": "",
@@ -663,7 +725,13 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
             "ranking": ranking,
             "steam_bindings": normalize_steam_bindings(raw_bindings),
             "bindings_reported": isinstance(raw_bindings, list),
+            "signin_revision": max(0, _safe_bigint(raw_stats.get("signin_revision"))),
             "signin_records": normalize_signin_records(raw_stats.get("signin_records")),
+            "reset_errors": {
+                key: bounded_text(message, 160)
+                for key, message in list(reset_errors.items())[-32:]
+                if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{32}", key)
+            },
             "signin_records_reported": raw_stats.get("signin_records_reported") is True
             and isinstance(raw_stats.get("signin_records"), list),
         }
@@ -1074,6 +1142,7 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
                     {
                         "operator_id": bounded_text(raw.get("operator_id"), 32),
                         "operator_name": bounded_text(raw.get("operator_name"), 80),
+                        "qq_id": bounded_text(raw.get("qq_id"), 20),
                         "action": bounded_text(raw.get("action"), 80),
                         "target_id": bounded_text(raw.get("target_id"), 32),
                         "target_name": bounded_text(raw.get("target_name"), 80),
@@ -1106,7 +1175,7 @@ def _safe_runtime_summary(value: Any) -> dict[str, Any]:
 
 
 def get_snapshot(
-    db: Session, group_id: str, *, for_update: bool = False
+    db: Session, group_id: str, *, for_update: bool = False, with_config: bool = True
 ) -> GroupConfigSnapshot | None:
     """Load one group projection, optionally serializing concurrent writers.
 
@@ -1126,7 +1195,12 @@ def get_snapshot(
         statement = statement.with_for_update().execution_options(
             populate_existing=True
         )
-    return db.scalar(statement)
+    snapshot = db.scalar(statement)
+    if snapshot is not None and with_config and isinstance(db, Session):
+        if not valid_config(snapshot.config_json):
+            raise ValueError("数据库中的群配置格式异常，请检查该群快照后重试。")
+        load_configs(db, [snapshot], locked=for_update)
+    return snapshot
 
 
 def get_sync_snapshot(db: Session, group_id: str) -> Any:
@@ -1277,6 +1351,44 @@ def store_runtime_summary(
             previous_runtime = {}
     previous_runtime = previous_runtime if isinstance(previous_runtime, dict) else {}
 
+    # A failed local query omits its list. Keep the last successful data in
+    # MySQL, but only expose records confirmed by the current report.
+    previous_stats = previous_runtime.get("stats")
+    if not previous_runtime and snapshot.client_id == normalized_client_id and isinstance(snapshot.runtime_json, dict):
+        # Older sites stored the primary report only on the group snapshot.
+        previous_stats = snapshot.runtime_json.get("stats")
+    if isinstance(previous_stats, dict):
+        incoming_stats = incoming_runtime.setdefault("stats", {})
+        previous_revision = _safe_bigint(previous_stats.get("signin_revision"))
+        revision = _safe_bigint(incoming_stats.get("signin_revision"))
+        if not incoming_stats.get("signin_records_reported") and previous_revision:
+            incoming_stats["signin_revision"] = previous_revision
+        if 0 < revision < previous_revision:
+            # A delayed upload must not resurrect a reset claim, even when
+            # the newer list is empty or the player has signed again.
+            for key in (
+                "signin_records",
+                "signin_records_reported",
+                "signin_revision",
+                "reset_errors",
+                "group",
+                "ranking",
+            ):
+                if key in previous_stats:
+                    incoming_stats[key] = previous_stats[key]
+        for field, flag in (
+            ("signin_records", "signin_records_reported"),
+            ("steam_bindings", "bindings_reported"),
+        ):
+            previous_rows = previous_stats.get(field)
+            if (
+                isinstance(previous_rows, list)
+                and previous_rows
+                and not incoming_runtime.get("stats", {}).get(flag)
+            ):
+                incoming_stats[field] = previous_rows
+                incoming_stats[flag] = False
+
     # A direct message-cache upload can arrive before the normal heartbeat.
     # Preserve the newer rows so a stale summary cannot erase them.
     previous_cache = previous_runtime.get("message_cache")
@@ -1385,7 +1497,7 @@ def store_runtime_members(
     normalized_group_id = str(group_id or "").strip()
     if not normalized_client_id or not GROUP_ID_RE.fullmatch(normalized_group_id):
         return 0
-    snapshot = get_snapshot(db, normalized_group_id, for_update=True)
+    snapshot = get_snapshot(db, normalized_group_id, for_update=True, with_config=False)
     if snapshot is None:
         # Runtime uploads are never allowed to create a new execution binding.
         # A fresh Windows installation must first request the group config
@@ -2292,7 +2404,7 @@ def request_group_message_history_replay(
     }
     if not GROUP_ID_RE.fullmatch(normalized_group) or not re.fullmatch(r"\d{5,20}", normalized_user):
         return result
-    snapshot = get_snapshot(db, normalized_group, for_update=True)
+    snapshot = get_snapshot(db, normalized_group, for_update=True, with_config=False)
     if snapshot is None or not str(snapshot.client_id or "").strip():
         return result
     raw_runtime = getattr(snapshot, "runtime_json", None)
@@ -2472,7 +2584,7 @@ def store_private_message_events(
 
 
 def list_snapshots(db: Session, group_ids: object) -> dict[str, GroupConfigSnapshot]:
-    """Load several group projections in one query for portal list pages."""
+    """Batch load group projections for portal list pages."""
 
     normalized_ids = sorted(
         {
@@ -2483,16 +2595,17 @@ def list_snapshots(db: Session, group_ids: object) -> dict[str, GroupConfigSnaps
     )
     if not normalized_ids:
         return {}
-    rows = db.scalars(
+    rows = list(db.scalars(
         select(GroupConfigSnapshot).where(
             GroupConfigSnapshot.group_id.in_(normalized_ids)
         )
-    )
+    ))
+    load_configs(db, rows)
     return {str(row.group_id): row for row in rows}
 
 
-def get_config(db: Session, group_id: str) -> dict[str, Any]:
-    snapshot = get_snapshot(db, group_id)
+def get_config(db: Session, group_id: str, *, for_update: bool = False) -> dict[str, Any]:
+    snapshot = get_snapshot(db, group_id, for_update=for_update)
     if snapshot is None or not isinstance(snapshot.config_json, dict):
         return {"group_id": str(group_id), "features": {}}
     return deepcopy(snapshot.config_json)
@@ -2538,7 +2651,10 @@ def auth_state_from_snapshot(snapshot: GroupConfigSnapshot | None) -> dict[str, 
 
 
 def get_auth_state(db: Session, group_id: str) -> dict[str, Any]:
-    return auth_state_from_snapshot(get_snapshot(db, group_id))
+    snapshot = db.scalar(select(GroupConfigSnapshot).options(load_only(
+        GroupConfigSnapshot.auth_state, GroupConfigSnapshot.auth_expire, GroupConfigSnapshot.auth_expire_text,
+    )).where(GroupConfigSnapshot.group_id == str(group_id)))
+    return auth_state_from_snapshot(snapshot)
 
 
 def missing_card_sync_message(db: Session, offline_after_seconds: int) -> str:
@@ -2983,6 +3099,9 @@ def mutate_web_config(
         current = {"group_id": str(group_id), "features": {}}
     else:
         current = deepcopy(snapshot.config_json)
+    if needs_group_defaults(current):
+        # The first explicit edit must start from the same defaults as the form.
+        current["features"] = portal_defaults(db)["features"]
     updated = mutator(current)
     if updated is None:
         updated = current
@@ -3062,7 +3181,7 @@ def group_sync_client_ids(db: Session, group_id: object) -> set[str]:
         )
         if str(client_id or "").strip()
     }
-    snapshot = get_snapshot(db, normalized_group_id)
+    snapshot = get_snapshot(db, normalized_group_id, with_config=False)
     if snapshot is not None:
         owner_client_id = str(snapshot.client_id or "").strip()
         if owner_client_id:
@@ -3465,7 +3584,7 @@ def requested_group_refresh_ids(
     # lock makes the update safe without holding unrelated group rows while
     # deciding which hints to return.
     for group_id, _candidate_client_id, _ in selected:
-        snapshot = get_snapshot(db, group_id, for_update=True)
+        snapshot = get_snapshot(db, group_id, for_update=True, with_config=False)
         if snapshot is None or not snapshot.refresh_requested:
             continue
         if not (
@@ -3876,7 +3995,7 @@ def apply_bot_exchange(
         # Re-read under the same row lock even when the heartbeat query above
         # already saw this group.  It keeps the decision to accept the local
         # projection and the pending-revision check atomic with a web save.
-        snapshot = get_snapshot(db, group_id, for_update=True)
+        snapshot = get_snapshot(db, group_id, for_update=True, with_config=has_config)
         incoming = (
             _secure_projection(
                 config,
@@ -3922,17 +4041,15 @@ def apply_bot_exchange(
             current_config = (
                 snapshot.config_json if isinstance(snapshot.config_json, dict) else {}
             )
-            empty_portal_snapshot = bool(
-                is_portal_group
-                and not current_config.get("features")
-                and set(current_config).issubset({"group_id", "features"})
-            )
+            empty_portal_snapshot = is_portal_group and needs_group_defaults(current_config)
             accept_local_config = bool(
                 not is_portal_group
                 or not web_revision_pending
                 or empty_portal_snapshot
             )
             if accept_local_config:
+                if is_portal_group and not empty_portal_snapshot:
+                    _keep_omitted_settings(incoming, current_config)
                 local_config_changed = incoming != current_config
                 snapshot.config_json = incoming
                 snapshot.sync_status = "synced"
@@ -4070,7 +4187,7 @@ def apply_bot_exchange(
             state = _group_client_sync(db, group_id, normalized_client_id)
             if state is None:
                 continue
-            snapshot = get_snapshot(db, group_id)
+            snapshot = get_snapshot(db, group_id, with_config=False)
             if snapshot is None:
                 continue
             _touch_liveness_if_stale(state, now)
@@ -4078,6 +4195,7 @@ def apply_bot_exchange(
                 continue
             if group_id in change_ids:
                 continue
+            load_configs(db, [snapshot])
             changes.append(
                 {
                     "group_id": group_id,
@@ -4161,7 +4279,7 @@ def record_bot_sync_failures(
             or not SYNC_FAILURE_SUMMARY_RE.fullmatch(summary)
         ):
             continue
-        snapshot = get_snapshot(db, group_id, for_update=True)
+        snapshot = get_snapshot(db, group_id, for_update=True, with_config=False)
         if snapshot is None:
             continue
         snapshot.revision = _safe_bigint(snapshot.revision)
@@ -4219,7 +4337,7 @@ def acknowledge_bot_changes(
         config = item.get("config")
         # ACKs must not mark a newer browser revision as applied.  Locking
         # here serializes the revision comparison with ``save_web_config``.
-        snapshot = get_snapshot(db, group_id, for_update=True)
+        snapshot = get_snapshot(db, group_id, for_update=True, with_config=False)
         if snapshot is None:
             continue
         snapshot.revision = _safe_bigint(snapshot.revision)
@@ -4260,8 +4378,9 @@ def acknowledge_bot_changes(
         if isinstance(config, dict) and db.scalar(
             select(GroupAccess.id).where(GroupAccess.group_id == group_id)
         ) is None:
-            snapshot.config_json = _secure_projection(config, snapshot.config_json, from_worker=True)
-            snapshot.config_json["group_id"] = group_id
+            projection = _secure_projection(config, snapshot.config_json, from_worker=True)
+            projection["group_id"] = group_id
+            snapshot.config_json = projection
         snapshot.applied_revision = revision
         snapshot.sync_status = "synced"
         snapshot.sync_error = ""

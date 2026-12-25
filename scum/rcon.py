@@ -23,7 +23,11 @@ COMMANDS = {
     "rcon查单": "receipt",
     "查询发放": "receipt",
     "发放查单": "receipt",
+    "购买": "purchase",
+    "补发礼品卡": "gift_redelivery",
     "兑换礼品卡": "redeem",
+    "奖池": "draw_list",
+    "领取抽奖奖品": "draw_claim",
 }
 BALANCE_ALIASES = {
     "查询熊币",
@@ -51,6 +55,11 @@ def match_rcon_command(text: str) -> str | None:
     if token in BALANCE_ALIASES and len(parts) == 1:
         return "balance"
     return COMMANDS.get(token)
+
+
+def has_rcon_authorization(settings) -> bool:
+    """Return whether the portal granted the group a separate RCON entitlement."""
+    return isinstance(settings, dict) and settings.get("authorized") is True
 
 
 class RconError(Exception):
@@ -286,7 +295,7 @@ class Channel:
             lines.append(f"{item.get('sector') or '未知区格'} {state}")
         return "\n".join(lines) or "暂无地堡记录"
 
-    async def receipt(self, order, steam, data=None, *, action="", minutes=None):
+    async def receipt(self, order, steam, data=None, *, action="", minutes=None, expected_fields=None):
         label = action or "发放"
         for attempt in range(5):
             if data is None:
@@ -301,6 +310,12 @@ class Channel:
                 label = "建家授权"
             state = data.get("state")
             if state == "succeeded" and data.get("ok") is True:
+                if expected_fields is not None:
+                    fields = result.get("fields") if isinstance(result, dict) else None
+                    if not isinstance(fields, dict) or any(
+                        str(fields.get(key)) != str(value) for key, value in expected_fields.items()
+                    ):
+                        raise RconError("receipt_mismatch")
                 if label == "建家授权":
                     message = _build_success(result, minutes)
                 else:
@@ -336,7 +351,7 @@ class Channel:
             path = "/build-permission/grant"
             body["minutes"] = value
         elif action == "兑换":
-            return "请登录对应游戏服，使用礼品卡卡密激活。"
+            return "请按购买后机器人私聊发送的使用说明操作。"
         else:
             row = await self.player(steam)
             previous = str(row.get("amount"))

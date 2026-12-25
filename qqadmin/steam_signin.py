@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .group_config import get_group_data, update_group_data
-from ..feature_catalog import SIGNIN_SUCCESS_TEMPLATE, signin_success_template, split_command_aliases
+from ..feature_catalog import SIGNIN_SCHEDULE_KEYS, SIGNIN_SUCCESS_TEMPLATE, signin_success_template, split_command_aliases
 
 
 # Steam's numeric identifier is an ASCII decimal string.  Do not use
@@ -410,7 +410,7 @@ def signin_policy(detail: object) -> dict[str, Any]:
     raw = dict(raw, signin_mode="basic", database_sync=False, steamid_verification_required=False)
     mode = "basic"
     schedule = str(raw.get("schedule_mode", "daily") or "daily").strip().lower()
-    if schedule not in {"daily", "weekly", "monthly", "streak", "custom"}:
+    if schedule not in SIGNIN_SCHEDULE_KEYS:
         schedule = "daily"
     profiles = normalize_signin_profiles(raw.get("signin_profiles"))
     database_profile = str(
@@ -656,7 +656,7 @@ def normalize_signin_profiles(value: object) -> list[dict[str, Any]]:
         if mode != "basic":
             continue
         schedule = str(item.get("schedule", item.get("schedule_mode", "daily")) or "daily").strip().lower()
-        if schedule not in {"daily", "weekly", "monthly", "streak", "custom"}:
+        if schedule not in SIGNIN_SCHEDULE_KEYS:
             schedule = "daily"
         enabled = item.get("enabled", True)
         if isinstance(enabled, str):
@@ -721,7 +721,7 @@ def normalize_signin_profiles(value: object) -> list[dict[str, Any]]:
         # newly added scheme into a zero-point sign-in.  An explicit ``0`` is
         # still retained and can deliberately disable that profile's reward.
         for key in ("base_reward", "reward_3_days", "reward_7_days", "reward_14_days", "reward_30_days"):
-            if key not in item:
+            if key not in item or item[key] in (None, ""):
                 continue
             try:
                 profile[key] = max(0, min(1_000_000, int(item.get(key))))

@@ -1,57 +1,54 @@
 {% set signin_profiles = signin_profiles|default([]) %}
 <section class="panel management-panel group-section-panel" id="signin-profiles" data-group-section-panel="signin-profiles">
-  <div class="section-heading"><div><h2>签到方案</h2><p>每个方案可以单独设置命令、周期和奖励数量，签到方式与奖励类型沿用本群设置。</p></div></div>
-  <div class="collection-toolbar">
-    <label>当前签到方案
-      <select data-collection-picker="signin-profiles" aria-controls="signin-profile-items">
-        <option value="__new__">＋ 新增签到方案</option>
-        {% for profile in signin_profiles %}<option value="{{ profile.id }}">{{ profile.name or profile.id }}（{{ profile.command }}）</option>{% endfor %}
-      </select>
-    </label>
-    <small>已保存 {{ signin_profiles|length }} 个方案</small>
-  </div>
-  <div data-collection-create="signin-profiles">
-  <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="management-form" data-group-draft-form>
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation" value="add">
-    <fieldset {% if not can_edit %}disabled{% endif %}>
-      <div class="form-grid four">
-        <label>方案 ID（可留空自动生成）<input name="profile_id" maxlength="48" pattern="[A-Za-z0-9_-]{1,48}" placeholder="daily"></label>
-        <label>方案名称<input name="name" maxlength="80" placeholder="每日签到" required></label>
-        <label>签到命令<input name="command" maxlength="32" placeholder="签到1" required><small>不带 /，每个方案不能重复。</small></label>
-        <label>签到周期<select name="schedule"><option value="daily">每日</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="streak">连续签到</option></select></label>
-        <label>基础奖励<input name="base_reward" type="number" min="0" max="1000000" placeholder="留空继承默认奖励"><small>填 0 表示该方案不奖励。</small></label>
-        <label>连续 3 天奖励<input name="reward_3_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label>连续 7 天奖励<input name="reward_7_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label>连续 14 天奖励<input name="reward_14_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label>连续 30 天奖励<input name="reward_30_days" type="number" min="0" max="1000000" placeholder="继承默认"></label>
-        <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" checked> 启用方案</label>
-      </div>
-      <label>签到成功文案<textarea name="signin_message" rows="2" maxlength="1000" placeholder="留空使用默认文案；可用 {name}、{count}、{month_count}、{time} 等变量"></textarea></label>
-      <div class="form-submit-row"><small>奖励留空时沿用默认值，填 0 时该项奖励为零。</small><button class="button primary" type="submit">新增签到方案</button></div>
-    </fieldset>
-  </form>
-  </div>
-  <div class="item-list" id="signin-profile-items" data-collection-scope="signin-profiles">
+  <div class="section-heading"><div><h2>本地签到方案</h2><p>已保存 {{ signin_profiles|length }} 个方案</p></div><button class="button primary" type="button" data-signin-open="signin-create" {% if not can_edit %}disabled{% endif %}>＋ 新增签到方案</button></div>
+  <div class="signin-profile-cards" id="signin-profile-items">
     {% for profile in signin_profiles %}
-    <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="list-item signin-profile-row" data-collection-item data-collection-id="{{ profile.id }}" data-group-draft-form>
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="profile_id" value="{{ profile.id }}">
-      <fieldset class="signin-profile-fields" {% if not can_edit %}disabled{% endif %}>
-        <label>ID<input name="profile_id_display" value="{{ profile.id }}" readonly></label>
-        <label>名称<input name="name" value="{{ profile.name }}" maxlength="80" required></label>
-        <label>命令<input name="command" value="{{ profile.command }}" maxlength="32" required></label>
-        <label>周期<select name="schedule"><option value="daily" {% if profile.schedule == 'daily' %}selected{% endif %}>每日</option><option value="weekly" {% if profile.schedule == 'weekly' %}selected{% endif %}>每周</option><option value="monthly" {% if profile.schedule == 'monthly' %}selected{% endif %}>每月</option><option value="streak" {% if profile.schedule == 'streak' %}selected{% endif %}>连续</option></select></label>
-        <label>基础奖励<input name="base_reward" type="number" min="0" max="1000000" value="{{ '' if profile.base_reward is none else profile.base_reward }}"></label>
-        <label>连续 3 天奖励<input name="reward_3_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_3_days is none else profile.reward_3_days }}"></label>
-        <label>连续 7 天奖励<input name="reward_7_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_7_days is none else profile.reward_7_days }}"></label>
-        <label>连续 14 天奖励<input name="reward_14_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_14_days is none else profile.reward_14_days }}"></label>
-        <label>连续 30 天奖励<input name="reward_30_days" type="number" min="0" max="1000000" value="{{ '' if profile.reward_30_days is none else profile.reward_30_days }}"></label>
-        <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" {% if profile.enabled %}checked{% endif %}> 启用</label>
-        <label class="signin-profile-message">成功文案<textarea name="signin_message" rows="2" maxlength="1000">{{ profile.signin_message }}</textarea></label>
-      </fieldset>
-      <div class="row-actions"><button class="button secondary small" name="operation" value="update" {% if not can_edit %}disabled{% endif %}>保存</button><button class="button danger small" name="operation" value="delete" formnovalidate {% if not can_edit %}disabled{% endif %}>删除</button></div>
-    </form>
-    {% else %}<div class="empty-state compact">当前使用默认签到设置。</div>{% endfor %}
+    <article class="signin-profile-card" data-signin-profile-card="{{ profile.id }}">
+      <div class="signin-plan-head">
+        {{ signin_heading(profile.name or profile.id, profile.command, profile.schedule, profile.enabled, '积分') }}
+        <button class="button secondary small" type="button" data-signin-open="signin-edit-{{ profile.id }}" {% if not can_edit %}disabled{% endif %}>编辑方案</button>
+      </div>
+      {{ signin_tiers(local_settings, profile) }}
+    </article>
+    {% else %}
+    <article class="signin-profile-card">
+      <div class="signin-plan-head">
+        {{ signin_heading('默认签到', local_settings.signin_command, local_settings.schedule_mode, local_settings.enabled, '积分') }}
+        <button class="button secondary small" type="button" data-signin-open="local-signin-dialog" {% if not can_edit %}disabled{% endif %}>编辑默认方案</button>
+      </div>
+      {{ signin_tiers(local_settings) }}
+    </article>
+    {% endfor %}
   </div>
+
+  {% macro signin_profile_editor(profile, operation, title) %}
+  {% set dialog_id = 'signin-edit-' ~ profile.id if operation == 'update' else 'signin-create' %}
+  <dialog class="signin-dialog" id="{{ dialog_id }}" aria-labelledby="{{ dialog_id }}-title">
+    <header><h3 id="{{ dialog_id }}-title">{{ title }}</h3><button type="button" class="button ghost small" data-signin-close>关闭</button></header>
+      <form method="post" action="{{ group_prefix }}/{{ group_id }}/signin-profiles" class="management-form signin-profile-editor-form" data-group-draft-form>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% if operation == 'update' %}<input type="hidden" name="profile_id" value="{{ profile.id }}">{% endif %}
+        <fieldset {% if not can_edit %}disabled{% endif %}>
+          <div class="signin-profile-form-layout">
+            <section class="signin-profile-block"><h4>方案设置</h4><div class="signin-profile-definition">
+              <label>方案 ID{% if operation == 'add' %}（可留空自动生成）{% endif %}<input name="{{ 'profile_id_display' if operation == 'update' else 'profile_id' }}" value="{{ profile.id if operation == 'update' else '' }}" maxlength="48" pattern="[A-Za-z0-9_\-]{1,48}" placeholder="daily" {% if operation == 'update' %}readonly{% endif %}></label>
+              <label>方案名称<input name="name" value="{{ profile.name if operation == 'update' else '' }}" maxlength="80" placeholder="每日签到" required></label>
+              <label>签到命令<input name="command" value="{{ profile.command if operation == 'update' else '' }}" maxlength="32" placeholder="签到1" required><small>不带 /，每个方案不能重复。</small></label>
+              <label>签到周期<select name="schedule">{% for key, label in signin_schedules.items() %}<option value="{{ key }}" {% if profile.get('schedule', 'daily') == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select><small>每月 30 日开启新周期，二月取最后一天。</small></label>
+            </div></section>
+            <section class="signin-profile-block"><h4>本地积分奖励</h4><div class="signin-profile-rewards">
+              {% for key, label in [('base_reward', '基础奖励'), ('reward_3_days', '第 3 天起'), ('reward_7_days', '第 7 天起'), ('reward_14_days', '第 14 天起'), ('reward_30_days', '第 30 天起')] %}<label>{{ label }}<input name="{{ key }}" type="number" min="0" max="1000000" value="{{ '' if operation == 'add' or profile.get(key) is none else profile[key] }}" placeholder="继承默认"></label>{% endfor %}
+              <label class="checkbox-box"><input type="checkbox" name="enabled" value="on" {% if operation == 'add' or profile.enabled %}checked{% endif %}> 启用方案</label>
+            </div></section>
+          </div>
+          <label>签到成功文案<textarea name="signin_message" rows="3" maxlength="1000" placeholder="留空使用默认文案；可用 {name}、{count}、{month_count}、{reward_day}、{time} 等变量">{{ profile.signin_message if operation == 'update' else '' }}</textarea></label>
+          <div class="form-submit-row"><small>奖励留空时沿用默认值，填 0 时该项奖励为零。</small><div class="row-actions"><button class="button primary" type="submit" name="operation" value="{{ operation }}">保存方案</button>{% if operation == 'update' %}<button class="button danger" type="submit" name="operation" value="delete" formnovalidate data-confirm="确定删除签到方案「{{ profile.name }}」吗？">删除方案</button>{% endif %}</div></div>
+        </fieldset>
+      </form>
+  </dialog>
+  {% endmacro %}
+  {{ signin_profile_editor({}, 'add', '新增本地签到方案') }}
+  {% for profile in signin_profiles %}{{ signin_profile_editor(profile, 'update', '编辑本地签到方案') }}{% endfor %}
 </section>
 
 <article class="feature-card group-section-panel group-settings-panel" id="steam-binding" data-group-section-panel="steam-binding">
@@ -88,12 +85,19 @@
       <button class="button secondary small" type="submit">查询</button>
       <span class="list-result-count">共 {{ binding_pagination.total }} 条</span>
     </form>
+    {% set bulk_unbind = can_edit and request.app.state.settings.data_mode == 'remote' and binding_rows %}
+    {% if bulk_unbind %}
+    <form id="bulk-unbind" method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" data-no-draft>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="unbind_steam_id">
+      <button class="button danger small" type="submit" data-confirm="确定解除所选成员当前的 SteamID 绑定吗？">解除所选绑定</button>
+    </form>
+    {% endif %}
     <div class="table-wrap" data-server-paginated>
       <table>
-        <thead><tr><th>QQ 号</th><th>名称</th><th>SteamID</th><th>绑定来源</th><th>绑定时间（北京时间）</th>{% if can_edit %}<th>操作</th>{% endif %}</tr></thead>
+        <thead><tr>{% if bulk_unbind %}<th>选择</th>{% endif %}<th>QQ 号</th><th>名称</th><th>SteamID</th><th>绑定来源</th><th>绑定时间（北京时间）</th>{% if can_edit %}<th>操作</th>{% endif %}</tr></thead>
         <tbody>
           {% for row in binding_rows %}
-          <tr><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td><td>{{ row.steam_id }}</td><td>{{ '入群验证' if row.source == 'admission' else '指令绑定' }}</td><td>{{ row.bound_at_text }}</td>
+          <tr>{% if bulk_unbind %}<td><input form="bulk-unbind" type="checkbox" name="user_ids" value="{{ row.user_id }}" aria-label="选择 QQ {{ row.user_id }}"></td>{% endif %}<td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td><td>{{ row.steam_id }}</td><td>{{ '入群验证' if row.source == 'admission' else '指令绑定' }}</td><td>{{ row.bound_at_text }}</td>
             {% if can_edit %}<td><form method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" data-no-draft>
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="action" value="unbind_steam_binding">
@@ -111,64 +115,13 @@
   {% endif %}
 </section>
 
-<section class="panel management-panel group-section-panel" id="signin-records" data-group-section-panel="signin-records">
-  <div class="section-heading">
-    <h2>签到记录</h2>
-    <a class="button ghost small" href="{{ group_prefix }}/{{ group_id }}#signin-records">刷新记录</a>
-  </div>
-  {% if not (current_user.is_admin or can_edit) %}
-    <div class="empty-state">{{ edit_block_reason or '需要本群管理权限。' }}</div>
-  {% elif not stats_summary.signin_records_reported %}
-    <div class="empty-state">等待主执行端同步签到记录，请确认 Windows 插件已更新并在线。</div>
-  {% else %}
-    <form method="get" action="{{ group_prefix }}/{{ group_id }}#signin-records" class="list-filter-form" role="search" data-no-draft>
-      <label>查找签到<input type="search" name="signin_filter" value="{{ signin_filter }}" maxlength="80" placeholder="QQ、SteamID、昵称、日期或方案"></label>
-      <button class="button secondary small" type="submit">查询</button>
-      <span class="list-result-count">近 5000 条中匹配 {{ signin_pagination.total }} 条</span>
-    </form>
-    <p class="muted">重置时默认撤回该笔本地积分。服务器奖励保留原流水，已发卡密也会保留。历史奖励缺少明细时保留原奖励。</p>
-    <div class="table-wrap" data-server-paginated><table>
-      <thead><tr><th>签到日期</th><th>QQ 号</th><th>昵称</th><th>当前 SteamID</th><th>方案</th><th>奖励</th><th>操作</th></tr></thead>
-      <tbody>
-      {% for row in signin_rows %}
-        <tr>
-          <td>{{ row.sign_date }}{% if row.time_text %}<br><small>{{ row.time_text[-5:] }} 北京时间</small>{% endif %}</td><td>{{ row.user_id }}</td><td>{{ row.user_name or '未设置' }}</td>
-          <td>{{ row.steam_id or '未绑定' }}</td><td>{{ row.profile_name }}{% if row.profile_id %}（{{ row.profile_id }}）{% endif %}</td>
-          <td>{{ row.reward ~ ' 积分' if row.backend == 'local' else ('游戏激活卡密 × 1' if row.backend == 'card' else ('RCON' if row.backend == 'rcon' else '历史记录')) }}</td>
-          <td>{% if can_edit %}
-            <form method="post" action="{{ group_prefix }}/{{ group_id }}/member-action" class="inline-form" data-no-draft>
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <input type="hidden" name="action" value="reset_signin_mirror">
-              {% for key in ['user_id', 'sign_date', 'profile_id', 'record_id'] %}
-                <input type="hidden" name="{{ key }}" value="{{ row[key] }}">
-              {% endfor %}
-              {% if row.backend == 'local' %}<label><input type="checkbox" name="keep_reward" value="1">保留积分</label>{% endif %}
-              <button class="button danger small" type="submit" data-confirm="确定重置 QQ {{ row.user_id }} 在 {{ row.sign_date }} 的「{{ row.profile_name }}」签到吗？">重置签到</button>
-            </form>
-          {% else %}只读{% endif %}</td>
-        </tr>
-      {% else %}<tr><td colspan="7" class="muted">{{ '没有匹配记录' if signin_filter else '本群暂无签到记录' }}</td></tr>{% endfor %}
-      </tbody>
-    </table></div>
-    {% with pagination = signin_pagination %}{% include "_pagination.html" %}{% endwith %}
-  {% endif %}
-</section>
+{% for record_panel in signin_record_panels %}
+  {% include "_signin_records.html" %}
+{% endfor %}
 
 <section class="panel management-panel group-section-panel" id="stats-data" data-group-section-panel="stats-data">
   <div class="section-heading"><div><h2>签到数据</h2><p>本群签到和积分汇总，排名显示前 100 名成员。</p></div></div>
-  {% if not stats_summary.available %}
-    <div class="empty-state">{{ stats_summary.message }}</div>
-  {% else %}
-    <dl class="signin-totals">
-      {% for label, number in [('今日签到人数', stats_summary.group.today_signins), ('统计人数', stats_summary.group.total_users), ('累计积分', stats_summary.group.total_points), ('人均积分', stats_summary.group.avg_points)] %}
-        <div><dt>{{ label }}</dt><dd>{{ number }}</dd></div>
-      {% endfor %}
-    </dl>
-    <div class="table-wrap"><table><thead><tr><th>排名</th><th>QQ号</th><th>名称</th><th>积分</th><th>签到次数</th></tr></thead><tbody>
-      {% for entry in stats_summary.ranking %}<tr><td>{{ entry.rank }}</td><td>{{ entry.user_id }}</td><td>{{ entry.user_name or '-' }}</td><td>{{ entry.points }}</td><td>{{ entry.signin_count }}</td></tr>
-      {% else %}<tr><td colspan="5" class="muted">暂无统计排名</td></tr>{% endfor %}
-    </tbody></table></div>
-  {% endif %}
+  {% include "_signin_standings.html" %}
   {% if action_features %}
   <div class="section-heading compact-heading"><div><h3>签到与统计指令</h3></div></div>
   <div class="feature-summary-grid action-feature-summary-grid">

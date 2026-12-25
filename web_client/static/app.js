@@ -124,15 +124,52 @@
     showBusy(link, "加载中…");
   }, { capture: true });
 
-document.addEventListener("submit", (event) => {
-  const form = event.target;
-  if (!(form instanceof HTMLFormElement)) return;
-  if (form.matches("[data-sync-refresh-form], [data-bunker-form]")) return;
-  const submitter = event.submitter || form.querySelector("button[type=submit]");
-  const confirmation = submitter?.dataset.confirm || form.dataset.confirm;
-  if (confirmation && !window.confirm(confirmation)) {
-    event.preventDefault();
-    return;
+  const giftDeleteDialog = document.getElementById("gift-delete-dialog");
+  let approvedGiftDelete = null;
+  giftDeleteDialog?.addEventListener("close", () => {
+    if (giftDeleteDialog.open) return;
+    giftDeleteDialog.querySelector("#gift-delete-target").textContent = "";
+    giftDeleteDialog.querySelector("[data-gift-confirm-delete]").onclick = null;
+  });
+  function askGiftDelete(form, submitter) {
+    if (!giftDeleteDialog || giftDeleteDialog.open || submitter?.disabled || form.dataset.busy === "1") return;
+    let detail = form.dataset.giftTarget;
+    if (form.id === "gift-bulk-delete") {
+      const count = new FormData(form).getAll("selected_card").length;
+      if (!count) return;
+      detail = "删除所选的 " + count + " 张卡密？";
+    }
+    giftDeleteDialog.querySelector("#gift-delete-title").textContent = form.dataset.giftDelete;
+    giftDeleteDialog.querySelector("#gift-delete-target").textContent = detail;
+    giftDeleteDialog.querySelector("[data-gift-confirm-delete]").onclick = () => {
+      if (!giftDeleteDialog.open) return;
+      giftDeleteDialog.close();
+      if (!form.isConnected || submitter?.disabled) return;
+      approvedGiftDelete = form;
+      try {
+        form.requestSubmit(submitter);
+      } finally {
+        approvedGiftDelete = null;
+      }
+    };
+    giftDeleteDialog.showModal();
+  }
+
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    if (form.hasAttribute("data-gift-delete") && approvedGiftDelete !== form) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      askGiftDelete(form, event.submitter || form.querySelector("button[type=submit]"));
+      return;
+    }
+    if (form.matches("[data-sync-refresh-form], [data-bunker-form], [data-gift-card-delete]")) return;
+    const submitter = event.submitter || form.querySelector("button[type=submit]");
+    const confirmation = submitter?.dataset.confirm || form.dataset.confirm;
+    if (confirmation && !window.confirm(confirmation)) {
+      event.preventDefault();
+      return;
     }
     // A second Enter/click can arrive before the first navigation unloads the
     // page.  Returning alone would still let that second native submit pass
@@ -141,27 +178,27 @@ document.addEventListener("submit", (event) => {
       event.preventDefault();
       return;
     }
-  form.dataset.busy = "1";
-  form.setAttribute("aria-busy", "true");
-  // Disabled submit buttons are excluded from native form serialization.
-  // Preserve a clicked button's name/value (for example lottery
-  // operation=update/delete) in a hidden control before showing the busy
-  // state, otherwise the server receives an empty operation.
-  if (submitter?.name && submitter.value) {
-    const hasHiddenValue = Array.from(form.elements).some((element) => (
-      element !== submitter && element.type === "hidden" && element.name === submitter.name
-    ));
-    if (!hasHiddenValue) {
-      const proxy = document.createElement("input");
-      proxy.type = "hidden";
-      proxy.name = submitter.name;
-      proxy.value = submitter.value;
-      proxy.dataset.submitProxy = "1";
-      form.appendChild(proxy);
+    form.dataset.busy = "1";
+    form.setAttribute("aria-busy", "true");
+    // Disabled submit buttons are excluded from native form serialization.
+    // Preserve a clicked button's name/value (for example lottery
+    // operation=update/delete) in a hidden control before showing the busy
+    // state, otherwise the server receives an empty operation.
+    if (submitter?.name && submitter.value) {
+      const hasHiddenValue = Array.from(form.elements).some((element) => (
+        element !== submitter && element.type === "hidden" && element.name === submitter.name
+      ));
+      if (!hasHiddenValue) {
+        const proxy = document.createElement("input");
+        proxy.type = "hidden";
+        proxy.name = submitter.name;
+        proxy.value = submitter.value;
+        proxy.dataset.submitProxy = "1";
+        form.appendChild(proxy);
+      }
     }
-  }
-  showBusy(submitter, submitter?.dataset.busyLabel || "提交中…");
-}, { capture: true });
+    showBusy(submitter, submitter?.dataset.busyLabel || "提交中…");
+  }, { capture: true });
 
   document.querySelectorAll("[data-generate-sync-token]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -393,11 +430,11 @@ document.addEventListener("submit", (event) => {
       syncApproval();
     }
 
-    const commandFilters = groupWorkspace.querySelector("[data-command-filters]");
-    if (commandFilters) {
+    groupWorkspace.querySelectorAll("[data-command-filters]").forEach((commandFilters) => {
+      const commandPanel = commandFilters.closest(".group-command-summary");
       const search = commandFilters.querySelector("[data-command-search]");
       const enabledOnly = commandFilters.querySelector("[data-command-enabled]");
-      const cards = groupWorkspace.querySelectorAll("#group-commands .command-group-card");
+      const cards = commandPanel.querySelectorAll(".command-group-card");
       const updateCommands = () => {
         const query = search.value.trim().toLowerCase();
         let count = 0;
@@ -413,24 +450,12 @@ document.addEventListener("submit", (event) => {
           count += visible;
         });
         commandFilters.querySelector("[data-command-count]").textContent = count + " 条指令";
-        groupWorkspace.querySelector("[data-command-empty]").hidden = count !== 0;
+        commandPanel.querySelector("[data-command-empty]").hidden = count !== 0;
       };
       commandFilters.hidden = false;
       commandFilters.addEventListener("input", updateCommands);
       updateCommands();
-    }
-
-    const backend = groupWorkspace.querySelector("#signin-settings select[name='reward_backend']");
-    const serverReward = groupWorkspace.querySelector("[data-server-reward]");
-    const rewardType = serverReward?.querySelector("select");
-    if (backend && rewardType) {
-      const syncRewardVisibility = () => {
-        serverReward.hidden = backend.value !== "rcon";
-        backend.closest("label").querySelector("[data-rcon-help]").hidden = backend.value === "local";
-      };
-      backend.addEventListener("change", syncRewardVisibility);
-      syncRewardVisibility();
-    }
+    });
 
     window.addEventListener("hashchange", selectFromHash);
     // The mobile CSS hides non-overview panels until the controller has
@@ -513,6 +538,535 @@ document.addEventListener("submit", (event) => {
     picker.addEventListener("change", apply);
     apply();
   });
+
+  function openSettingsDialog(dialog) {
+    dialog.showModal();
+    if (dialog.matches(".gift-dialog")) {
+      dialog.dispatchEvent(new Event("portal:gift-dialog-loaded", { bubbles: true }));
+    }
+  }
+
+  document.querySelectorAll("[data-signin-open]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const dialog = document.getElementById(button.dataset.signinOpen);
+      if (dialog instanceof HTMLDialogElement) openSettingsDialog(dialog);
+    });
+  });
+  document.querySelectorAll("dialog.signin-dialog").forEach((dialog) => {
+    dialog.querySelector("[data-signin-close]").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => dialog.querySelector("form")?.reset());
+  });
+
+  const giftStock = document.querySelector(".gift-stock");
+  function onGiftClick(selector, handler) {
+    giftStock?.addEventListener("click", (event) => {
+      const button = event.target.closest(selector);
+      if (button) handler(button);
+    });
+  }
+
+  const giftRestock = document.getElementById("gift-restock-dialog");
+  onGiftClick("[data-gift-restock]", (button) => {
+    const product = button.closest("[data-gift-product]").dataset;
+    const fields = giftRestock.querySelector("form").elements;
+    fields.product_name.value = product.giftProduct;
+    giftRestock.querySelector("[data-gift-paused]").hidden = product.listed === "1";
+    openSettingsDialog(giftRestock);
+    fields.card_input.focus();
+  });
+
+  function updateGiftPreview(form) {
+    const preview = form.querySelector("[data-gift-preview]");
+    const instructions = form.elements.product_instructions.value.trim();
+    preview.hidden = !instructions;
+    preview.querySelector("span").textContent = instructions.replace(/\{卡密\}|(^|\s)卡密(?=\s|$)/gu, (_, space = "") => space + "111");
+  }
+  document.querySelectorAll("[data-gift-preview]").forEach((preview) => {
+    const form = preview.closest("form");
+    form.elements.product_instructions.addEventListener("input", () => updateGiftPreview(form));
+    form.addEventListener("reset", () => { preview.hidden = true; });
+  });
+
+  const giftSettings = document.getElementById("gift-product-dialog");
+  onGiftClick("[data-gift-settings]", (button) => {
+    const product = button.closest("[data-gift-product]").dataset;
+    const form = giftSettings.querySelector("form");
+    const fields = form.elements;
+    fields.product_name.value = product.giftProduct;
+    for (const key of ["price", "description", "instructions"]) {
+      fields["product_" + key].value = button.dataset[key];
+    }
+    const listed = product.listed === "1";
+    const listing = giftSettings.querySelector("[data-gift-product-listing]");
+    listing.elements.product_name.value = product.giftProduct;
+    listing.elements.listing.value = listed ? "off" : "on";
+    listing.querySelector("[data-gift-product-state]").textContent = listed ? "商品已上架" : "商品已下架";
+    listing.querySelector("[data-gift-product-action]").textContent = listed ? "下架整个商品" : "重新上架商品";
+    updateGiftPreview(form);
+    openSettingsDialog(giftSettings);
+    fields.product_price.focus();
+  });
+
+  document.querySelectorAll("[data-gift-insert]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const input = button.form.elements.namedItem(button.dataset.giftInsert || "product_instructions");
+      const token = "{卡密}";
+      if (input.value.length - (input.selectionEnd - input.selectionStart) + token.length > input.maxLength) return;
+      input.setRangeText(token, input.selectionStart, input.selectionEnd, "end");
+      input.focus();
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  });
+  if (giftStock) {
+    const feedback = giftStock.querySelector("[data-gift-feedback]");
+    const boxes = () => [...giftStock.querySelectorAll('input[name="selected_card"]')];
+    let deleting = false;
+    let navigation = null;
+    let prepared = null;
+    let intentTimer = 0;
+    let intentLink = null;
+    const recentPages = new Map();
+    let expiryTimer = 0;
+    let queuedNavigation = null;
+    let displayedUrl = new URL(window.location.href);
+    let feedbackTimer;
+    function showDeleteFeedback(message, error = false) {
+      window.clearTimeout(feedbackTimer);
+      feedback.classList.toggle("error", error);
+      feedback.textContent = message;
+      if (!error) feedbackTimer = window.setTimeout(() => { feedback.textContent = ""; }, 4500);
+    }
+
+    function updateSelection() {
+      const all = giftStock.querySelector("[data-gift-select-all]");
+      if (!all) return;
+      const visible = boxes().filter((box) => !box.closest("tr").hidden);
+      const count = visible.filter((box) => box.checked).length;
+      all.checked = count > 0 && count === visible.length;
+      all.indeterminate = count > 0 && count < visible.length;
+      all.disabled = deleting || !visible.length;
+      giftStock.querySelector("[data-gift-selected-count]").textContent = "已选 " + count + " 张";
+      giftStock.querySelector("#gift-bulk-delete button").disabled = deleting || !count;
+    }
+
+    function filterRows() {
+      const search = giftStock.querySelector("[data-gift-search]");
+      if (!search) return;
+      const term = search.value.trim().toLowerCase();
+      const rows = [...giftStock.querySelectorAll(".gift-table tbody tr")];
+      for (const row of rows) {
+        row.hidden = !row.textContent.toLowerCase().includes(term);
+        const box = row.querySelector('[name="selected_card"]');
+        if (row.hidden && box) box.checked = false;
+      }
+      giftStock.querySelector("[data-gift-no-results]").hidden = rows.some((row) => !row.hidden);
+      updateSelection();
+    }
+
+    giftStock.addEventListener("input", (event) => {
+      if (event.target.matches("[data-gift-search]")) filterRows();
+    });
+    giftStock.addEventListener("change", (event) => {
+      if (event.target.matches("[data-gift-select-all]")) {
+        for (const box of boxes()) box.checked = !box.closest("tr").hidden && event.target.checked;
+      }
+      if (event.target.matches('[data-gift-select-all], [name="selected_card"]')) updateSelection();
+    });
+
+    function replaceInventory(html, preserveView = true) {
+      const template = document.createElement("template");
+      template.innerHTML = html;
+      const next = template.content.querySelector("[data-gift-inventory]");
+      const current = giftStock.querySelector("[data-gift-inventory]");
+      const page = next?.querySelector("[data-gift-page]");
+      if (!page) throw new Error("库存显示未更新，请重新查看库存。");
+      const reuse = !!next.dataset.catalogRevision && !next.querySelector(".gift-catalog");
+      if (reuse && next.dataset.catalogRevision !== current.dataset.catalogRevision) {
+        throw new Error("商品列表已变化，请重新选择商品。");
+      }
+      const checked = preserveView ? boxes().filter((box) => box.checked).map((box) => box.value) : [];
+      const term = preserveView && current.querySelector("[data-gift-search]")?.value;
+      const left = preserveView && current.querySelector(".gift-table-wrap")?.scrollLeft;
+      const top = preserveView && window.scrollY;
+      const panel = reuse ? current : next;
+      if (reuse) {
+        current.querySelector("[data-gift-page]").replaceWith(page);
+        if (current.dataset.product !== next.dataset.product) {
+          const old = current.querySelector(".gift-catalog .selected");
+          old?.classList.remove("selected");
+          old?.querySelector("a").removeAttribute("aria-current");
+          const active = current.querySelector('[data-gift-product="' + CSS.escape(next.dataset.product) + '"]');
+          active?.classList.add("selected");
+          active?.querySelector("a").setAttribute("aria-current", "true");
+        }
+        Object.assign(current.dataset, next.dataset);
+      } else {
+        current.replaceWith(next);
+      }
+      if (preserveView) {
+        const search = page.querySelector("[data-gift-search]");
+        if (search && term) search.value = term;
+        if (checked.length) {
+          const selected = new Set(checked);
+          for (const box of boxes()) box.checked = selected.has(box.value);
+        }
+        if (term) filterRows();
+        else if (checked.length) updateSelection();
+        if (left) {
+          const table = page.querySelector(".gift-table-wrap");
+          if (table) table.scrollLeft = left;
+        }
+        window.scrollTo({ top, behavior: "instant" });
+      }
+      const edit = document.querySelector("#gift-card-dialog form");
+      if (edit) {
+        edit.elements.return_page.value = next.dataset.page;
+        edit.elements.return_product.value = next.dataset.product;
+        edit.elements.return_shelf.value = next.dataset.shelf;
+      }
+      return panel;
+    }
+
+    function inventoryUrl(url, panel) {
+      const next = new URL(url);
+      if (next.searchParams.has("gift_page")) next.searchParams.set("gift_page", panel.dataset.page);
+      if (!panel.dataset.product) next.searchParams.delete("gift_product");
+      return next;
+    }
+
+    function clearRecentPages() {
+      clearTimeout(expiryTimer);
+      recentPages.clear();
+    }
+
+    // Only reuse a previous page after the server confirms its ETag for this session.
+    // Keep at most three small fragments in this tab, and drop them on writes or when hidden.
+    function rememberPage(url, html, panel) {
+      if (document.hidden || !panel.dataset.pageRevision || html.length > 192_000) return;
+      recentPages.delete(url.search);
+      recentPages.set(url.search, { html, revision: panel.dataset.pageRevision, catalog: panel.dataset.catalogRevision });
+      if (recentPages.size > 3) recentPages.delete(recentPages.keys().next().value);
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(clearRecentPages, 30_000);
+    }
+
+    function requestInventory(url) {
+      const controller = new AbortController();
+      const { catalogRevision, pageRevision } = giftStock.querySelector("[data-gift-inventory]").dataset;
+      const previous = recentPages.get(url.search);
+      const cached = previous?.catalog === catalogRevision ? previous : null;
+      const current = url.search === displayedUrl.search;
+      const validator = current ? pageRevision : cached?.revision;
+      const headers = { "X-Gift-Inventory": "1", "X-Gift-Catalog": catalogRevision };
+      if (validator) headers["If-None-Match"] = 'W/"' + validator + '"';
+      const response = fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal, headers })
+        .then(async (result) => {
+          if (result.redirected || (!result.ok && result.status !== 304)) {
+            throw new Error("库存读取失败，请检查登录状态和分群权限后重试。");
+          }
+          if (result.status !== 304) return result.text();
+          if (current) return null;
+          if (cached) return cached.html;
+          throw new Error("未收到库存内容，请重新选择商品。");
+        });
+      return { url: url.href, catalogRevision, controller, response };
+    }
+
+    function cancelPreparation() {
+      clearTimeout(intentTimer);
+      intentLink = null;
+      if (!prepared) return;
+      clearTimeout(prepared.timer);
+      prepared.controller.abort();
+      prepared = null;
+    }
+
+    function prepareProduct(link, delay) {
+      if (prepared?.url === link.href) return;
+      cancelPreparation();
+      intentLink = link;
+      const start = () => {
+        if (deleting || navigation || document.hidden || !link.isConnected ||
+            giftStock.closest("[data-group-section-panel]")?.hidden) return;
+        const request = requestInventory(new URL(link.href));
+        prepared = request;
+        request.timer = setTimeout(cancelPreparation, 5000);
+        request.response.then(() => {
+          if (prepared !== request) return;
+          clearTimeout(request.timer);
+          request.timer = setTimeout(cancelPreparation, 700);
+        }, () => {
+          if (prepared === request) cancelPreparation();
+        });
+      };
+      if (delay) intentTimer = setTimeout(start, delay);
+      else start();
+    }
+
+    function inventoryIntent(event) {
+      const link = event.target.closest(".gift-product-link");
+      if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+          (event.relatedTarget instanceof Node && link.contains(event.relatedTarget))) return;
+      if (event.type === "pointerover" && event.pointerType !== "mouse") return;
+      if (event.type === "pointerdown" && (!event.isPrimary || event.button !== 0)) return;
+      if (event.type !== "pointerdown" && (link.getAttribute("aria-current") || navigator.connection?.saveData)) return;
+      prepareProduct(link, event.type === "pointerdown" ? 0 : 80);
+    }
+    for (const type of ["pointerover", "focusin", "pointerdown"]) giftStock.addEventListener(type, inventoryIntent);
+    function leaveProduct(event) {
+      // A tap emits pointerout before click. A scroll is cancelled separately by pointercancel.
+      if (event.type === "pointerout" && event.pointerType !== "mouse") return;
+      const link = event.target.closest(".gift-product-link");
+      if (link && link === intentLink && !(event.relatedTarget instanceof Node && link.contains(event.relatedTarget))) {
+        cancelPreparation();
+      }
+    }
+    giftStock.addEventListener("pointerout", leaveProduct);
+    giftStock.addEventListener("focusout", leaveProduct);
+    giftStock.addEventListener("pointercancel", cancelPreparation);
+    giftStock.addEventListener("dragstart", cancelPreparation);
+    function leaveInventory() {
+      cancelPreparation();
+      navigation?.controller.abort();
+      clearRecentPages();
+    }
+    window.addEventListener("pagehide", leaveInventory);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        cancelPreparation();
+        clearRecentPages();
+      }
+    });
+
+    async function navigateInventory(url, push, link = null) {
+      if (navigation?.url === url.href && !navigation.controller.signal.aborted && push) return;
+      navigation?.link?.classList.remove("gift-loading");
+      navigation?.controller.abort();
+      if (deleting) {
+        queuedNavigation = { url, push };
+        return;
+      }
+      clearTimeout(intentTimer);
+      if (prepared?.url !== url.href) cancelPreparation();
+      const request = prepared || requestInventory(url);
+      clearTimeout(request.timer);
+      prepared = null;
+      intentLink = null;
+      const { controller } = request;
+      navigation = request;
+      request.link = link;
+      link?.classList.add("gift-loading");
+      giftStock.setAttribute("aria-busy", "true");
+      try {
+        const html = await request.response;
+        if (controller.signal.aborted || giftStock.closest("[data-group-section-panel]")?.hidden) return;
+        let panel = giftStock.querySelector("[data-gift-inventory]");
+        const focusHref = giftStock.contains(document.activeElement) && document.activeElement.href;
+        if (html !== null) {
+          panel = replaceInventory(html, false);
+          if (panel.dataset.catalogRevision !== request.catalogRevision) clearRecentPages();
+          else if (inventoryUrl(url, panel).href === url.href) rememberPage(url, html, panel);
+        }
+        displayedUrl = inventoryUrl(url, panel);
+        if (push && displayedUrl.href !== window.location.href) {
+          window.history.pushState(window.history.state, "", displayedUrl);
+        } else if (displayedUrl.href !== window.location.href) {
+          window.history.replaceState(window.history.state, "", displayedUrl);
+        }
+        if (focusHref && document.activeElement === document.body) [...panel.querySelectorAll("a[href]")].find((a) => a.href === focusHref)?.focus({ preventScroll: true });
+        showDeleteFeedback("");
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          clearRecentPages();
+          if (!push) window.history.replaceState(window.history.state, "", displayedUrl);
+          showDeleteFeedback(error.message || "库存读取失败，请重试。", true);
+        }
+      } finally {
+        if (navigation === request) {
+          link?.classList.remove("gift-loading");
+          navigation = null;
+          giftStock.removeAttribute("aria-busy");
+        }
+      }
+    }
+
+    giftStock.addEventListener("click", (event) => {
+      const link = event.target.closest("[data-gift-inventory] a[href]");
+      if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+          event.shiftKey || event.altKey || link.target || link.origin !== location.origin ||
+          link.pathname !== location.pathname || link.hash !== "#feature-gift_stock") return;
+      event.preventDefault();
+      navigateInventory(new URL(link.href), true, link);
+    });
+    window.addEventListener("popstate", () => {
+      const url = new URL(window.location.href);
+      if (url.hash === "#feature-gift_stock") {
+        if (navigation || deleting || url.search !== displayedUrl.search) navigateInventory(url, false);
+      } else {
+        leaveInventory();
+        queuedNavigation = null;
+      }
+    });
+
+    giftStock.addEventListener("submit", async (event) => {
+      const form = event.target;
+      if (!form.matches("[data-gift-card-delete]")) return;
+      event.preventDefault();
+      if (deleting) return;
+      leaveInventory();
+      const data = new FormData(form);
+      const bulk = form.id === "gift-bulk-delete";
+      const visibleBefore = boxes().filter((box) => !box.closest("tr").hidden);
+      const index = visibleBefore.findIndex((box) => box.closest("tr") === form.closest("tr"));
+      deleting = true;
+      for (const button of giftStock.querySelectorAll("[data-gift-card-delete] button")) button.disabled = true;
+      updateSelection();
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 30000);
+      showDeleteFeedback("正在删除…");
+      try {
+        const endpoint = new URL(form.action);
+        endpoint.search = window.location.search;
+        const response = await fetch(endpoint, { method: "POST", body: data, credentials: "same-origin", signal: controller.signal,
+          headers: { Accept: "application/json", "X-Gift-Inventory": "1" } });
+        if (response.redirected) throw new Error("登录或访问权限已变化，请重新登录后查看库存。");
+        const result = await response.json();
+        if (!response.ok || result.status !== "ok") throw new Error(result.detail || "删除失败，请重试。");
+        const panel = replaceInventory(result.inventory);
+        if (!queuedNavigation) {
+          displayedUrl = inventoryUrl(window.location.href, panel);
+          if (displayedUrl.href !== window.location.href) window.history.replaceState(window.history.state, "", displayedUrl);
+        }
+        showDeleteFeedback(result.detail);
+        if (document.activeElement === document.body) {
+          const visible = boxes().filter((box) => !box.closest("tr").hidden);
+          const focus = bulk ? giftStock.querySelector("[data-gift-select-all]") :
+            visible[Math.min(Math.max(index, 0), visible.length - 1)];
+          (focus || giftStock.querySelector("[data-gift-search], .gift-tabs [aria-current]"))?.focus({ preventScroll: true });
+        }
+      } catch (error) {
+        const uncertain = error.name === "AbortError" || error instanceof TypeError || error instanceof SyntaxError;
+        showDeleteFeedback(uncertain ? "未收到删除结果，请核对库存后重试。" : error.message, true);
+      } finally {
+        window.clearTimeout(timer);
+        deleting = false;
+        if (queuedNavigation) {
+          const { url, push } = queuedNavigation;
+          queuedNavigation = null;
+          navigateInventory(url, push);
+        }
+        for (const button of giftStock.querySelectorAll("[data-gift-card-delete] button")) button.disabled = false;
+        updateSelection();
+      }
+    });
+  }
+
+  const giftCard = document.getElementById("gift-card-dialog");
+  if (giftCard) {
+    const fields = giftCard.querySelector("form").elements;
+    onGiftClick("[data-gift-edit]", (button) => {
+      const row = button.dataset;
+      fields.product_name.value = row.product;
+      fields.card_id.value = row.unit;
+      fields.card_version.value = row.version;
+      fields.card_note.value = row.note;
+      fields.card_code.value = row.code;
+      fields.card_code.readOnly = row.status !== "available";
+      giftCard.querySelector("[data-gift-lock]").hidden = !fields.card_code.readOnly;
+      openSettingsDialog(giftCard);
+      (fields.card_code.readOnly ? fields.card_note : fields.card_code).focus();
+    });
+  }
+
+  // Keep drafts and the search field in place while the execution client
+  // acknowledges a reset. A second claim can have the same date and time.
+  const signinPanels = Array.from(document.querySelectorAll("[data-signin-results]"),
+    (results) => results.closest("[data-group-section-panel]"));
+  const signinLoading = new Set();
+  const updateStandings = (current, updated) => {
+    const table = current.querySelector(".table-wrap");
+    const nextTable = updated.querySelector(".table-wrap");
+    if (table && nextTable && current.querySelector(".collection-search-input")) {
+      current.querySelector(".signin-totals").replaceWith(updated.querySelector(".signin-totals"));
+      const body = table.querySelector("tbody");
+      const nextBody = nextTable.querySelector("tbody");
+      if (body.textContent !== nextBody.textContent) {
+        body.replaceWith(nextBody);
+        table.dispatchEvent(new Event("joker:table-rows-updated"));
+      }
+    } else if (current.innerHTML !== updated.innerHTML) {
+      current.replaceWith(updated);
+      if (nextTable) initTableSearch(nextTable);
+    }
+  };
+  const refreshSignin = async (panel, manual = false) => {
+    const button = panel.querySelector("[data-signin-refresh]");
+    const status = panel.querySelector("[data-signin-status]");
+    const current = panel.querySelector("[data-signin-results]");
+    if (panel.hidden || document.hidden || signinLoading.has(panel) || panel.querySelector("[data-busy]")) return;
+    signinLoading.add(panel);
+    if (button) button.disabled = true;
+    if (manual) status.textContent = "正在刷新…";
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch(location.pathname + location.search, {
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "X-Signin-Panel": panel.id },
+        signal: controller.signal,
+      });
+      if (!response.ok || response.redirected) throw new Error("Sign-in records unavailable");
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const updated = page.querySelector(`[data-signin-results="${panel.id}"]`);
+      if (!updated) throw new Error("Missing sign-in records");
+      if (panel.querySelector("[data-busy]")) return;
+      if (panel.id === "stats-data") {
+        updateStandings(current, updated);
+        return;
+      }
+      if (!status) {
+        if (current.innerHTML !== updated.innerHTML) current.replaceWith(updated);
+        return;
+      }
+      const rows = new Map(Array.from(current.querySelectorAll("[data-signin-record]"),
+        (row) => [row.dataset.signinRecord, row]));
+      for (const row of updated.querySelectorAll("[data-signin-record]")) {
+        const previous = rows.get(row.dataset.signinRecord);
+        if (previous?.querySelector("details[open]")) row.querySelector("details")?.setAttribute("open", "");
+        const keepReward = row.querySelector("[name=keep_reward]");
+        if (keepReward) keepReward.checked = !!previous?.querySelector("[name=keep_reward]:checked");
+      }
+      const pending = updated.querySelector("[data-signin-pending]");
+      const wasPending = current.querySelector("[data-signin-pending]");
+      const changed = current.innerHTML !== updated.innerHTML;
+      if (changed) current.replaceWith(updated);
+      if (pending) status.textContent = "正在等待执行端确认";
+      else if (updated.querySelector("[data-signin-error]")) status.textContent = "重置失败，请查看对应记录";
+      else if (wasPending && updated.querySelector(".signin-record-info")) status.textContent = "重置状态已更新";
+      else if (manual || changed || status.textContent) status.textContent = "已刷新";
+    } catch {
+      if (status) status.textContent = "刷新失败，请重试";
+    } finally {
+      window.clearTimeout(timeout);
+      signinLoading.delete(panel);
+      if (button) button.disabled = false;
+    }
+  };
+  signinPanels.forEach((panel) => {
+    panel.querySelector("[data-signin-refresh]")?.addEventListener("click", () => refreshSignin(panel, true));
+    panel.addEventListener("portal:section-show", () => refreshSignin(panel));
+  });
+  if (signinPanels.length) {
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) signinPanels.forEach((panel) => refreshSignin(panel));
+    });
+    window.setInterval(() => {
+      for (const panel of signinPanels) {
+        if (!panel.hidden && panel.querySelector("[data-signin-pending]")) refreshSignin(panel);
+      }
+    }, 3000);
+  }
 
   // A refresh request is durable on Linux and fulfilled by the next outbound
   // Windows heartbeat.  Poll only the small read-only status endpoint while
@@ -1270,13 +1824,14 @@ const initGroupCollectionSearch = () => {
       addSearch(list, rows, list.dataset.searchPlaceholder, "没有匹配的已保存内容");
     });
 
-    document.querySelectorAll(".group-section-panel .table-wrap:not(.console-table):not(.message-cache-table):not(.member-directory)").forEach((wrapper) => {
+    const initTableSearch = (wrapper) => {
       if (!(wrapper instanceof HTMLElement) || wrapper.hasAttribute("data-server-paginated")) return;
       const rows = Array.from(wrapper.querySelectorAll("tbody tr")).filter((row) => (
         row instanceof HTMLElement && !row.querySelector(".muted")
       ));
       addSearch(wrapper, rows, "搜索当前功能数据", "没有匹配的数据");
-    });
+    };
+    document.querySelectorAll(".group-section-panel .table-wrap:not(.console-table):not(.message-cache-table):not(.member-directory)").forEach(initTableSearch);
 
     // Message history is intentionally not paged or truncated. Keep only a
     // local filter so the member-row "查看消息" shortcut still works.
@@ -1674,8 +2229,9 @@ const initGroupCollectionSearch = () => {
       if (!(button instanceof HTMLButtonElement)) return;
       openMemberMessages(button.dataset.messageViewUser);
     });
+    return initTableSearch;
   };
-  initGroupCollectionSearch();
+  const initTableSearch = initGroupCollectionSearch();
 
   // Runtime data is read independently from the configuration page.  The
   // browser asks for a version marker first; unchanged heartbeats transfer no
@@ -1699,7 +2255,6 @@ const initGroupCollectionSearch = () => {
     const groupOperationCount = panel.querySelector("[data-group-operation-count]");
     const groupErrorCount = panel.querySelector("[data-group-error-count]");
     const rconOperationBody = document.querySelector("[data-rcon-operation-list]");
-    const rconOperationCount = panel.querySelector("[data-rcon-operation-count]");
     const rconOperationStatus = document.querySelector("[data-rcon-operation-status]");
     const rconErrorBody = document.querySelector("[data-rcon-error-list]");
     const rconErrorStatus = document.querySelector("[data-rcon-error-status]");
@@ -1764,9 +2319,6 @@ const initGroupCollectionSearch = () => {
     const renderRconLogs = (operations, errors) => {
       const records = Array.isArray(operations?.recent) ? operations.recent : [];
       const rconRecords = records.filter((item) => item?.domain === "rcon");
-      if (rconOperationCount instanceof HTMLElement) {
-        rconOperationCount.textContent = String(rconRecords.length);
-      }
       if (rconOperationBody instanceof HTMLElement) {
         rconOperationBody.replaceChildren();
         if (!rconRecords.length) {
@@ -1784,7 +2336,7 @@ const initGroupCollectionSearch = () => {
             const row = document.createElement("tr");
             appendCell(row, item.timestamp_text || item.timestamp);
             appendCell(row, item.category || "RCON");
-            appendCell(row, item.operator_name || item.operator_id);
+            appendCell(row, item.operator_name ? `${item.operator_name}${item.qq_id ? ` · QQ ${item.qq_id}` : ""}` : (item.qq_id ? `QQ ${item.qq_id}` : item.operator_id));
             appendCell(row, item.action);
             appendCell(row, item.target_name || item.target_id);
             appendCell(row, item.reason, "breakable");
@@ -1941,6 +2493,7 @@ const initGroupCollectionSearch = () => {
         const payload = await response.json();
         if (payload.version) version = String(payload.version);
         if (!payload.unchanged && payload.runtime) {
+          signinPanels.forEach((panel) => refreshSignin(panel));
           renderMessages(payload.runtime.message_cache?.records || []);
           window.__jokerRuntimeOperations = payload.runtime.operations || {};
           renderOperations(window.__jokerRuntimeOperations);

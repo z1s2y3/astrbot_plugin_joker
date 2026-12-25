@@ -971,6 +971,7 @@ def add_operation_log(group_id: str, operator_id: str, operator_name: str,
         entry = {
             "operator_id": operator_id,
             "operator_name": operator_name,
+            "qq_id": str(operator_id or "").strip() if str(operator_id or "").strip().isdigit() else "",
             "action": action,
             "target_id": target_id,
             "target_name": target_name,

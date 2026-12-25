@@ -213,28 +213,90 @@ def feature_alias_map() -> dict[str, str]:
     }
 
 
+RCON_SIGNIN_PROFILE = "~rcon"
+SIGNIN_SCHEDULE_CHOICES = (
+    ("daily", "每日签到"), ("weekly", "每周一次"), ("monthly", "每月一次"),
+    ("streak", "每日连签，断签从头开始"),
+    ("cycle30", "每日累计，满 30 天循环"),
+    ("month30", "每日累计，每月 30 日重置"),
+    ("streak30", "每日连签，断签或满 30 天重来"),
+)
+SIGNIN_SCHEDULE_KEYS = frozenset(key for key, _ in SIGNIN_SCHEDULE_CHOICES) | {"custom"}
+
+
+def game_signin_plans(settings):
+    """Yield the existing default policy and named policies with stable claim IDs."""
+    if not isinstance(settings, dict):
+        return
+    yield RCON_SIGNIN_PROFILE, settings
+    plans = settings.get("signin_plans")
+    for plan in plans[:50] if isinstance(plans, list) else ():
+        if isinstance(plan, dict) and isinstance(plan.get("id"), str) and re.fullmatch(r"[a-z0-9_-]{1,40}", plan["id"]):
+            yield RCON_SIGNIN_PROFILE + "-" + plan["id"], plan
+
+
+def match_game_signin(settings, token):
+    folded = token.lstrip("/／").casefold()
+    if not folded or len(folded) > MAX_COMMAND_ALIAS_LENGTH:
+        return None
+    for scope, plan in game_signin_plans(settings):
+        if plan.get("rcon_signin") is not True:
+            continue
+        command = plan.get("rcon_signin_command") or ("游戏签到" if scope == RCON_SIGNIN_PROFILE else "")
+        if command and any(folded == alias.casefold() for alias in split_command_aliases(command, "游戏签到")):
+            return scope, plan
+    return None
+
+
 def separate_rcon_settings(features):
-    """Move 1.11.512 group credentials without copying them into statistics."""
+    """Migrate legacy payout choices without enabling unrelated RCON operations."""
     stats = features.get("stats")
-    if not isinstance(stats, dict) or "rcon_address" not in stats:
+    if not isinstance(stats, dict):
         return
-    from urllib.parse import urlsplit
-    address = str(stats.pop("rcon_address") or "")
-    settings = {key: stats.pop(key) for key in (
-        "api_key", "api_key_ciphertext", "api_key_configured", "rcon_signin"
-    ) if key in stats}
-    if not address or "rcon" in features:
-        return
-    try:
-        url = urlsplit(address if "://" in address else "http://" + address)
-        settings.update(rcon_ip=url.hostname or "", rcon_port=str(url.port or ""),
-                        use_https=url.scheme == "https")
-    except ValueError:
-        return
-    settings["enabled"] = bool(settings.get("api_key") or settings.get("api_key_ciphertext"))
-    for key in ("sync_card", "balance", "bunkers", "clock", "build", "adjust"):
-        settings[key] = True
-    features["rcon"] = settings
+    channel = features.get("rcon")
+    channel = dict(channel) if isinstance(channel, dict) else {}
+    address = stats.pop("rcon_address", "")
+    credentials = {key: stats.pop(key) for key in ("api_key", "api_key_ciphertext", "api_key_configured") if key in stats}
+    if address and not channel:
+        from urllib.parse import urlsplit
+
+        try:
+            address = str(address)
+            url = urlsplit(address if "://" in address else "http://" + address)
+            channel.update(rcon_ip=url.hostname or "", rcon_port=str(url.port or ""), use_https=url.scheme == "https")
+        except ValueError:
+            pass
+        else:
+            channel.update(credentials)
+            channel["enabled"] = bool(credentials.get("api_key") or credentials.get("api_key_ciphertext"))
+            for key in ("sync_card", "balance", "bunkers", "clock", "build", "adjust"):
+                channel[key] = True
+
+    old_toggle = stats.pop("rcon_signin", None)
+    old_currency = stats.pop("server_reward", None)
+    backend = stats.pop("reward_backend", None)
+    # A game policy with its own reward or cycle already belongs to the
+    # independent RCON form, even if an older client omitted the currency.
+    if "server_reward" not in channel and "rcon_signin" in channel and (
+        "schedule_mode" in channel or "signin_base_reward" in channel
+    ) and old_currency is None and old_toggle is None:
+        channel["server_reward"] = "amount"
+    if "server_reward" not in channel and (
+        old_currency is not None or old_toggle is not None or backend in ("inherit", "rcon")
+        or "rcon_signin" in channel
+    ):
+        toggle = channel.get("rcon_signin", old_toggle)
+        enabled = backend == "rcon" or (backend in (None, "inherit") and toggle in (True, "true", "on", "1"))
+        if enabled and old_currency == "card":
+            enabled = False
+        channel["rcon_signin"] = enabled
+        channel["server_reward"] = old_currency if old_currency in ("amount", "coins", "fragments") else "amount"
+        if enabled:
+            for key in ("schedule_mode", "signin_base_reward", "signin_reward_3_days", "signin_reward_7_days", "signin_reward_14_days", "signin_reward_30_days"):
+                if key in stats:
+                    channel.setdefault(key, stats[key])
+    if channel:
+        features["rcon"] = channel
 
 
 def migrate_rcon_admission(config: dict) -> None:
@@ -251,10 +313,42 @@ def migrate_rcon_admission(config: dict) -> None:
         config.update(audit_enabled=True, approval_mode="steamid")
 
 
+def retire_legacy_gift_cards(features: dict) -> bool:
+    """Remove legacy sign-in inventory while retaining the purchased catalog verbatim."""
+    changed = False
+    stock = features.get("gift_stock")
+    if isinstance(stock, dict):
+        for key in ("enabled", "cards", "stock_cipher", "stock_count", "stock_preview", "card_input", "clear_stock"):
+            if key in stock:
+                del stock[key]
+                changed = True
+        if not stock:
+            del features["gift_stock"]
+            changed = True
+    stats = features.get("stats")
+    if isinstance(stats, dict):
+        if stats.get("server_reward") == "card":
+            separate_rcon_settings(features)
+            changed = True
+        elif stats.get("reward_backend") == "card":
+            del stats["reward_backend"]
+            changed = True
+    channel = features.get("rcon")
+    if isinstance(channel, dict):
+        if "redeem" in channel:
+            del channel["redeem"]
+            changed = True
+        if channel.get("server_reward") == "card":
+            channel.update(rcon_signin=False, server_reward="amount")
+            changed = True
+    return changed
+
+
 def retire_game_gateway(features: dict[str, Any]) -> None:
     """Discard game-server settings before exchanging group configuration."""
     separate_bunker_settings(features)
     separate_rcon_settings(features)
+    retire_legacy_gift_cards(features)
     for key in ("scum", "game_commands", "game_servers", "steam_signin"):
         features.pop(key, None)
     group = features.get("group_config")

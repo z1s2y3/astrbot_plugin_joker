@@ -1,0 +1,110 @@
+{% set endpoint = group_prefix ~ '/' ~ group_id ~ '/features/gift_stock' %}
+{% set products = gift_products if gift_products is not none else item['values'].get('product_summary') %}
+{% from "_gift_form_macros.html" import token, list_position with context %}
+{% macro dialog_head(id, title) %}
+<header><h3 id="{{ id }}-title">{{ title }}</h3><button type="button" class="button ghost small" data-signin-close aria-label="关闭{{ title }}">关闭</button></header>
+{% endmacro %}
+{% macro limited_field(label, limit) %}
+<label>
+  <span class="gift-field-heading">{{ label }}<small class="field-limit" data-static-limit>最多 {{ limit }} 字</small></span>
+  {{ caller(limit) }}
+</label>
+{% endmacro %}
+{% macro note_field(label, rows) %}
+<div class="gift-instructions">
+  {% call(limit) limited_field(label, 300) %}<textarea name="card_note" maxlength="{{ limit }}" rows="{{ rows }}" placeholder="例如：提卡指令 {卡密}"></textarea>{% endcall %}
+  <div><small>仅管理页可见。{卡密} 显示为本行卡密，留空则直接显示卡密。</small><button type="button" class="button ghost small" data-gift-insert="card_note" aria-label="在备注中插入卡密">插入 {卡密}</button></div>
+</div>
+{% endmacro %}
+{% macro product_fields() %}
+<label><span class="gift-field-heading">售价（熊币）<small class="field-limit" data-static-limit title="最高 9007199254740991 熊币">正整数</small></span><input type="number" name="product_price" min="1" max="9007199254740991" required></label>
+{% call(limit) limited_field('商品介绍', 500) %}<textarea name="product_description" maxlength="{{ limit }}" rows="2" placeholder="例如：在本服领取建家权限"></textarea>{% endcall %}
+<div class="gift-instructions">
+  {% call(limit) limited_field('使用说明', 1000) %}<textarea name="product_instructions" maxlength="{{ limit }}" rows="3" required placeholder="例如：指令@提卡 {卡密}"></textarea>{% endcall %}
+  <div><small>私发时会填入本单卡密，也支持「指令@提卡 卡密」的写法。</small><button type="button" class="button ghost small" data-gift-insert="product_instructions" aria-label="在使用说明中插入卡密">插入 {卡密}</button></div>
+  <p class="gift-usage-preview" data-gift-preview hidden><small>买家使用说明预览（示例卡密 111）</small><span></span></p>
+</div>
+{% endmacro %}
+
+{% macro stock_fields() %}
+{% call(limit) limited_field('卡密内容', 64000) %}<textarea name="card_input" rows="5" maxlength="{{ limit }}" autocomplete="off" spellcheck="false" placeholder="每行一张卡密"></textarea>{% endcall %}
+<label>从文本导入<input type="file" name="card_file" accept=".txt,text/plain" multiple><small>可同时粘贴和导入 UTF-8 文本，重复卡密自动去重。文件合计最多 64 KB。</small></label>
+<label>本批上架设置<select name="listing"><option value="on">入库后上架</option><option value="off">先存为下架</option></select></label>
+{% endmacro %}
+
+<div class="gift-stock">
+  <div class="section-heading gift-heading">
+    <div><h2>礼品卡管理</h2><p>每张卡密只出售一次。成员在群内发送「购买 商品名」支付熊币，机器人私发卡密和使用说明。</p></div>
+    {% if can_edit and products is not none %}
+    <button type="button" class="button primary" data-signin-open="gift-create-dialog">添加商品</button>
+    {% endif %}
+  </div>
+  <div class="gift-delete-feedback" data-gift-feedback role="status"></div>
+  {% include "_gift_inventory.html" %}
+</div>
+
+{% if can_edit and products is not none %}
+<dialog id="gift-create-dialog" class="signin-dialog gift-dialog" aria-labelledby="gift-create-dialog-title">
+  {{ dialog_head('gift-create-dialog', '添加商品') }}
+  <form method="post" action="{{ endpoint }}" enctype="multipart/form-data" class="settings-form" data-feature-form>
+    {{ token() }}<input type="hidden" name="product_action" value="create">
+    <div class="gift-create-fields">
+      <fieldset><legend>商品资料</legend>
+        {% call(limit) limited_field('商品名', 48) %}<input name="product_name" maxlength="{{ limit }}" placeholder="建家" required>{% endcall %}
+        {{ product_fields() }}
+      </fieldset>
+      <fieldset><legend>首批卡密</legend>
+        {{ stock_fields() }}
+        <small>可留空，之后从该商品补货。</small>
+      </fieldset>
+    </div>
+    <button type="submit" class="button primary">保存商品及卡密</button>
+  </form>
+</dialog>
+<dialog id="gift-delete-dialog" class="signin-dialog gift-delete-dialog" aria-labelledby="gift-delete-title" aria-describedby="gift-delete-target gift-delete-orders">
+  <header><h3 id="gift-delete-title">确认删除</h3></header>
+  <div class="gift-delete-content">
+    <p id="gift-delete-target"></p>
+    <p id="gift-delete-orders">删除同步到执行端后，这些卡密将无法购买或补发。</p>
+  </div>
+  <footer>
+    <button type="button" class="button secondary" data-signin-close autofocus>取消</button>
+    <button type="button" class="button danger" data-gift-confirm-delete>确认删除</button>
+  </footer>
+</dialog>
+<dialog id="gift-restock-dialog" class="signin-dialog gift-dialog" aria-labelledby="gift-restock-dialog-title">
+  {{ dialog_head('gift-restock-dialog', '商品补货') }}
+  <form method="post" action="{{ endpoint }}" enctype="multipart/form-data" class="settings-form" data-feature-form>
+    {{ token() }}<input type="hidden" name="product_action" value="upload">
+    <label>所属商品<input name="product_name" readonly></label>
+    {{ stock_fields() }}
+    <small data-gift-paused hidden>该商品已整体下架，重新上架后才会出售本批启用的卡密。</small>
+    <button type="submit" class="button primary">确认补货</button>
+  </form>
+</dialog>
+<dialog id="gift-product-dialog" class="signin-dialog gift-dialog" aria-labelledby="gift-product-dialog-title">
+  {{ dialog_head('gift-product-dialog', '商品设置') }}
+  <form method="post" action="{{ endpoint }}" class="settings-form" data-feature-form>
+    {{ token() }}<input type="hidden" name="product_action" value="product">
+    <label>所属商品<input name="product_name" readonly></label>
+    {{ product_fields() }}
+    <button type="submit" class="button primary">保存商品设置</button>
+  </form>
+  <form method="post" action="{{ endpoint }}" data-gift-product-listing data-no-draft data-feature-form>
+    {{ token() }}<input type="hidden" name="product_action" value="product_listing"><input type="hidden" name="product_name"><input type="hidden" name="listing">
+    <div class="gift-product-shelf"><div><strong data-gift-product-state></strong><small>控制整个商品，重新上架时沿用每张卡的设置。</small></div>
+      <button type="submit" class="button secondary small" data-gift-product-action>切换上架状态</button></div>
+  </form>
+</dialog>
+<dialog id="gift-card-dialog" class="signin-dialog gift-dialog" aria-labelledby="gift-card-dialog-title">
+  {{ dialog_head('gift-card-dialog', '修改卡密') }}
+  <form method="post" action="{{ endpoint }}" class="settings-form" data-feature-form>
+    {{ token() }}{{ list_position() }}<input type="hidden" name="product_action" value="card">
+    <input type="hidden" name="card_id"><input type="hidden" name="card_version">
+    <label>所属商品<input name="product_name" readonly></label>
+    {% call(limit) limited_field('卡密', 255) %}<input name="card_code" maxlength="{{ limit }}" required autocomplete="off" spellcheck="false"><small data-gift-lock hidden>执行端确认未售出后可更换卡密，备注可单独修改。</small>{% endcall %}
+    {{ note_field('备注', 3) }}
+    <button type="submit" class="button primary">保存修改</button>
+  </form>
+</dialog>
+{% endif %}

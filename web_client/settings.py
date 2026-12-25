@@ -25,6 +25,16 @@ def _as_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def configured_data_mode() -> str:
+    """Use the portal database by default on standalone Linux installations."""
+    mode = os.getenv("JOKER_WEB_DATA_MODE", "").strip().lower()
+    if not mode:
+        return "remote" if os.getenv("JOKER_WEB_SYNC_TOKEN", "").strip() else "local"
+    if mode not in {"local", "remote"}:
+        raise RuntimeError("JOKER_WEB_DATA_MODE must be local or remote")
+    return mode
+
+
 def normalize_admin_path(value: str | None) -> str:
     """Validate the public administrator URL prefix."""
     path = str(value or "/admin").strip()
@@ -141,9 +151,7 @@ class Settings:
         except ValueError:
             session_max_age = 604800
 
-        data_mode = os.getenv("JOKER_WEB_DATA_MODE", "local").strip().lower()
-        if data_mode not in {"local", "remote"}:
-            raise RuntimeError("JOKER_WEB_DATA_MODE must be local or remote")
+        data_mode = configured_data_mode()
         sync_token = os.getenv("JOKER_WEB_SYNC_TOKEN", "").strip()
         if data_mode == "remote" and (
             len(sync_token) < 32 or sync_token.startswith("replace_with_")

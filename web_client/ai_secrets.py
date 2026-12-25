@@ -7,6 +7,7 @@ from copy import deepcopy
 
 from cryptography.fernet import InvalidToken
 
+from .gift_stock import stock_summary as stock_summary, store_stock as store_stock
 from .portal_secrets import _fernet
 
 try:
@@ -97,48 +98,6 @@ def store_ai_settings(
     return result
 
 
-def _stored_cards(stock):
-    content = _decrypt(stock["stock_cipher"]) if stock.get("stock_cipher") else stock.get("cards", "")
-    return content if isinstance(content, list) else str(content or "").splitlines()
-
-
-def stock_summary(stock):
-    """Expose masked tails only, including inventories stored before stock_count."""
-    cards = list(dict.fromkeys(card.strip() for card in _stored_cards(stock) if isinstance(card, str) and card.strip()))
-    return {
-        "stock_count": len(cards),
-        "stock_preview": ["••••" + (card[-4:] if len(card) >= 8 else "") for card in reversed(cards[-20:])],
-    }
-
-
-def store_stock(values, old, *, encrypt=True):
-    result = deepcopy(values)
-    clear = result.pop("clear_stock", False)
-    batch = result.pop("card_input", "")
-    if clear and batch.strip():
-        raise ValueError("清空和追加卡密请分开操作")
-    source = result if "cards" in result or "stock_cipher" in result else old
-    cards = [] if clear else list(_stored_cards(source))
-    cards.extend(batch.splitlines())
-    if any(not isinstance(line, str) for line in cards):
-        raise ValueError("已保存的卡密格式无效")
-    cards = list(dict.fromkeys(line.strip() for line in cards if line.strip()))
-    if any(len(card) > 255 or not card.isprintable() for card in cards):
-        raise ValueError("每张卡密最多 255 个可打印字符")
-    raw = "\n".join(cards)
-    if len(raw.encode()) > 64000:
-        raise ValueError("卡池超过 64 KB，请分批使用")
-    result.pop("cards", None)
-    result.pop("stock_cipher", None)
-    if encrypt:
-        result["stock_cipher"] = (old.get("stock_cipher") if old.get("stock_cipher")
-            and _decrypt(old["stock_cipher"]) == raw else _fernet().encrypt(raw.encode()).decode()) if raw else ""
-    else:
-        result["cards"] = raw
-    result["stock_count"] = len(cards)
-    return result
-
-
 def materialize_ai_secrets(config: dict) -> dict:
     result = deepcopy(config)
     features = result.get("features")
@@ -161,6 +120,13 @@ def materialize_ai_secrets(config: dict) -> dict:
                 else str(item.get("api_key", "") or "")
             )
             item["api_key_configured"] = bool(item["api_key"])
+        if feature_key == "rcon":
+            ciphertext = str(ai.pop("draw_modules_cipher", "") or "")
+            if ciphertext:
+                from .rcon_draw_config import draw_modules_for_view
+                ai["draw_modules"] = draw_modules_for_view({"draw_modules_cipher": ciphertext})
+            elif not isinstance(ai.get("draw_modules"), list):
+                ai["draw_modules"] = []
     return result
 
 

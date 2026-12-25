@@ -16,6 +16,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
+    inspect,
 )
 from sqlalchemy.dialects.mysql import LONGBLOB, MEDIUMBLOB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -142,6 +144,63 @@ class GroupConfigSnapshot(Base):
     # statistics, kick counters, or other live records.
     runtime_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
     runtime_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GroupConfig(Base):
+    """Base fields and non-module values, owned through snapshot.group_id -> GroupAccess."""
+
+    __tablename__ = "portal_group_configs"
+
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("portal_group_config_snapshots.id", ondelete="CASCADE"), primary_key=True
+    )
+    base_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class GroupFeatureSwitch(Base):
+    __tablename__ = "portal_feature_switches"
+
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("portal_group_configs.snapshot_id", ondelete="CASCADE"), primary_key=True
+    )
+    feature_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class GroupFeatureSetting(Base):
+    __tablename__ = "portal_feature_settings"
+
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("portal_group_configs.snapshot_id", ondelete="CASCADE"), primary_key=True
+    )
+    feature_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    settings_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class GroupSection(Base):
+    """Group-level rules and lists, including replies, timers and delegated admins."""
+
+    __tablename__ = "portal_group_sections"
+
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("portal_group_configs.snapshot_id", ondelete="CASCADE"), primary_key=True
+    )
+    section_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[object] = mapped_column(JSON, nullable=False)
+
+
+@event.listens_for(GroupConfigSnapshot, "after_insert")
+@event.listens_for(GroupConfigSnapshot, "after_update")
+def _persist_group_config(mapper, connection, target: GroupConfigSnapshot) -> None:
+    # Flush on the same connection as the revision and ACK. Heartbeats and
+    # runtime-only updates do not touch the configuration tables.
+    history = inspect(target).attrs.config_json.history
+    if history.has_changes() and isinstance(target.config_json, dict):
+        from .group_storage import write_config
+
+        previous = history.deleted[0] if history.deleted else None
+        write_config(connection, target.id, target.config_json, previous)
 
 
 class GroupClientSync(Base):

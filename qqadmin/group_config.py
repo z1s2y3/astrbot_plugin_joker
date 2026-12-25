@@ -256,9 +256,28 @@ def _atomic_write_json(path: Path | str, data: dict) -> None:
 
 
 try:
-    from ..feature_catalog import SIGNIN_SUCCESS_TEMPLATE, retire_server_config
+    from ..feature_catalog import SIGNIN_SUCCESS_TEMPLATE, retire_legacy_gift_cards, retire_server_config
 except ImportError:
-    from feature_catalog import SIGNIN_SUCCESS_TEMPLATE, retire_server_config
+    from feature_catalog import SIGNIN_SUCCESS_TEMPLATE, retire_legacy_gift_cards, retire_server_config
+
+
+def _read_and_migrate_group_file(path: Path, *, gift_only=False):
+    """Read and retire obsolete settings under the group configuration lock."""
+    with _cache_lock:
+        with path.open(encoding="utf-8") as source:
+            config = json.load(source)
+        if gift_only:
+            features = config.get("features") if isinstance(config, dict) else None
+            if isinstance(features, dict) and retire_legacy_gift_cards(features):
+                _atomic_write_json(path, config)
+            return config
+        if isinstance(config, dict):
+            cleaned = deepcopy(config)
+            retire_server_config(cleaned)
+            if cleaned != config:
+                _atomic_write_json(path, cleaned)
+            return cleaned
+        return config
 
 
 def _read_group_config_unlocked(group_id: str) -> dict:
@@ -267,15 +286,8 @@ def _read_group_config_unlocked(group_id: str) -> dict:
     if not config_file.exists():
         return {}
     try:
-        with open(config_file, "r", encoding="utf-8") as f:
-            config = json.load(f)
-        if isinstance(config, dict):
-            cleaned = deepcopy(config)
-            retire_server_config(cleaned)
-            if cleaned != config:
-                _atomic_write_json(config_file, cleaned)
-            return cleaned
-        return {}
+        config = _read_and_migrate_group_file(config_file)
+        return config if isinstance(config, dict) else {}
     except Exception as e:
         logger.error(f"加载群组 {group_id} 配置失败: {e}")
         return {}
@@ -752,6 +764,15 @@ def load_group_config(group_id: str) -> dict:
     
     return {}
 
+def load_gift_products(group_id: str):
+    """Return the explicit shop catalog; a missing or unreadable group is not an empty catalog."""
+    config = load_group_config(group_id)
+    features = config.get("features") if isinstance(config, dict) else None
+    stock = features.get("gift_stock") if isinstance(features, dict) else None
+    products = stock.get("products") if isinstance(stock, dict) else None
+    return products if isinstance(products, dict) else None
+
+
 def load_group_configs_with_health() -> tuple[dict, bool]:
     """Load all group configs and report whether the directory was complete.
 
@@ -786,8 +807,7 @@ def load_group_configs_with_health() -> tuple[dict, bool]:
                 source_readable = False
                 continue
             try:
-                with open(file, "r", encoding="utf-8") as f:
-                    config = json.load(f)
+                config = _read_and_migrate_group_file(file, gift_only=True)
             except Exception as e:
                 logger.error(f"加载群组 {group_id} 配置失败: {e}")
                 healthy = False

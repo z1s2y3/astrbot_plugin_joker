@@ -951,7 +951,7 @@
         }
       },
       "stats": {
-        "description": "签到、积分与邀请统计",
+        "description": "本地签到与积分",
         "hint": "群成员可使用 /签到、/签到状态、/签到日历、/签到排行、/排行榜、/我的信息、/群统计；管理员还可使用邀请统计相关命令。",
         "type": "object",
         "items": {
@@ -959,7 +959,20 @@
             "description": "启用签到与邀请统计",
             "type": "bool",
             "default": true,
-            "hint": "同时控制 /签到、/签到状态、/签到日历、/签到排行、/排行榜、/我的信息、/群统计及邀请统计命令；签到按自然日计算，同一天不能重复领取积分"
+            "hint": "控制本地签到、积分排行和邀请统计。每个签到方案按配置的周期领取奖励。"
+          },
+          "signin_command": {
+            "description": "本地签到命令",
+            "type": "string",
+            "default": "签到",
+            "hint": "多个命令用 | 分隔，例如 签到|打卡。"
+          },
+          "schedule_mode": {
+            "description": "本地签到周期",
+            "type": "string",
+            "default": "daily",
+            "options": ["daily", "weekly", "monthly", "streak", "cycle30", "month30", "streak30"],
+            "hint": "daily 每日，weekly 每周一次，monthly 每月一次，streak 断签重来，cycle30 满 30 次循环，month30 每月 30 日重置（二月取最后一天），streak30 断签或满 30 天重来。"
           },
           "signin_base_reward": {
             "description": "基础签到积分",

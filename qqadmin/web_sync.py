@@ -22,7 +22,7 @@ from uuid import uuid4
 import httpx
 from astrbot.api import logger
 
-from .group_config import get_group_data, load_group_config, load_group_configs, save_group_config
+from .group_config import get_group_data, load_gift_products, load_group_config, load_group_configs, save_group_config
 from .console_log import get_console_events
 
 
@@ -1056,7 +1056,7 @@ def _project_message_cache_rows(records: list[dict[str, Any]]) -> list[dict[str,
 
 
 def build_runtime_summary(
-    group_id: str, *, bot_accounts: Any = None
+    group_id: str, *, bot_accounts: Any = None, client_id: str = ""
 ) -> dict[str, Any]:
     """Build a small read-only view of Windows runtime records.
 
@@ -1377,10 +1377,27 @@ def build_runtime_summary(
     except Exception:
         logger.debug("Unable to build Windows global-blacklist runtime summary", exc_info=True)
 
+    group_config = {}
     try:
-        from .stats import get_group_stats, get_ranking, get_recent_signin_records
+        group_config = load_group_config(str(group_id))
+        stock = (group_config or {}).get("features", {}).get("gift_stock", {})
+        if client_id and stock.get("shop_client") == client_id:
+            try:
+                from ..scum.gift_inventory import purchase_report
+            except ImportError:
+                from scum.gift_inventory import purchase_report
+            summary["gift_inventory"] = purchase_report(group_id, stock.get("products", {}))
+    except Exception:
+        logger.warning("无法读取本群礼品卡购买记录 group=%s", group_id, exc_info=True)
 
-        raw_group = get_group_stats(str(group_id))
+    try:
+        from .stats import get_local_signin_summary, get_recent_signin_records
+
+        if not group_config:
+            raise ValueError("Group data unavailable")
+        raw_group, raw_ranking = get_local_signin_summary(
+            str(group_id), 100, group_config=group_config
+        )
         raw_group = raw_group if isinstance(raw_group, dict) else {}
         group = {}
         for key in ("total_users", "today_signins", "total_points", "avg_points"):
@@ -1391,7 +1408,6 @@ def build_runtime_summary(
         ranking: list[dict[str, Any]] = []
         # Twenty rows were too little to inspect concrete member data. Keep
         # the read-only runtime payload bounded while exposing a useful view.
-        raw_ranking = get_ranking(str(group_id), 100)
         if isinstance(raw_ranking, list):
             for index, raw in enumerate(raw_ranking[:100], 1):
                 if not isinstance(raw, dict):
@@ -1418,25 +1434,51 @@ def build_runtime_summary(
             "ranking": ranking,
         }
 
-        group_config = load_group_config(str(group_id))
         feature_config = group_config.get("features", {})
         stats_config = (
             feature_config.get("stats", {}) if isinstance(feature_config, dict) else {}
         )
-        raw_profiles = stats_config.get("signin_profiles", []) if isinstance(stats_config, dict) else []
-        profile_names = {
-            str(profile.get("id", "")): str(profile.get("name", profile.get("id", "")))
-            for profile in raw_profiles[:50]
-            if isinstance(profile, dict) and profile.get("id")
-        } if isinstance(raw_profiles, list) else {}
-        records = get_recent_signin_records(
-            str(group_id), profile_names=profile_names, limit=5000
+        raw_profiles = (
+            stats_config.get("signin_profiles", [])
+            if isinstance(stats_config, dict)
+            else []
         )
+        profile_names = (
+            {
+                str(profile.get("id", "")): str(
+                    profile.get("name", profile.get("id", ""))
+                )
+                for profile in raw_profiles[:50]
+                if isinstance(profile, dict) and profile.get("id")
+            }
+            if isinstance(raw_profiles, list)
+            else {}
+        )
+        from ..feature_catalog import game_signin_plans
+
+        profile_names.update(
+            {
+                scope: plan.get("name") or "游戏签到"
+                for scope, plan in game_signin_plans(feature_config.get("rcon") or {})
+            }
+        )
+        records = get_recent_signin_records(
+            str(group_id),
+            profile_names=profile_names,
+            limit=5000,
+            group_config=group_config,
+        )
+        raw_stats = group_config.get("stats")
+        raw_stats = raw_stats if isinstance(raw_stats, dict) else {}
+        summary["stats"]["signin_revision"] = raw_stats.get("signin_revision", 1)
+        summary["stats"]["reset_errors"] = raw_stats.get("reset_errors", {})
         summary["stats"]["signin_records"] = records
         summary["stats"]["signin_records_reported"] = True
 
     except Exception:
-        logger.debug("Unable to build Windows statistics runtime summary", exc_info=True)
+        logger.debug(
+            "Unable to build Windows statistics runtime summary", exc_info=True
+        )
 
     try:
         from .steam_signin import steam_binding_summary
@@ -1614,10 +1656,10 @@ def build_runtime_summary(
 
         def operation_category(action: str) -> str:
             normalized = str(action or "")
-            if "签到" in normalized:
-                return "签到"
             if "RCON" in normalized:
                 return "RCON"
+            if "签到" in normalized:
+                return "签到"
             if "SteamID" in normalized:
                 return "SteamID"
             if any(token in normalized for token in ("审核", "验证", "审批", "入群", "timeout_reject")):
@@ -1655,6 +1697,7 @@ def build_runtime_summary(
                 entry = {
                         "operator_id": operator_id,
                         "operator_name": str(raw.get("operator_name", "") or member_name_by_id.get(operator_id, ""))[:80],
+                        "qq_id": str(raw.get("qq_id", operator_id) or "")[:20] if operator_id.isdigit() else "",
                         "action": str(raw.get("action", ""))[:80],
                         "target_id": target_id,
                         "target_name": str(raw.get("target_name", "") or member_name_by_id.get(target_id, ""))[:80],
@@ -1982,7 +2025,7 @@ class PortalSyncClient:
                 logger.debug(
                     "读取本机机器人账号列表失败 group=%s", group_id, exc_info=True
                 )
-        return build_runtime_summary(group_id, bot_accounts=bot_accounts)
+        return build_runtime_summary(group_id, bot_accounts=bot_accounts, client_id=self.client_id)
 
     def _collect_runtime_summaries(self, group_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Collect ready panels without blocking configuration or socket I/O."""
@@ -4454,6 +4497,17 @@ class PortalSyncClient:
                     )
                     failed_groups += 1
                     continue
+                new_stock = (merged.get("features") or {}).get("gift_stock") or {}
+                old_stock = ((current or {}).get("features") or {}).get("gift_stock") or {}
+                if isinstance(new_stock, dict) and new_stock.get("shop_client") == self.client_id:
+                    try:
+                        from ..scum.gift_shop import reconcile_gift_orders
+                    except ImportError:
+                        from scum.gift_shop import reconcile_gift_orders
+                    await asyncio.to_thread(reconcile_gift_orders, group_id, lambda: load_gift_products(group_id))
+                    if new_stock != old_stock:
+                        self.mark_runtime_dirty(group_id)
+                        self.request_sync()
                 _print_sync_group_action("网页配置已保存", group_id, detail=change_detail)
                 applied.append(
                     {

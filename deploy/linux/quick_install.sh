@@ -1608,6 +1608,10 @@ if [[ "$IS_UPGRADE" == false ]]; then
 fi
 
 echo "[5/8] 验证 MySQL 并初始化数据表……"
+legacy_site_dir="${CONFIG_SOURCE_DIR:-$PARTIAL_CONFIG_SOURCE_DIR}"
+if [[ -n "$legacy_site_dir" && -d "$legacy_site_dir/.astrbot-data" && -z "${JOKER_WEB_LEGACY_DATA_DIR:-}" ]]; then
+  export JOKER_WEB_LEGACY_DATA_DIR="$legacy_site_dir/.astrbot-data"
+fi
 if ! .web-venv/bin/python - <<'PY'
 import sys
 
@@ -1617,7 +1621,7 @@ from web_client.database import init_database
 
 
 try:
-    init_database()
+    init_database(import_legacy=True)
 except OperationalError as error:
     message = str(getattr(error, "orig", error)).lower()
     if "1045" in message or "access denied" in message:

@@ -7,6 +7,8 @@ database connection.  This also keeps unit testing straightforward.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
+from pathlib import Path
 from typing import Generator
 
 from sqlalchemy import create_engine, inspect, text
@@ -63,8 +65,8 @@ def get_db() -> Generator[Session, None, None]:
         session.close()
 
 
-def init_database() -> None:
-    """Create portal tables; safe to run repeatedly during deployment."""
+def init_database(*, import_legacy: bool = False) -> None:
+    """Initialize MySQL. Only the installer opts in to reading old site files."""
     # Import for model registration before metadata is materialized.
     from . import models  # noqa: F401
 
@@ -72,13 +74,28 @@ def init_database() -> None:
     Base.metadata.create_all(bind=engine)
     _migrate_database(engine)
     _remove_game_server_settings(engine)
+    from .group_storage import migrate_snapshots
+    from .site_data import initialize_site_data
+
+    if Settings.from_env().data_mode == "remote":
+        data_root = None
+        if import_legacy:
+            legacy_root = (
+                os.getenv("JOKER_WEB_LEGACY_DATA_DIR", "").strip()
+                or os.getenv("ASTRBOT_DATA_PATH", "").strip()
+            )
+            data_root = (
+                Path(legacy_root) if legacy_root
+                else Path(__file__).resolve().parents[1] / ".astrbot-data"
+            )
+        with Session(engine) as db, db.begin():
+            initialize_site_data(db, data_root)
+    migrate_snapshots(engine)
 
 
 def _remove_game_server_settings(engine: Engine) -> None:
-    from sqlalchemy import delete, or_, select
-    from .models import GroupConfigSnapshot, PortalSetting
-    from .sync_projection import retire_server_config
-    from copy import deepcopy
+    from sqlalchemy import delete, or_
+    from .models import PortalSetting
 
     with Session(engine) as db, db.begin():
         db.execute(delete(PortalSetting).where(or_(
@@ -94,13 +111,6 @@ def _remove_game_server_settings(engine: Engine) -> None:
             "OR websocket_key_mask <> '' OR websocket_verified_at <> 0 "
             "OR websocket_state <> 'missing' OR websocket_validation_version <> ''"
         ))
-        for snapshot in db.scalars(select(GroupConfigSnapshot).execution_options(yield_per=100)):
-            if isinstance(snapshot.config_json, dict):
-                cleaned = deepcopy(snapshot.config_json)
-                retire_server_config(cleaned)
-                if snapshot.config_json != cleaned:
-                    snapshot.config_json = cleaned
-
 
 
 def _migrate_database(engine: Engine) -> None:

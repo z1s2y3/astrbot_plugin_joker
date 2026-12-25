@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -25,9 +26,9 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from . import remote_store, reply_asset_service, theme_service
@@ -74,6 +75,8 @@ from .execution_control import (
 from .feature_schema import (
     FEATURE_BY_KEY,
     RCON_ENDPOINT_FIELDS,
+    RCON_SIGNIN_FIELDS,
+    SIGNIN_SCHEDULE_CHOICES,
     RCON_ROUTES,
     STEAM_BINDING_FIELDS,
     display_value,
@@ -142,6 +145,7 @@ from .music_source_settings import (
 from .pagination import DEFAULT_PAGE_SIZE, pagination_metadata, parse_page
 from .release_service import get_installed_release_info
 from .runner_interface import get_runner_deployment, set_linux_migration_prepared
+from .site_data import account_data_counts
 from .security import (
     card_pepper_proof,
     ensure_csrf_token,
@@ -178,10 +182,14 @@ from .services import (
     add_group_sub_admin,
     add_timed_task,
     add_user_reply,
+    apply_rcon_authorization,
     apply_feature_values,
     apply_lottery_award_action,
     apply_lottery_campaign_action,
+    apply_rcon_draw_award_action,
+    apply_rcon_draw_pool_action,
     apply_signin_profile_action,
+    apply_game_signin_plan,
     authorization_state,
     can_remove_admin,
     claim_activated_card,
@@ -871,7 +879,7 @@ def _process_group_refresh_request(
 
     db = get_session_factory()()
     try:
-        snapshot = remote_store.get_snapshot(db, group_id, for_update=True)
+        snapshot = remote_store.get_snapshot(db, group_id, for_update=True, with_config=False)
         targets = remote_store.group_sync_client_ids(db, group_id)
         requested_at = getattr(snapshot, "refresh_requested_at", None)
         if (
@@ -908,7 +916,7 @@ def _process_group_refresh_request(
         # insert into the same idempotent "already queued" result instead of
         # returning a generic 500/timeout page.
         db.rollback()
-        existing = remote_store.get_snapshot(db, group_id)
+        existing = remote_store.get_snapshot(db, group_id, with_config=False)
         if existing is not None and bool(existing.refresh_requested):
             return {
                 "requested": 0,
@@ -967,6 +975,8 @@ def _static_asset_version() -> str:
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.globals["display_value"] = display_value
 templates.env.globals["rcon_endpoint_fields"] = RCON_ENDPOINT_FIELDS
+templates.env.globals["rcon_signin_fields"] = RCON_SIGNIN_FIELDS
+templates.env.globals["signin_schedules"] = dict(SIGNIN_SCHEDULE_CHOICES)
 templates.env.globals["rcon_routes"] = RCON_ROUTES
 templates.env.globals["steam_binding_fields"] = STEAM_BINDING_FIELDS
 templates.env.globals["group_navigation"] = group_navigation
@@ -1035,6 +1045,7 @@ def _pagination_context(
     page_param: str = "page",
     page_size: int = DEFAULT_PAGE_SIZE,
     anchor: str = "",
+    page_path: str | None = None,
 ) -> dict:
     """Build one safe, filter-preserving pager for a rendered portal page.
 
@@ -1054,7 +1065,7 @@ def _pagination_context(
 
     def page_url(page: int) -> str:
         query = urlencode([*base_params, (page_param, str(page))], doseq=True)
-        location = request.url.path
+        location = page_path or request.url.path
         if query:
             location = f"{location}?{query}"
         return f"{location}{anchor}" if anchor else location
@@ -1072,6 +1083,160 @@ def _pagination_context(
     )
     pager["next_url"] = page_url(pager["next_page"]) if pager["next_page"] else ""
     return pager
+
+
+def _accepts_gzip(header: str) -> bool:
+    for encoding in header.lower().split(","):
+        match = re.fullmatch(r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", encoding.strip())
+        if match and float(match[1] or "1") > 0:
+            return True
+    return False
+
+
+def _gift_inventory_context(request, group_id, stock, db, *, can_view, can_edit, page_path):
+    from .gift_stock import INVENTORY_PAGE_SIZE, inventory_page
+    from .services import gift_purchase_report
+
+    shelf = request.query_params.get("gift_shelf", "all")
+    if shelf not in ("on", "off"):
+        shelf = "all"
+    products, selected, counts, rows = None, "", {"all": 0, "on": 0, "off": 0}, []
+    revision, page_revision, reuse_catalog = "", "", False
+    if can_view:
+        try:
+            report = gift_purchase_report(group_id, stock, db)
+            # Product actions depend on the session and edit permission as well as stock and receipts.
+            data = json.dumps([group_id, ensure_csrf_token(request.session), can_edit, stock, report],
+                              ensure_ascii=False, separators=(",", ":"))
+            revision = hashlib.sha256(data.encode("utf-8")).hexdigest()
+            reuse_catalog = (request.method == "GET" and request.headers.get("X-Gift-Inventory") == "1"
+                             and request.headers.get("X-Gift-Catalog") == revision)
+            page_revision = hashlib.sha256((revision + "\n" + request.url.query).encode("utf-8")).hexdigest()
+            if reuse_catalog and request.headers.get("If-None-Match") == f'W/"{page_revision}"':
+                return {"gift_not_modified": True, "gift_page_revision": page_revision}
+            products, selected, counts, rows = inventory_page(
+                stock, report, request.query_params.get("gift_product"), shelf, request.query_params.get("gift_page"),
+                include_catalog=not reuse_catalog)
+        except ValueError:
+            revision, page_revision, reuse_catalog = "", "", False  # Render the catalog read error.
+    pagination = _pagination_context(request, counts[shelf], page_param="gift_page", page_size=INVENTORY_PAGE_SIZE,
+                                     anchor="#feature-gift_stock", page_path=page_path)
+    for card in rows:
+        card["time_text"] = _format_runtime_timestamp(card["uploaded_at"], "历史未记录", seconds=True)
+    return dict(gift_products=products, gift_rows=rows, gift_counts=counts, gift_filter=shelf,
+                gift_product_filter=selected, gift_pagination=pagination, gift_catalog_revision=revision,
+                gift_reuse_catalog=reuse_catalog, gift_page_revision=page_revision)
+
+
+def _signin_return_suffix(form, anchor: str) -> str:
+    prefix = anchor[1:].removesuffix("-records")
+    page = parse_page(form.get("return_page"))
+    query = str(form.get("return_filter") or "").strip()[:80]
+    params = {}
+    if query:
+        params[prefix.replace("-", "_") + "_filter"] = query
+    if page > 1:
+        params[prefix + "_page"] = page
+    return ("?" + urlencode(params) if params else "") + anchor
+
+
+def _signin_identity(row):
+    return tuple(row.get(key, "") for key in ("user_id", "sign_date", "profile_id", "record_id"))
+
+
+def _signin_record_view(row, requests, errors):
+    request_id = requests.get(_signin_identity(row))
+    failure = errors.get(request_id) if request_id else ""
+    currency = {"amount": "熊币", "coins": "金币", "fragments": "碎片"}.get(
+        row.get("reward_field"), "游戏奖励"
+    )
+    reward = row.get("reward", 0)
+    reward_text = {
+        "local": f"{reward} 积分",
+        "card": "卡密 × 1",
+        "rcon": f"{reward} {currency}",
+    }.get(row.get("backend"), "历史记录")
+    return {
+        **row,
+        "reward_text": reward_text,
+        "time_text": _format_runtime_timestamp(row.get("created_at"), "", seconds=True),
+        "reset_pending": bool(request_id and not failure),
+        "reset_error": failure,
+    }
+
+
+def _signin_record_panels(request, records, actions, reset_errors):
+    requests = {
+        _signin_identity(action): action["request_id"]
+        for action in actions
+        if action["action"] == "reset_signin_mirror"
+    }
+    panels = []
+    for game, prefix in ((False, "signin"), (True, "rcon-signin")):
+        anchor = prefix + "-records"
+        filter_key = prefix.replace("-", "_") + "_filter"
+        query = request.query_params.get(filter_key, "").strip()[:80]
+        needle = query.casefold()
+        search_keys = (
+            "user_id",
+            "user_name",
+            "sign_date",
+            "profile_id",
+            "profile_name",
+            "record_id",
+        )
+        if game:
+            search_keys += ("steam_id", "reward_order")
+        channel_rows = []
+        for row in records:
+            if not isinstance(row, dict):
+                continue
+            is_game = row.get("backend") == "rcon" or str(
+                row.get("profile_id", "")
+            ).startswith("~rcon")
+            if is_game == game:
+                channel_rows.append(row)
+        channel_rows.sort(
+            key=lambda row: (row["sign_date"], row.get("created_at") or 0), reverse=True
+        )
+        matches = channel_rows
+        if needle:
+            matches = [
+                row
+                for row in channel_rows
+                if any(
+                    needle in str(row.get(key, "")).casefold() for key in search_keys
+                )
+                or needle
+                in _format_runtime_timestamp(row.get("created_at"), "", seconds=True)
+            ]
+        pagination = _pagination_context(
+            request,
+            len(matches),
+            page_param=prefix + "_page",
+            page_size=25,
+            anchor="#" + anchor,
+        )
+        first = (pagination["page"] - 1) * pagination["page_size"]
+        panels.append(
+            {
+                "game": game,
+                "anchor": anchor,
+                "filter_key": filter_key,
+                "query": query,
+                "pagination": pagination,
+                "rows": [
+                    _signin_record_view(row, requests, reset_errors)
+                    for row in matches[first : first + pagination["page_size"]]
+                ],
+                "recent": [
+                    _signin_record_view(row, requests, reset_errors)
+                    for row in channel_rows[:3]
+                ],
+                "limited": len(records) >= 5000,
+            }
+        )
+    return panels
 
 
 class SyncAuthenticationError(PermissionError):
@@ -1402,7 +1567,7 @@ def _group_edit_status(
     sync_state = sync if isinstance(sync, dict) else None
     if sync_state is None:
         try:
-            snapshot = remote_store.get_snapshot(db, group_id)
+            snapshot = remote_store.get_sync_snapshot(db, group_id)
             try:
                 offline_after = Settings.from_env().offline_after_seconds
             except Exception:
@@ -1501,7 +1666,7 @@ def _snapshot_and_log(
         # Keep the ordinary operation audit entry tied to the exact remote
         # revision it created.  This makes a web save visible as a sync event
         # in the admin log without adding a second request or a new table.
-        snapshot = remote_store.get_snapshot(db, group_id)
+        snapshot = remote_store.get_snapshot(db, group_id, with_config=False)
         if snapshot is not None:
             updated_at = getattr(snapshot, "updated_at", None)
             if isinstance(updated_at, datetime):
@@ -1973,9 +2138,22 @@ def create_app() -> FastAPI:
         ):
             response.headers["location"] = f"{admin_path}{location[len('/admin'):]}"
         content_type = response.headers.get("content-type", "").lower()
-        if admin_path != "/admin" and content_type.startswith("text/html"):
+        rewrite_admin = admin_path != "/admin" and content_type.startswith("text/html")
+        # These short-lived, same-origin fragments repeat the same forms in every inventory row.
+        # Compress after the custom admin path rewrite, before sending the HTML to the browser.
+        gzip_inventory = (
+            response.status_code == 200 and content_type.startswith("text/html")
+            and "X-Gift-Inventory" in response.headers.get("vary", "")
+            and "content-encoding" not in response.headers
+            and _accepts_gzip(request.headers.get("accept-encoding", ""))
+        )
+        if rewrite_admin or gzip_inventory:
             body = b"".join([chunk async for chunk in response.body_iterator])
-            body = body.replace(b"/admin", admin_path.encode("utf-8"))
+            if rewrite_admin:
+                body = body.replace(b"/admin", admin_path.encode("utf-8"))
+            if gzip_inventory and len(body) >= 2048:
+                body = gzip.compress(body, compresslevel=3, mtime=0)
+                response.headers["Content-Encoding"] = "gzip"
             rewritten = Response(content=body, status_code=response.status_code)
             rewritten.raw_headers = [
                 (key, value)
@@ -2091,7 +2269,7 @@ def create_app() -> FastAPI:
             context=_template_context(
                 request,
                 None,
-                error="保存暂未完成：服务器数据库暂时繁忙，请稍后重试。已保存的数据不会被覆盖。",
+                error="数据库暂时无法完成请求，请稍后刷新重试。",
             ),
             status_code=503,
         )
@@ -4100,13 +4278,34 @@ def create_app() -> FastAPI:
         user = _require_admin(request, db)
         if isinstance(user, RedirectResponse):
             return user
+        search = request.query_params.get("q", "").strip()[:128]
+        status = request.query_params.get("status", "")
+        query = select(User)
+        if search:
+            matches = [
+                User.username.icontains(search, autoescape=True),
+                User.email.icontains(search, autoescape=True),
+                User.groups.any(GroupAccess.group_id.contains(search, autoescape=True)),
+            ]
+            if re.fullmatch(r"[0-9]{1,10}", search):
+                matches.append(User.id == int(search))
+            query = query.where(or_(*matches))
+        if status in {"active", "disabled"}:
+            query = query.where(User.is_active.is_(status == "active"))
+        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        pager = _pagination_context(request, total, page_size=30)
         users = list(db.scalars(
-            select(User).options(selectinload(User.groups)).order_by(User.created_at.desc())
+            query.order_by(User.created_at.desc(), User.id.desc())
+            .offset((pager["page"] - 1) * pager["page_size"])
+            .limit(pager["page_size"])
         ))
         return templates.TemplateResponse(
             request=request,
             name="admin_users.html",
-            context=_template_context(request, user, users=users),
+            context=_template_context(
+                request, user, users=users, search=search, status=status, pagination=pager,
+                counts=account_data_counts(db, [item.id for item in users]),
+            ),
         )
 
     @app.get("/admin/groups", response_class=HTMLResponse)
@@ -4779,6 +4978,7 @@ def create_app() -> FastAPI:
                 user,
                 target_user=target,
                 groups=groups,
+                counts=account_data_counts(db, [target.id])[target.id],
                 logs=logs,
             ),
         )
@@ -5309,10 +5509,13 @@ def create_app() -> FastAPI:
             raise PortalError("未知全局功能模块")
         try:
             current_values = get_global_feature_values(feature_key)
+            stats_section = form.get("stats_section") if feature_key == "stats" else None
             values = {
                 field.key: (
                     current_values.get(field.key, field.default)
                     if field.group_only
+                    or (stats_section == "steam-binding" and field.key not in STEAM_BINDING_FIELDS)
+                    or (stats_section == "local-signin" and field.key in STEAM_BINDING_FIELDS)
                     else parse_field_value(
                         field,
                         form.getlist(field.key) if field.kind == "multichoice" else form.get(field.key),
@@ -5336,7 +5539,8 @@ def create_app() -> FastAPI:
         except (ValueError, PortalError) as exc:
             db.rollback()
             _flash(request, str(exc), "error")
-        return _redirect(f"/admin/global#global-{quote(feature_key)}")
+        section = "steam-binding" if feature_key == "stats" and form.get("stats_section") == "steam-binding" else quote(feature_key)
+        return _redirect(f"/admin/global#global-{section}")
 
     @app.post("/admin/global/sync")
     async def admin_sync_global(request: Request, db: Session = Depends(get_db)):
@@ -5382,11 +5586,37 @@ def create_app() -> FastAPI:
         access = _owned_group_or_redirect(request, db, user, group_id)
         if isinstance(access, RedirectResponse):
             return access
+        if request.headers.get("X-Gift-Inventory") == "1":
+            can_edit, reason = _group_edit_status(group_id, db)
+            if not (can_edit or user.is_admin):
+                return JSONResponse({"detail": reason}, status_code=403)
+            if remote_data_mode():
+                # The snapshot is the complete compatibility copy. Only the gift feature is needed here.
+                stock = db.scalar(select(GroupConfigSnapshot.config_json[("features", "gift_stock")]).where(
+                    GroupConfigSnapshot.group_id == group_id)) or {}
+            else:
+                features = group_config_module().load_group_config(group_id).get("features")
+                stock = features.get("gift_stock", {}) if isinstance(features, dict) else {}
+            path = _group_path(user, group_id)
+            inventory = _gift_inventory_context(request, group_id, stock, db, can_view=True, can_edit=can_edit, page_path=path)
+            headers = {"Cache-Control": "private, no-store", "Vary": "X-Gift-Inventory, X-Gift-Catalog, Accept-Encoding"}
+            if inventory["gift_page_revision"]:
+                headers["ETag"] = f'W/"{inventory["gift_page_revision"]}"'
+            if inventory.get("gift_not_modified"):
+                return Response(status_code=304, headers=headers)
+            return templates.TemplateResponse(
+                request=request, name="_gift_inventory.html",
+                context={**inventory, "products": inventory["gift_products"], "endpoint": path + "/features/gift_stock",
+                         "csrf_token": ensure_csrf_token(request.session), "can_edit": can_edit},
+                headers=headers,
+            )
         # Rendering is deliberately read-only.  The portal must not queue a
         # Windows pull merely because a user opened or refreshed this page;
         # the explicit "request sync" action below is scoped to this group.
         try:
             view = get_group_view(group_id, db, include_members=False)
+        except SQLAlchemyError:
+            raise
         except Exception:
             db.rollback()
             logger.exception(
@@ -5394,6 +5624,15 @@ def create_app() -> FastAPI:
                 group_id,
                 getattr(request.state, "request_id", ""),
             )
+            if remote_data_mode():
+                return templates.TemplateResponse(
+                    request=request,
+                    name="error.html",
+                    context=_template_context(
+                        request, user, error="群配置读取失败，请稍后刷新。若问题持续，请联系管理员核对数据库快照。"
+                    ),
+                    status_code=503,
+                )
             view = _fallback_group_view(group_id)
             try:
                 view["auth"] = authorization_state(group_id, db)
@@ -5406,6 +5645,67 @@ def create_app() -> FastAPI:
                 )
         if not isinstance(view, dict):
             view = _fallback_group_view(group_id)
+        try:
+            can_edit, edit_block_reason = _group_edit_status(
+                group_id,
+                db,
+                auth=view.get("auth"),
+                sync=view.get("sync"),
+            )
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Unable to determine group edit state group_id=%s request_id=%s",
+                group_id,
+                getattr(request.state, "request_id", ""),
+            )
+            can_edit = False
+            edit_block_reason = "分群状态暂时无法确认，请刷新页面后重试。"
+        stats = view.get("stats_summary") or {}
+        records = stats.pop("signin_records", [])
+        if not (user.is_admin or can_edit) or not isinstance(records, list):
+            records = []
+        from .sync_projection import project_group_config
+
+        queued = view.get("config", {}).get("portal_actions", [])
+        actions = project_group_config({"portal_actions": queued}).get(
+            "portal_actions", []
+        )
+        signin_record_panels = _signin_record_panels(
+            request, records, actions, stats.get("reset_errors", {})
+        )
+        requested_panel = request.headers.get("X-Signin-Panel")
+        signin_templates = {
+            "signin-records": "_signin_records.html",
+            "rcon-signin-records": "_signin_records.html",
+            "feature-stats": "_signin_recent.html",
+            "rcon-signin": "_signin_recent.html",
+            "stats-data": "_signin_standings.html",
+        }
+        if requested_panel in signin_templates:
+            panel = signin_record_panels[
+                1 if requested_panel.startswith("rcon-") else 0
+            ]
+            return templates.TemplateResponse(
+                request=request,
+                name=signin_templates[requested_panel],
+                context={
+                    "current_user": user,
+                    "group_id": group_id,
+                    "record_panel": panel,
+                    "group_prefix": "/admin/groups"
+                    if user.is_admin
+                    else "/user/groups",
+                    "csrf_token": ensure_csrf_token(request.session),
+                    "can_edit": can_edit,
+                    "edit_block_reason": edit_block_reason,
+                    "stats_summary": stats,
+                },
+                headers={
+                    "Cache-Control": "private, no-store",
+                    "Vary": "X-Signin-Panel",
+                },
+            )
         try:
             console_settings = get_console_settings(db)
         except Exception:
@@ -5555,43 +5855,6 @@ def create_app() -> FastAPI:
             (str(item) for item in clone_sources if str(item) != str(group_id)),
             key=lambda value: (len(value), value),
         )
-        try:
-            can_edit, edit_block_reason = _group_edit_status(
-                group_id,
-                db,
-                auth=view.get("auth"),
-                sync=view.get("sync"),
-            )
-        except Exception:
-            db.rollback()
-            logger.exception(
-                "Unable to determine group edit state group_id=%s request_id=%s",
-                group_id,
-                getattr(request.state, "request_id", ""),
-            )
-            can_edit = False
-            edit_block_reason = "分群状态暂时无法确认，请刷新页面后重试。"
-        stats = view.get("stats_summary") or {}
-        signin_filter = request.query_params.get("signin_filter", "").strip()[:80]
-        records = stats.pop("signin_records", [])
-        if not (user.is_admin or can_edit) or not isinstance(records, list):
-            records = []
-        if signin_filter:
-            query = signin_filter.casefold()
-            records = [
-                row for row in records
-                if any(query in str(row.get(key, "")).casefold() for key in (
-                    "user_id", "steam_id", "user_name", "sign_date", "profile_id", "profile_name"
-                ))
-            ]
-        signin_pagination = _pagination_context(
-            request, len(records), page_param="signin_page", page_size=25, anchor="#signin-records"
-        )
-        first_record = (signin_pagination["page"] - 1) * signin_pagination["page_size"]
-        signin_rows = [
-            {**row, "time_text": _format_runtime_timestamp(row["created_at"]) if row.get("created_at") else ""}
-            for row in records[first_record : first_record + signin_pagination["page_size"]]
-        ]
         binding_filter = request.query_params.get("binding_filter", "").strip()[:80]
         bindings = stats.pop("steam_bindings", [])
         if not (user.is_admin or can_edit) or not isinstance(bindings, list):
@@ -5617,9 +5880,14 @@ def create_app() -> FastAPI:
             {**row, "bound_at_text": _format_runtime_timestamp(row.get("bound_at"))}
             for row in bindings[start : start + binding_pagination["page_size"]]
         ]
+        gift_inventory = _gift_inventory_context(
+            request, group_id, view.get("config", {}).get("features", {}).get("gift_stock", {}),
+            db, can_view=can_edit or user.is_admin, can_edit=can_edit, page_path=_group_path(user, group_id),
+        )
         return templates.TemplateResponse(
             request=request,
             name="group.html",
+            headers={"Cache-Control": "private, no-store"},
             context=_template_context(
                 request,
                 user,
@@ -5635,9 +5903,8 @@ def create_app() -> FastAPI:
                 binding_filter=binding_filter,
                 binding_pagination=binding_pagination,
                 binding_rows=binding_rows,
-                signin_filter=signin_filter,
-                signin_pagination=signin_pagination,
-                signin_rows=signin_rows,
+                **gift_inventory,
+                signin_record_panels=signin_record_panels,
                 console_filter=console_filter,
                 console_user_id=console_user_id,
                 console_user_name=console_user_name,
@@ -6150,7 +6417,7 @@ def create_app() -> FastAPI:
             spec = FEATURE_BY_KEY.get(feature_key)
             if spec is None:
                 raise PortalError("未知功能模块")
-            current = get_feature_values(group_id, feature_key, db=db)
+            current = get_feature_values(group_id, feature_key, db=db, for_update=True)
             values = {
                 field.key: current.get(field.key, field.default)
                 for field in spec.fields
@@ -6262,7 +6529,10 @@ def create_app() -> FastAPI:
             raise PortalError("未知功能模块")
         wants_json = request.headers.get("accept", "").startswith("application/json")
         validation_field = ""
-        binding_only = feature_key == "stats" and form.get("stats_section") == "steam-binding"
+        stats_section = form.get("stats_section") if feature_key == "stats" else None
+        binding_only = stats_section == "steam-binding"
+        saved_product = ""
+        gift_import_result = {}
         try:
             # Entertainment is rendered as several independent panels.  Each
             # panel submits only its own controls; merge those controls with
@@ -6284,10 +6554,43 @@ def create_app() -> FastAPI:
                 "video": {"video_enabled", "video_command"},
             }
             partial_entertainment = feature_key == "entertainment" and section in entertainment_groups
-            if feature_key == "rcon" and "rcon_editor" in form:
+            named_plan = feature_key == "rcon" and form.get("rcon_section") == "plan"
+            game_signin_only = named_plan or (feature_key == "rcon" and form.get("rcon_section") == "signin")
+            if stats_section == "gift-reward" or (feature_key == "gift_stock" and "product_action" not in form):
+                raise ValueError("旧版签到卡池已移除，请刷新礼品卡管理页后添加商品。")
+            if feature_key == "gift_stock":
+                from .gift_stock import FORM_FIELDS
+                values = {key: str(form.get(key, "")) for key in FORM_FIELDS}
+                if values["product_action"] == "delete_cards":
+                    from .gift_stock import INVENTORY_PAGE_SIZE
+                    entries = form.getlist("selected_card")
+                    if not 1 <= len(entries) <= INVENTORY_PAGE_SIZE:
+                        raise ValueError(f"请勾选 1 至 {INVENTORY_PAGE_SIZE} 张卡密。")
+                    if any(not isinstance(entry, str) or len(entry) > 1024 for entry in entries):
+                        raise ValueError("卡密选择无效，请重新勾选。")
+                    try:
+                        values["selected_cards"] = [json.loads(entry) for entry in entries]
+                    except (ValueError, RecursionError):
+                        raise ValueError("卡密选择无效，请重新勾选。") from None
+                if len(values["card_input"]) > 64000:
+                    raise ValueError("粘贴的卡密内容过长")
+            elif game_signin_only:
+                values = {}
+                for field in spec.fields:
+                    if named_plan and form.get("plan_operation") == "delete":
+                        break
+                    if not named_plan and field.key == "rcon_signin_command" and field.key not in form:
+                        continue
+                    if field.key in RCON_SIGNIN_FIELDS:
+                        validation_field = field.key
+                        values[field.key] = parse_field_value(field, form.get(field.key), field.key in form)
+                validation_field = ""
+            elif feature_key == "rcon" and "rcon_editor" in form:
                 values = parse_rcon_form(form)
             elif partial_entertainment:
-                current = get_feature_values(group_id, feature_key, db=db)
+                # Hold the group lock until commit so a simultaneous edit
+                # to another panel cannot be replaced by this form's copy.
+                current = get_feature_values(group_id, feature_key, db=db, for_update=True)
                 submitted = entertainment_groups[section]
                 values = {}
                 for field in spec.fields:
@@ -6310,19 +6613,21 @@ def create_app() -> FastAPI:
                 if feature_key == "ai_reply" and "ai_game_controls" not in form:
                     ai_added_fields.update({"game_knowledge_enabled", "guide_max_chars", "knowledge_notes"})
                 ai_previous = (
-                    get_feature_values(group_id, feature_key, db=db)
+                    get_feature_values(group_id, feature_key, db=db, for_update=True)
                     if feature_key == "ai_reply" and any(key not in form for key in ai_added_fields)
                     else {}
                 )
                 bunker_previous = (
-                    get_feature_values(group_id, feature_key, db=db)
+                    get_feature_values(group_id, feature_key, db=db, for_update=True)
                     if feature_key == "bunker_calculator" and "bunker_image_controls" not in form else {}
                 )
                 fields = spec.fields
                 if feature_key == "stats":
                     # Older tabs submit both groups of settings in one form.
                     fields = [field for field in fields if field.key != "signin_profiles"]
-                    if binding_only:
+                    if stats_section == "local-signin":
+                        fields = [field for field in fields if field.key not in STEAM_BINDING_FIELDS]
+                    elif binding_only:
                         fields = [field for field in fields if field.key in STEAM_BINDING_FIELDS]
                     elif "bind_command" not in form:
                         fields = [field for field in fields if field.key not in STEAM_BINDING_FIELDS]
@@ -6336,26 +6641,33 @@ def create_app() -> FastAPI:
                         values[field.key] = ai_previous.get(field.key, field.default)
                         continue
                     raw = form.getlist(field.key) if field.kind == "multichoice" else form.get(field.key)
-                    if feature_key == "stats" and field.key == "server_reward" and raw == "card":
-                        # Older open forms still send the retired RCON gift-card option.
-                        if values.get("reward_backend") == "rcon":
-                            values["reward_backend"] = "card"
-                        raw = "amount"
                     validation_field = field.key
                     values[field.key] = parse_field_value(field, raw, field.key in form)
                     validation_field = ""
             if feature_key == "gift_stock":
-                upload = form.get("card_file")
-                if getattr(upload, "filename", ""):
+                uploads = [
+                    upload
+                    for upload in form.getlist("card_file")
+                    if getattr(upload, "filename", "")
+                ]
+                if uploads:
+                    if values["product_action"] not in ("save", "upload", "create"):
+                        raise ValueError("请在「添加商品」或「商品补货」窗口导入卡密")
                     validation_field = "card_file"
-                    data = await upload.read(64001)
-                    if len(data) > 64000:
-                        raise ValueError("卡密文件最多 64 KB，请分批导入。")
-                    try:
-                        uploaded_cards = data.decode("utf-8-sig")
-                    except UnicodeDecodeError:
-                        raise ValueError("请将卡密文件保存为 UTF-8 纯文本后重新上传。") from None
-                    values["card_input"] += "\n" + uploaded_cards
+                    uploaded_cards = []
+                    uploaded_bytes = 0
+                    for upload in uploads:
+                        data = await upload.read(64001)
+                        uploaded_bytes += len(data)
+                        if uploaded_bytes > 64000:
+                            raise ValueError("卡密文件合计最多 64 KB，请分批导入。")
+                        try:
+                            uploaded_cards.append(data.decode("utf-8-sig"))
+                        except UnicodeDecodeError:
+                            raise ValueError("请将卡密文件保存为 UTF-8 纯文本后重新上传。") from None
+                    values["card_input"] = "\n".join(filter(None, [values["card_input"], *uploaded_cards]))
+                    if not values["card_input"].strip():
+                        raise ValueError("上传的文件没有卡密，请检查文件内容。")
             if feature_key == "ai_reply":
                 validation_field = "knowledge_notes"
                 custom_references(values.get("knowledge_notes", ""))
@@ -6375,7 +6687,7 @@ def create_app() -> FastAPI:
                     validation_field = "model"
                     values["model"] = validate_model_name(values.get("model"), values.get("api_type", "ollama"))
                 validation_field = ""
-            if feature_key == "rcon" and form.get("test_connection") == "1":
+            if feature_key == "rcon" and not game_signin_only and form.get("test_connection") == "1":
                 from .sync_projection import project_group_config
                 try:
                     from scum.rcon import Channel, RconError
@@ -6401,7 +6713,23 @@ def create_app() -> FastAPI:
                               "game_time_unavailable": "游戏时间暂不可用"}
                     raise PortalError(errors.get(str(exc), "通联失败，请检查服务器地址、协议及网络")) from None
                 return JSONResponse({"status": "ok", "detail": f"通联成功 · 游戏时间 {value} · 当前测试未保存设置"})
-            saved = apply_feature_values(group_id, feature_key, values, db, user.id)
+            if named_plan:
+                apply_game_signin_plan(
+                    group_id, form.get("plan_operation", ""), form.get("plan_id", ""),
+                    form.get("plan_name", ""), values, db, user.id,
+                )
+            else:
+                saved_config = apply_feature_values(group_id, feature_key, values, db, user.id, gift_import_result=gift_import_result)
+            inventory_html = None
+            if (feature_key == "gift_stock" and values["product_action"] in ("delete_card", "delete_cards")
+                    and wants_json and request.headers.get("X-Gift-Inventory") == "1"):
+                group_path = _group_path(user, group_id)
+                inventory = _gift_inventory_context(request, group_id, saved_config["features"]["gift_stock"], db,
+                                                    can_view=True, can_edit=True, page_path=group_path)
+                inventory_html = templates.get_template("_gift_inventory.html").render(
+                    **inventory, products=inventory["gift_products"], endpoint=group_path + "/features/gift_stock",
+                    csrf_token=ensure_csrf_token(request.session), can_edit=True,
+                )
             _snapshot_and_log(
                 request,
                 db,
@@ -6409,12 +6737,33 @@ def create_app() -> FastAPI:
                 group_id,
                 "feature_update",
                 f"更新{spec.label}配置",
-                {feature_key: {"enabled": values.get("enabled")} if feature_key == "gift_stock" else redact_ai_settings(values) if feature_key in {"ai_reply", "bunker_calculator", "rcon"} else values},
+                {feature_key: {"action": values["product_action"]} if feature_key == "gift_stock" else redact_ai_settings(values) if feature_key in {"ai_reply", "bunker_calculator", "rcon"} else values},
             )
             notice = "SteamID 绑定设置已保存" if binding_only else f"{spec.label}配置已保存"
+            if game_signin_only:
+                notice = "游戏签到方案已删除" if named_plan and form.get("plan_operation") == "delete" else "游戏签到方案已保存"
             if feature_key == "gift_stock":
-                count = saved["features"]["gift_stock"]["stock_count"]
-                notice = f"本群礼品卡已保存，共 {count} 张（已去重）。"
+                saved_product = values["product_name"].strip()
+                action = values["product_action"]
+                if action == "delete_product":
+                    notice = f"已删除商品「{saved_product}」及其库存。"
+                elif action == "delete_cards":
+                    notice = f"已删除所选的 {len(values['selected_cards'])} 张卡密。"
+                elif action == "delete_card":
+                    notice = f"已从「{saved_product}」库存删除这张卡密。"
+                elif action in ("card_listing", "product_listing", "remove"):
+                    state = "上架" if action != "remove" and values["listing"] == "on" else "下架"
+                    target = f"「{saved_product}」的这张卡密" if action == "card_listing" else f"商品「{saved_product}」"
+                    notice = f"{target}已{state}。"
+                elif action in ("create", "upload"):
+                    notice = f"已添加商品「{saved_product}」。" if action == "create" else f"「{saved_product}」补货完成。"
+                    if gift_import_result:
+                        notice += f"新增 {gift_import_result['added']} 张，跳过重复 {gift_import_result['skipped']} 张。"
+                else:
+                    notice = f"已保存「{saved_product}」的修改。"
+            if inventory_html is not None:
+                return JSONResponse({"status": "ok", "detail": notice, "inventory": inventory_html},
+                                    headers={"Cache-Control": "private, no-store"})
             _flash(request, notice, "success")
         except PortalError as exc:
             db.rollback()
@@ -6438,7 +6787,21 @@ def create_app() -> FastAPI:
                 return JSONResponse({"status": "error", "detail": "分群配置未保存，请稍后重试。"}, status_code=503)
             _flash(request, "分群配置未保存，请稍后重试。", "error")
         redirect_section = f"#feature-{quote(feature_key)}"
-        if binding_only:
+        if feature_key == "gift_stock" and form.get("product_action") in ("card", "card_listing", "delete_card", "delete_cards"):
+            params = {}
+            if form.get("return_shelf") in ("on", "off"):
+                params["gift_shelf"] = form["return_shelf"]
+            if parse_page(form.get("return_page")) > 1:
+                params["gift_page"] = parse_page(form["return_page"])
+            if form.get("return_product"):
+                params["gift_product"] = str(form["return_product"])[:48]
+            if params:
+                redirect_section = f"?{urlencode(params)}{redirect_section}"
+        elif saved_product and values["product_action"] != "delete_product":
+            redirect_section = f"?gift_product={quote(saved_product, safe='')}{redirect_section}"
+        elif game_signin_only:
+            redirect_section = "#rcon-signin"
+        elif binding_only:
             redirect_section = "#steam-binding"
         elif partial_entertainment and section != "overview":
             redirect_section = f"#entertainment-{quote(section)}"
@@ -6497,6 +6860,7 @@ def create_app() -> FastAPI:
         if isinstance(access, RedirectResponse):
             return access
         form = await _validated_form(request)
+        reset_anchor = "#rcon-signin-records" if form.get("return_section") == "rcon-signin-records" else "#signin-records"
         action = str(form.get("action", "")).strip().lower()
         allowed = {
             "refresh_members",
@@ -6609,7 +6973,7 @@ def create_app() -> FastAPI:
                     )
                     _snapshot_and_log(request, db, user, group_id, "reset_signin", result["message"], item)
                     _flash(request, result["message"], "success" if result["success"] else "error")
-                    return _redirect(_group_path(user, group_id, "#signin-records"))
+                    return _redirect(_group_path(user, group_id, _signin_return_suffix(form, reset_anchor)))
             if settings.data_mode != "remote":
                 raise PortalError("成员网页操作需要 Linux 远程同步模式")
 
@@ -6617,13 +6981,23 @@ def create_app() -> FastAPI:
                 actions = config.get("portal_actions", [])
                 actions = list(actions) if isinstance(actions, list) else []
                 actions = [entry for entry in actions if isinstance(entry, dict) and str(entry.get("request_id", "")) != request_id]
-                if action == "reset_signin_mirror" and any(
-                    entry.get("action") == action
-                    and all(entry.get(key) == item[key] for key in ("user_id", "sign_date", "profile_id", "record_id"))
-                    and abs(item["created_at"] - int(entry.get("created_at", 0))) <= 900
-                    for entry in actions
-                ):
-                    raise PortalError("该记录的重置已提交，请等待执行端同步。")
+                if action == "reset_signin_mirror":
+                    # Retire a failed request before sending a new one for the
+                    # same record, including after the execution client restarts.
+                    failed = stats.get("reset_errors", {})
+                    actions = [
+                        entry for entry in actions
+                        if entry.get("action") != action
+                        or _signin_identity(entry) != _signin_identity(item)
+                        or entry.get("request_id") not in failed
+                    ]
+                    if any(
+                        entry.get("action") == action
+                        and _signin_identity(entry) == _signin_identity(item)
+                        and abs(item["created_at"] - int(entry.get("created_at", 0))) <= 900
+                        for entry in actions
+                    ):
+                        raise PortalError("该记录的重置已提交，请等待执行端同步。")
                 actions.append(item)
                 # One batch action carries all selected IDs, so keep enough
                 # room for several requests without splitting one selection
@@ -6647,10 +7021,10 @@ def create_app() -> FastAPI:
                     "request_id": request_id,
                 },
             )
-            if action == "unbind_steam_binding":
+            if action in {"unbind_steam_binding", "unbind_steam_id"}:
                 _flash(request, "已提交本群解绑请求。执行端处理后会刷新绑定列表。", "success")
             elif action == "reset_signin_mirror":
-                _flash(request, "签到重置已提交，执行结果请查看「群管运行记录」。", "success")
+                _flash(request, "已提交这笔签到的重置申请。", "success")
             else:
                 _flash(request, "操作已提交，Windows 在线后会执行并刷新成员列表。", "success")
         except (PortalError, ValueError) as exc:
@@ -6658,10 +7032,10 @@ def create_app() -> FastAPI:
             _flash(request, str(exc), "error")
         return_section = str(form.get("return_section", "")).strip().lower()
         redirect_anchor = "#blacklist-data" if return_section == "blacklist-data" else "#member-management"
-        if action == "unbind_steam_binding":
+        if action in {"unbind_steam_binding", "unbind_steam_id"}:
             redirect_anchor = "#steam-bindings"
         if action == "reset_signin_mirror":
-            redirect_anchor = "#signin-records"
+            return _redirect(_group_path(user, group_id, _signin_return_suffix(form, reset_anchor)))
         return _redirect(_group_path(user, group_id, redirect_anchor))
 
     @app.post("/user/groups/{group_id}/signin-profiles")
@@ -6858,6 +7232,135 @@ def create_app() -> FastAPI:
             else "#lottery-awards"
         )
         return _redirect(_group_path(user, group_id, award_anchor))
+
+    @app.post("/user/groups/{group_id}/rcon-draw-pools")
+    @app.post("/admin/groups/{group_id}/rcon-draw-pools")
+    async def update_rcon_draw_pool(
+        group_id: str, request: Request, db: Session = Depends(get_db)
+    ):
+        user = _require_user(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        access = _owned_group_or_redirect(request, db, user, group_id, True)
+        if isinstance(access, RedirectResponse):
+            return access
+        form = await _validated_form(request)
+        operation = str(form.get("operation", "") or "").strip().lower()
+        try:
+            apply_rcon_draw_pool_action(
+                group_id,
+                operation,
+                pool_id=str(form.get("pool_id", "") or "").strip(),
+                name=str(form.get("name", "") or "").strip(),
+                command=str(form.get("command", "") or "").strip(),
+                fee=form.get("fee", 0),
+                daily_limit=form.get("daily_limit", 0),
+                enabled=str(form.get("enabled", "") or "").lower() in {"1", "true", "on", "yes"},
+                db=db,
+                updated_by=user.id,
+            )
+            _snapshot_and_log(
+                request,
+                db,
+                user,
+                group_id,
+                "rcon_draw_pool_update",
+                {"add": "新增抽奖奖池", "update": "更新抽奖奖池", "delete": "删除抽奖奖池"}.get(operation, "更新抽奖奖池"),
+                {"operation": operation, "pool_id": str(form.get("pool_id", "") or "")[:48], "pool_name": str(form.get("name", "") or "")[:60]},
+            )
+            db.commit()
+            _flash(request, "抽奖奖池已保存，等待 Windows 同步", "success")
+        except (PortalError, ValueError) as exc:
+            db.rollback()
+            _flash(request, str(exc), "error")
+        except Exception:
+            db.rollback()
+            logger.exception("Unable to save RCON draw pool group_id=%s request_id=%s", group_id, getattr(request.state, "request_id", ""))
+            _flash(request, "抽奖奖池保存失败，请稍后重试", "error")
+        return _redirect(_group_path(user, group_id, "#rcon-draw"))
+
+    @app.post("/admin/groups/{group_id}/rcon-authorization")
+    async def update_rcon_authorization(
+        group_id: str, request: Request, db: Session = Depends(get_db)
+    ):
+        user = _require_admin(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        form = await _validated_form(request)
+        authorized = str(form.get("authorized", "") or "").strip().lower() in {"1", "true", "on", "yes"}
+        try:
+            apply_rcon_authorization(group_id, authorized, db=db, updated_by=user.id)
+            _snapshot_and_log(
+                request,
+                db,
+                user,
+                group_id,
+                "rcon_authorization",
+                "开通 RCON 独立授权" if authorized else "关闭 RCON 独立授权",
+                {"authorized": authorized},
+            )
+            db.commit()
+            _flash(request, "本群 RCON 授权已开通" if authorized else "本群 RCON 授权已关闭", "success")
+        except (PortalError, ValueError) as exc:
+            db.rollback()
+            _flash(request, str(exc), "error")
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Unable to update RCON authorization group_id=%s request_id=%s",
+                group_id,
+                getattr(request.state, "request_id", ""),
+            )
+            _flash(request, "RCON 授权状态保存失败，请稍后重试", "error")
+        return _redirect(_group_path(user, group_id, "#feature-rcon"))
+
+    @app.post("/user/groups/{group_id}/rcon-draw-awards")
+    @app.post("/admin/groups/{group_id}/rcon-draw-awards")
+    async def update_rcon_draw_award(
+        group_id: str, request: Request, db: Session = Depends(get_db)
+    ):
+        user = _require_user(request, db)
+        if isinstance(user, RedirectResponse):
+            return user
+        access = _owned_group_or_redirect(request, db, user, group_id, True)
+        if isinstance(access, RedirectResponse):
+            return access
+        form = await _validated_form(request)
+        operation = str(form.get("operation", "") or "").strip().lower()
+        try:
+            apply_rcon_draw_award_action(
+                group_id,
+                operation,
+                pool_id=str(form.get("pool_id", "") or "").strip(),
+                award_id=str(form.get("award_id", "") or "").strip(),
+                name=str(form.get("name", "") or "").strip(),
+                kind=str(form.get("kind", "manual") or "manual").strip(),
+                probability=form.get("probability", 0),
+                win_limit=form.get("win_limit", 0),
+                description=str(form.get("description", "") or ""),
+                code_input=str(form.get("code_input", "") or ""),
+                db=db,
+                updated_by=user.id,
+            )
+            _snapshot_and_log(
+                request,
+                db,
+                user,
+                group_id,
+                "rcon_draw_award_update",
+                {"add": "新增抽奖奖品", "update": "更新抽奖奖品", "delete": "删除抽奖奖品"}.get(operation, "更新抽奖奖品"),
+                {"operation": operation, "pool_id": str(form.get("pool_id", "") or "")[:48], "award_id": str(form.get("award_id", "") or "")[:48], "award_name": str(form.get("name", "") or "")[:80]},
+            )
+            db.commit()
+            _flash(request, "抽奖奖品已保存，等待 Windows 同步", "success")
+        except (PortalError, ValueError) as exc:
+            db.rollback()
+            _flash(request, str(exc), "error")
+        except Exception:
+            db.rollback()
+            logger.exception("Unable to save RCON draw award group_id=%s request_id=%s", group_id, getattr(request.state, "request_id", ""))
+            _flash(request, "抽奖奖品保存失败，请稍后重试", "error")
+        return _redirect(_group_path(user, group_id, "#rcon-draw"))
 
     @app.post("/user/groups/{group_id}/timed-messages")
     @app.post("/admin/groups/{group_id}/timed-messages")
@@ -7091,7 +7594,8 @@ def create_app() -> FastAPI:
         form = await _validated_form(request)
         target = str(form.get("user_id", "")).strip()
         permissions = [str(item).strip() for item in form.getlist("permissions")]
-        if not permissions:
+        scope = str(form.get("permission_scope", "all"))
+        if scope == "all" and not permissions:
             # A missing checkbox payload must not create an unrestricted
             # sub-admin.  Keep the safe, useful default for keyboard/manual
             # submissions as well as the normal browser form.
@@ -7103,13 +7607,14 @@ def create_app() -> FastAPI:
                 str(user.id),
                 db,
                 permissions=permissions,
+                scope=scope,
             )
             _snapshot_and_log(request, db, user, group_id, "sub_admin_add", "添加分群管理员", {"user_id": target})
-            _flash(request, "分群管理员已添加", "success")
+            _flash(request, "管理员权限已保存", "success")
         except PortalError as exc:
             db.rollback()
             _flash(request, str(exc), "error")
-        return _redirect(_group_path(user, group_id, "#sub-admins"))
+        return _redirect(_group_path(user, group_id, "#rcon-permissions" if scope == "rcon" else "#sub-admins"))
 
     @app.post("/user/groups/{group_id}/sub-admins/{target_id}/delete")
     @app.post("/admin/groups/{group_id}/sub-admins/{target_id}/delete")

@@ -1,0 +1,5 @@
+{% macro token() %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endmacro %}
+{% macro list_position() %}
+<input type="hidden" name="return_shelf" value="{{ gift_filter }}"><input type="hidden" name="return_page" value="{{ gift_pagination.page }}">
+<input type="hidden" name="return_product" value="{{ gift_product_filter }}">
+{% endmacro %}

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.532",
+    [string]$Version = "1.11.558",
     [string]$ArchiveSuffix = "all-in-one",
     [switch]$PreservePreviousReleases
 )
@@ -503,12 +503,16 @@ try {
             "01_plugin_source/astrbot_plugin_joker/web_client/portal_secrets.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/app.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/feature_schema.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/rcon_draw_config.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/templates/_rcon_draw.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/static/workspace.css",
             "01_plugin_source/astrbot_plugin_joker/web_client/static/workspace.js",
             "01_plugin_source/astrbot_plugin_joker/web_client/static/workspace-icons.svg",
             "01_plugin_source/astrbot_plugin_joker/web_client/templates/_workspace.html",
             "01_plugin_source/astrbot_plugin_joker/web_client/scum_provider.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/release_service.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/group_storage.py",
+            "01_plugin_source/astrbot_plugin_joker/web_client/site_data.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/models.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/database_archive.py",
             "01_plugin_source/astrbot_plugin_joker/web_client/reply_asset_service.py",

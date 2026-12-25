@@ -14,18 +14,22 @@
 </section>
 
 <section class="panel admin-section" id="users">
-  <div class="section-heading"><div><h2>用户列表</h2></div><span class="list-result-count" data-filter-count="users-table">{{ users|length }} / {{ users|length }}</span></div>
-  <div class="list-filter-form" role="search"><label>查找用户<input type="search" data-table-filter="users-table" placeholder="账号、邮箱或用户ID" autocomplete="off"></label></div>
+  <div class="section-heading"><h2>用户列表</h2><span class="list-result-count">共 {{ pagination.total }} 个账号</span></div>
+  <form method="get" class="list-filter-form" role="search">
+    <label>查找用户<input type="search" name="q" value="{{ search }}" placeholder="账号、邮箱、用户 ID 或群号" maxlength="128" autocomplete="off"></label>
+    <label>账号状态<select name="status"><option value="">全部状态</option><option value="active" {% if status == 'active' %}selected{% endif %}>正常</option><option value="disabled" {% if status == 'disabled' %}selected{% endif %}>已停用</option></select></label>
+    <div class="row-actions"><button class="button secondary small" type="submit">搜索</button>{% if search or status %}<a class="button ghost small" href="/admin/users">清除</a>{% endif %}</div>
+  </form>
   <div class="table-wrap"><table id="users-table">
-    <thead><tr><th>ID</th><th>账号</th><th>角色</th><th>状态</th><th>分群数</th><th>注册时间</th><th></th></tr></thead>
-    <tbody>{% for item in users %}<tr data-search="{{ item.id }} {{ item.username }} {{ item.email or '' }}">
-      <td>{{ item.id }}</td><td><strong>{{ item.username }}</strong></td>
+    <thead><tr><th>ID</th><th>账号</th><th>角色</th><th>状态</th><th>分群数</th><th>功能配置数</th><th>注册时间</th><th></th></tr></thead>
+    <tbody>{% for item in users %}<tr>
+      <td>{{ item.id }}</td><td><strong>{{ item.username }}</strong>{% if item.email %}<br><small>{{ item.email }}</small>{% endif %}</td>
       <td><span class="pill {{ 'active' if item.is_admin else '' }}">{{ '管理员' if item.is_admin else '客户' }}</span></td>
-      <td>{{ '正常' if item.is_active else '已停用' }}</td><td>{{ item.groups|length }}</td>
+      <td>{{ '正常' if item.is_active else '已停用' }}</td><td>{{ counts[item.id].groups }}</td><td>{{ counts[item.id].features }}</td>
       <td>{{ item.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
       <td><a class="button ghost small" href="/admin/users/{{ item.id }}">查看</a></td>
-    </tr>{% else %}<tr><td colspan="7" class="muted">暂无用户</td></tr>{% endfor %}
-    <tr data-filter-empty hidden><td colspan="7" class="muted">未找到匹配的用户</td></tr></tbody>
+    </tr>{% else %}<tr><td colspan="8" class="muted">未找到匹配的用户</td></tr>{% endfor %}</tbody>
   </table></div>
+  {% include "_pagination.html" %}
 </section>
 {% endblock %}

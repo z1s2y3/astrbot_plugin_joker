@@ -166,7 +166,7 @@ SYNC_NESTED_POLICY_FIELDS: dict[str, frozenset[str]] = {
 PORTAL_COMMAND_FIELDS: dict[str, frozenset[str]] = {
     "stats": frozenset({"signin_command", "signin_profiles", *STEAM_BINDING_FIELDS}),
     "rcon": frozenset(field.key for field in FEATURE_BY_KEY["rcon"].fields)
-    | RCON_PROFILE_FIELDS | {"api_key_ciphertext", "api_key_configured"},
+    | RCON_PROFILE_FIELDS | {"signin_plans", "api_key_ciphertext", "api_key_configured", "authorized"},
     "scum": frozenset(
         {
             "keyword_command",
@@ -545,7 +545,7 @@ def _project_root_value(key: str, value: Any) -> Any:
                     except ValueError:
                         continue
                     profile_id = str(raw.get("profile_id", "")).strip()
-                    if profile_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", profile_id):
+                    if profile_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}|~rcon(?:-[a-z0-9_-]{1,40})?", profile_id):
                         continue
                     item["sign_date"] = sign_date
                     item["profile_id"] = profile_id

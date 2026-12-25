@@ -59,7 +59,9 @@
     ? (value.name ? [value.name, value.size, value.lastModified] : []) : value]));
   const initial = new Map(forms.map((form) => [form, snapshot(form)]));
   let submittedForm = null;
-  const dirtyForms = () => forms.filter((form) => form.isConnected && snapshot(form) !== initial.get(form));
+  const dirtyForms = () => forms.filter((form) =>
+    form.isConnected && !form.closest(".gift-dialog:not([open])") && snapshot(form) !== initial.get(form)
+  );
   const updateDraftStatus = () => {
     if (indicator) indicator.hidden = dirtyForms().length === 0;
   };
@@ -68,12 +70,21 @@
     form.addEventListener("change", updateDraftStatus);
     form.addEventListener("reset", () => queueMicrotask(updateDraftStatus));
   });
+  document.addEventListener("portal:gift-dialog-loaded", (event) => {
+    // Product and card editors populate their forms from the selected inventory row.
+    for (const form of event.target.querySelectorAll("form")) {
+      if (initial.has(form)) initial.set(form, snapshot(form));
+    }
+    updateDraftStatus();
+  });
   document.addEventListener("portal:form-saved", (event) => {
     if (!initial.has(event.target)) return;
     initial.set(event.target, snapshot(event.target));
     updateDraftStatus();
   });
-  document.addEventListener("click", () => queueMicrotask(updateDraftStatus));
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest("[data-gift-inventory] a[href]")) queueMicrotask(updateDraftStatus);
+  });
   document.addEventListener("submit", (event) => {
     queueMicrotask(() => {
       submittedForm = !event.defaultPrevented && event.target.method?.toLowerCase() === "post"

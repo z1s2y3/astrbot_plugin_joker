@@ -1,0 +1,15 @@
+<div data-signin-results="stats-data">
+  {% if not stats_summary.available %}
+    <div class="empty-state">{{ stats_summary.message }}</div>
+  {% else %}
+    <dl class="signin-totals">
+      {% for label, number in [('今日签到人数', stats_summary.group.today_signins), ('统计人数', stats_summary.group.total_users), ('累计积分', stats_summary.group.total_points), ('人均积分', stats_summary.group.avg_points)] %}
+        <div><dt>{{ label }}</dt><dd>{{ number }}</dd></div>
+      {% endfor %}
+    </dl>
+    <div class="table-wrap"><table><thead><tr><th>排名</th><th>QQ号</th><th>名称</th><th>积分</th><th>签到次数</th></tr></thead><tbody>
+      {% for entry in stats_summary.ranking %}<tr><td>{{ entry.rank }}</td><td>{{ entry.user_id }}</td><td>{{ entry.user_name or '-' }}</td><td>{{ entry.points }}</td><td>{{ entry.signin_count }}</td></tr>
+      {% else %}<tr><td colspan="5" class="muted">暂无统计排名</td></tr>{% endfor %}
+    </tbody></table></div>
+  {% endif %}
+</div>

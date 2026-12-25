@@ -40,15 +40,19 @@ from .manager import (
 )
 from .game_manager import (
     GAME_AUTH_RETENTION_DAYS,
+    activate_game_authorization,
     add_game_authorization_time,
     cleanup_expired_game_authorizations,
     game_authorization_state,
     generate_game_license_key,
     get_game_authorization_info,
     is_game_authorized,
+    issue_game_authorization_cards,
     is_supported_game_license_key,
+    list_game_authorization_cards,
     issue_game_authorization,
     list_game_authorizations,
+    verify_game_license_key,
 )
 
 __all__ = [
@@ -84,13 +88,17 @@ __all__ = [
     'get_group_setting',
     'set_group_setting',
     'GAME_AUTH_RETENTION_DAYS',
+    'activate_game_authorization',
     'add_game_authorization_time',
     'cleanup_expired_game_authorizations',
     'game_authorization_state',
     'generate_game_license_key',
     'get_game_authorization_info',
     'is_game_authorized',
+    'issue_game_authorization_cards',
     'is_supported_game_license_key',
+    'list_game_authorization_cards',
     'issue_game_authorization',
     'list_game_authorizations',
+    'verify_game_license_key',
 ]

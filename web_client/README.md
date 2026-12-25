@@ -1,5 +1,24 @@
 # Joker 群管客户中心
 
+从 `1.11.537` 起，Linux 网站在一个 MySQL 库 `joker_portal` 中分表保存数据。每个登录账号在 `portal_users` 中对应一个用户。用户可绑定多个群，`portal_group_access` 记录群归属。管理员在“用户管理”中可按账号、邮箱、用户 ID、群号和状态筛选，并查看用户的群配置、图片和反馈数量。
+
+| 表 | 保存内容 |
+| --- | --- |
+| `portal_settings` | 站点设置和群默认值 |
+| `portal_group_configs` | 群基础配置、开机状态和兼容字段 |
+| `portal_feature_switches` | 各群的功能开关 |
+| `portal_feature_settings` | 各群的功能参数 |
+| `portal_group_sections` | 自动回复、定时任务、子管理员等分群规则 |
+| `portal_group_config_snapshots` | 同步版本、授权状态和完整兼容快照 |
+
+升级前备份现有数据库，确认 `web_client/.env` 中的 `JOKER_WEB_DATA_MODE=remote` 和 `JOKER_WEB_MYSQL_DATABASE=joker_portal`。如果设置了 `JOKER_WEB_DATABASE_URL`，连接以该地址为准。安装器自动建表并分批迁移旧快照。各业务表通过 `snapshot_id` 关联快照，再按 `group_id` 找到所属用户。配置和快照在同一个事务内保存。
+
+从 `1.11.538` 起，只有安装和升级阶段会检查旧站的 `.astrbot-data`。自定义数据根目录可提前设置 `JOKER_WEB_LEGACY_DATA_DIR`。安装器会分别核对全局公开默认值和 `plugin_data/qqadmin/group_configs` 中各已绑定群的配置。已有数据库配置优先，仅有授权信息的群可以补录旧配置。网站常规启动、查看和保存群配置都使用 MySQL。升级后可在用户详情核对绑定群和配置数量。
+
+群管、RCON 和娱乐共用功能开关表和参数表，分别按群和功能键查询。回复、定时任务、分群管理员、抽奖活动与奖项保存在 `portal_group_sections`。数据库查询失败时，群配置页返回 503 并提示重试。分表缺项时，网站可读取 MySQL 中同群的完整兼容快照，并在下次加锁保存时修复分表。
+
+执行端按群上报的签到和 SteamID 绑定摘要保存在 `portal_group_client_sync.runtime_json`，群快照同时保存主执行端的摘要。漏报时保留上次记录并标记为待上报，收到明确的空列表才清空。完整签到历史、抽奖流水及本地缓存仍由 Windows 插件管理。
+
 `1.11.478`：同步完成按在线电脑的真实确认判断，离线电脑的待同步版本单独保留。尚未确认最新版本的 Windows 仍不能覆盖 Linux；已经确认的 Windows 可以上传新修改，不受其他电脑离线影响。网页状态、用户群组和后台群组显示同一套结果。
 
 `1.11.477`：分群“获取 Windows 配置”会即时通知已绑定电脑，支持超时重试；用户登录不再自动排队补传。Linux 保存的未应用配置仍优先，不会被一次补传覆盖。

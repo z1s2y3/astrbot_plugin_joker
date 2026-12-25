@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 try:
     from feature_catalog import (
-        SIGNIN_SUCCESS_TEMPLATE,
+        SIGNIN_SUCCESS_TEMPLATE, SIGNIN_SCHEDULE_CHOICES, SIGNIN_SCHEDULE_KEYS,
         FEATURE_BY_KEY as GROUP_FEATURE_BY_KEY,
     )
     from feature_catalog import (
@@ -22,7 +22,7 @@ try:
     )
 except ImportError:  # pragma: no cover - package imported through its parent
     from ..feature_catalog import (
-        SIGNIN_SUCCESS_TEMPLATE,
+        SIGNIN_SUCCESS_TEMPLATE, SIGNIN_SCHEDULE_CHOICES, SIGNIN_SCHEDULE_KEYS,
         FEATURE_BY_KEY as GROUP_FEATURE_BY_KEY,
     )
     from ..feature_catalog import (
@@ -187,12 +187,16 @@ def default_database_profiles() -> list[dict[str, Any]]:
 
 
 RCON_ENDPOINT_FIELDS = ("rcon_ip", "rcon_port", "api_key", "use_https", "clear_api_key")
+RCON_SIGNIN_FIELDS = (
+    "rcon_signin", "rcon_signin_command", "schedule_mode", "server_reward", "signin_base_reward",
+    "signin_reward_3_days", "signin_reward_7_days", "signin_reward_14_days", "signin_reward_30_days",
+)
 RCON_ROUTES = {
     "identity_connection": "入群验证、SteamID 绑定与名片",
     "world_connection": "游戏时间与地堡查询",
     "economy_connection": "余额、签到、兑换、奖惩、建家与查单",
 }
-RCON_PROFILE_FIELDS = {"connections", "connections_version", "default_connection", *RCON_ROUTES}
+RCON_PROFILE_FIELDS = {"connections", "connections_version", "default_connection", "draw_modules", *RCON_ROUTES}
 STEAM_BINDING_FIELDS = (
     "bind_command",
     "allow_group_steam_binding",
@@ -374,7 +378,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     ),
     FeatureSpec(
         "rcon", "RCON 通联",
-        "管理本群的 RCON 服务器连接，按用途选择服务器并设置指令权限。",
+        "管理本群的 RCON 独立授权、服务器连接、游戏查询和游戏签到奖励。",
         (
             b("enabled", "启用本群 RCON 通联", group_only=True),
             FieldSpec("rcon_ip", "服务器 IP", "string", "", "填写公网 IPv4 地址", max_length=15, group_only=True),
@@ -386,38 +390,51 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
             b("balance", "玩家余额", False, "绑定 SteamID 后发送 /我的余额 或 查询熊币，实时查询熊币、金币、碎片。", group_only=True),
             b("bunkers", "地堡开放与关闭时间", False, "/地堡刷新", group_only=True),
             b("clock", "游戏内时间", False, "/游戏时间", group_only=True),
-            b("build", "授权建家", False, "玩家先私聊机器人发送 /绑定SteamID 群号 17位SteamID64。管理员在群内发送 /授权建家 QQ号 分钟（1 至 525600），已有权限可续期。流水号见群管运行记录。", group_only=True),
+            b("build", "授权建家", False, "玩家先私聊机器人发送 /绑定SteamID 群号 17位SteamID64。管理员在群内发送 /授权建家 QQ号 分钟（1 至 525600），已有权限可续期。流水号见 RCON 操作日志。", group_only=True),
             b("adjust", "调整熊币", False, "本群管理员或获 RCON 授权的分群管理员发送 /调整熊币 QQ号 +100 或 -100", group_only=True),
+            b(
+                "rcon_signin",
+                "启用此签到方案",
+                False,
+                "已绑定 SteamID 的成员可使用本方案指令领取奖励。",
+                group_only=True,
+            ),
+            FieldSpec("rcon_signin_command", "游戏签到指令", "string", "游戏签到", "不带 /，多个别名用 | 分隔。", max_length=256, group_only=True),
+            choice(
+                "server_reward",
+                "游戏奖励类型",
+                "amount",
+                (("amount", "熊币 · amount"), ("coins", "机器人金币 · coins"), ("fragments", "碎片 · fragments")),
+                "奖励发放到本群经济操作连接对应的游戏账户。",
+                group_only=True,
+            ),
+            choice("schedule_mode", "游戏签到周期", "daily",
+                   SIGNIN_SCHEDULE_CHOICES, "每月 30 日从第 1 天算起，二月以最后一天为准。", group_only=True),
+            *(FieldSpec(key, label, "int", value, minimum=0, maximum=1_000_000, group_only=True)
+              for key, label, value in (
+                  ("signin_base_reward", "基础奖励", 10), ("signin_reward_3_days", "第 3 天起", 30),
+                  ("signin_reward_7_days", "第 7 天起", 100), ("signin_reward_14_days", "第 14 天起", 200),
+                  ("signin_reward_30_days", "第 30 天起", 500),
+              )),
         ),
     ),
     FeatureSpec(
         "gift_stock", "礼品卡管理",
-        "导入本服游戏激活卡密。成员签到后，机器人私聊发放一张，玩家复制卡密到对应游戏服激活。",
-        (
-            b("enabled", "允许签到自动发卡", group_only=True),
-            FieldSpec("card_input", "批量追加卡密", "card_input", "", "每行一张，区分大小写。重复卡密只导入一次。", max_length=64000, group_only=True),
-            b("clear_stock", "清空本群网页卡池", group_only=True),
-        ),
+        "上传商品卡密并设置熊币售价。成员在群内发送「购买 商品名」，从绑定的游戏账户付款，卡密由机器人私聊交付。",
+        (),
     ),
     FeatureSpec(
         "stats",
         "统计与签到",
-        "设置本群的签到命令、周期和默认奖励。",
+        "设置本群的签到命令、周期、积分奖励和回复文案。",
         (
             b("enabled", "启用统计和签到"),
-            choice("reward_backend", "签到方式", "inherit",
-                   (("inherit", "沿用 RCON 通联开关"), ("local", "本地签到 · 群积分"), ("card", "私聊发放游戏激活卡密"), ("rcon", "RCON 服务器签到")),
-                   "游戏激活卡密需在「礼品卡管理」导入并开启签到自动发卡。服务器货币奖励需开启 RCON 并绑定 SteamID。", group_only=True),
-            choice("server_reward", "服务器签到奖励", "amount",
-                   (("amount", "熊币 · amount"), ("coins", "机器人金币 · coins"),
-                    ("fragments", "碎片 · fragments")),
-                   "货币奖励直接发到绑定的游戏账户。", group_only=True),
             choice(
                 "schedule_mode",
                 "签到周期",
                 "daily",
-                (("daily", "每日签到"), ("weekly", "每周签到"), ("monthly", "每月签到"), ("streak", "连续签到")),
-                "每个周期可签到一次。",
+                SIGNIN_SCHEDULE_CHOICES,
+                "循环模式每天可签到一次。每月 30 日重置时，二月取最后一天。",
             ),
             s("signin_command", "签到命令", "签到", "多个命令用 | 分隔，如 签到|打卡。", 256),
             s(
@@ -459,13 +476,13 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
                 group_only=True,
             ),
             i("signin_base_reward", "基础奖励", 10, 0, 1_000_000),
-            i("signin_reward_3_days", "连续 3 天奖励", 30, 0, 1_000_000),
-            i("signin_reward_7_days", "连续 7 天奖励", 100, 0, 1_000_000),
-            i("signin_reward_14_days", "连续 14 天奖励", 200, 0, 1_000_000),
-            i("signin_reward_30_days", "连续 30 天奖励", 500, 0, 1_000_000),
+            i("signin_reward_3_days", "第 3 天起的奖励", 30, 0, 1_000_000),
+            i("signin_reward_7_days", "第 7 天起的奖励", 100, 0, 1_000_000),
+            i("signin_reward_14_days", "第 14 天起的奖励", 200, 0, 1_000_000),
+            i("signin_reward_30_days", "第 30 天起的奖励", 500, 0, 1_000_000),
             items("custom_rewards", "自定义奖励说明", [], "每行一条奖励规则说明。用于向成员展示，实际积分仍由 Windows 按签到奖励字段结算。"),
             items("signin_profiles", "多个签到方案", [], "设置普通签到的命令、周期和积分。"),
-            text("signin_message", "本地签到成功文案", SIGNIN_SUCCESS_TEMPLATE, "支持 {name}、{qq}、{reward}、{balance}、{count}、{month_count}、{week_count}、{streak}、{time}、{date}。服务器签到显示实际发放回执。"),
+            text("signin_message", "本地签到成功文案", SIGNIN_SUCCESS_TEMPLATE, "支持 {name}、{qq}、{reward}、{balance}、{count}、{month_count}、{week_count}、{streak}、{time}、{date}。"),
             text("signin_reset_success_message", "签到重置成功文案", "签到重置成功：{user_id} {date}（{detail}）。"),
             text("signin_reset_failure_message", "签到重置失败文案", "签到重置失败：{message}"),
             i("update_interval", "统计更新间隔（秒）", 300, 10, 86400),
@@ -500,7 +517,7 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
     FeatureSpec(
         "entertainment",
         "娱乐",
-        "提供时间、每日批量点赞、音乐名片、视频搜索、骰子、猜拳、随机选择、抛硬币、今日运势、幸运数字和答案之书等轻量群互动。每个项目可独立开关和设置命令；结果在 Windows 本地执行，不写入 Steam/游戏数据库。",
+        "提供时间、每日批量点赞、音乐名片、视频搜索、骰子、猜拳、随机选择、抛硬币、今日运势、幸运数字和答案之书等轻量群互动。每个项目可独立开关和设置命令；结果在 Windows 本地执行。",
         (
             b("enabled", "启用娱乐功能", False, "关闭后不处理娱乐命令；不会删除命令配置。"),
             b("time_enabled", "启用当前时间", True),
@@ -698,7 +715,7 @@ _MEMBER_IDENTITY_FIELDS: tuple[FieldSpec, ...] = (
         "member_name_prefix",
         "群名片全局前缀",
         "",
-        "填写后会先移除旧前缀，再重新生成一次群名片：已绑定 SteamID 的成员使用验证通过的游戏名，未绑定成员使用 QQ 昵称；例如 scum- + 张先生 = scum-张先生。清空此项并保存即可清除前缀并恢复未绑定成员自己的昵称，避免出现多个嵌套前缀。",
+        "填写后会替换群名片原有的前缀。例如填入「成员-」，张先生的群名片会显示为「成员-张先生」。清空并保存可移除前缀。",
         20,
     ),
     b(
@@ -804,6 +821,7 @@ FEATURE_SPECS = tuple(
 FEATURE_BY_KEY = {feature.key: feature for feature in FEATURE_SPECS}
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 COMMAND_FIELD_KEYS = {
+    "rcon_signin_command",
     "keyword",
     "keyword_command",
     "online_command",

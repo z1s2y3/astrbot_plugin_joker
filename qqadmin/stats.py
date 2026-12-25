@@ -1,3 +1,4 @@
+from calendar import monthrange
 import heapq
 import logging
 import re
@@ -10,12 +11,18 @@ from uuid import uuid4
 from .group_config import batch_update_group_data, get_group_data, set_group_data, update_group_data
 
 
+try:
+    from ..feature_catalog import SIGNIN_SCHEDULE_KEYS
+except ImportError:
+    from feature_catalog import SIGNIN_SCHEDULE_KEYS
+
+
 SIGNIN_HISTORY_LIMIT = 366
 logger = logging.getLogger(__name__)
 MAX_SIGNIN_RANKING_LIMIT = 100
 MAX_SIGNIN_REWARD = 1_000_000
 SIGNIN_PROFILE_RECORDS_KEY = "profile_records"
-_SIGNIN_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+_SIGNIN_PROFILE_ID_RE = re.compile(r"(?:[A-Za-z0-9_-]{1,48}|~rcon(?:-[a-z0-9_-]{1,40})?)")
 
 # Keep the original reward tiers as the fallback for groups that do not opt in
 # to a custom reward policy.
@@ -32,7 +39,7 @@ def _as_int(value, default: int = 0) -> int:
     """Convert legacy numeric values without letting malformed data break stats."""
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -175,6 +182,13 @@ def _rebuild_aggregate(aggregate: dict, profiles: dict, default_record: dict) ->
     return result
 
 
+def _advance_signin_revision(stats):
+    # The next heartbeat can arrive before an older in-flight upload.
+    stats["signin_revision"] = max(
+        time.time_ns() // 1000, _as_non_negative_int(stats.get("signin_revision")) + 1
+    )
+
+
 def _save_signin_member(group_id, user_id, signin_data, stats, member, user_stats):
     """Commit both rows or reject a concurrent change to the same player."""
 
@@ -190,6 +204,7 @@ def _save_signin_member(group_id, user_id, signin_data, stats, member, user_stat
         if current["users"].get(user_id) != stats["users"].get(user_id):
             raise RuntimeError("member statistics changed during update")
         current["users"][user_id] = user_stats
+        _advance_signin_revision(current)
         return current
 
     batch_update_group_data(
@@ -205,11 +220,21 @@ def _claim_details(record: dict, sign_date: str) -> dict:
     record_id = str(item.get("record_id", "") or "").strip()
     if not re.fullmatch(r"[a-f0-9]{32}", record_id):
         record_id = "legacy-" + sign_date.replace("-", "")
+    created_at = _as_non_negative_int(item.get("created_at"))
+    if created_at >= 1_000_000_000_000:
+        created_at //= 1000
     return {
         "record_id": record_id,
+        "reward_order": item.get("reward_order")
+        if re.fullmatch(r"joker-[a-f0-9]{32}", str(item.get("reward_order", "")))
+        else "",
+        "reward_day": _as_non_negative_int(item.get("reward_day")),
+        "reward_field": item.get("reward_field", "")
+        if item.get("reward_field") in ("amount", "coins", "fragments")
+        else "",
         "backend": str(item.get("backend", "legacy") or "legacy")[:16],
         "reward": _as_non_negative_int(item.get("reward", 0)),
-        "created_at": _as_non_negative_int(item.get("created_at")),
+        "created_at": created_at if created_at < 32_503_680_000 else 0,
     }
 
 
@@ -286,12 +311,24 @@ def save_signin_data(group_id: str, data: dict):
     set_group_data(group_id, "signin", data)
 
 
+def _signin_plan_name(profile_id, name):
+    if name and (
+        name != profile_id
+        or not re.fullmatch(r"~rcon.*|profile-[0-9a-f]{12}", profile_id)
+    ):
+        return str(name).strip()[:80]
+    if profile_id.startswith("~rcon"):
+        return "游戏签到"
+    return "历史方案" if profile_id else "默认签到"
+
+
 def get_recent_signin_records(
     group_id: str,
     *,
     profile_names: Mapping[str, str] | None = None,
     limit: int = 5000,
     user_id: str | None = None,
+    group_config: dict | None = None,
 ) -> list[dict]:
     """Return a bounded newest-first view of successful member sign-ins."""
     try:
@@ -305,7 +342,13 @@ def get_recent_signin_records(
     selected_user = str(user_id or "").strip()
     newest: list[tuple[str, int, int, dict]] = []
     sequence = count()
-    data = load_signin_data(group_id)
+    data = (
+        load_signin_data(group_id)
+        if group_config is None
+        else group_config.get("signin", {})
+    )
+    if not isinstance(data, dict):
+        return []
     if selected_user:
         data = {selected_user: data.get(selected_user, {})}
     for raw_user_id, raw_aggregate in data.items():
@@ -323,9 +366,9 @@ def get_recent_signin_records(
             if profile_id and not _SIGNIN_PROFILE_ID_RE.fullmatch(profile_id):
                 continue
             record = normalize_daily_signin_record(raw_record)
-            profile_name = str(
-                names.get(profile_id, profile_id or "默认签到") or "默认签到"
-            ).strip()[:80]
+            profile_name = _signin_plan_name(
+                profile_id, names.get(profile_id) or record.get("profile_name")
+            )
             user_name = str(aggregate.get("user_name", "") or "").strip()[:80]
             for sign_date in reversed(record["signin_history"]):
                 if len(newest) == maximum and sign_date < newest[0][0]:
@@ -386,6 +429,30 @@ def get_signin_reward(days: int, reward_config: dict | None = None) -> int:
     return rewards["base_reward"]
 
 
+def _reward_day(record, today, schedule, streak):
+    if schedule == "cycle30":
+        return record["total_days"] % 30 + 1
+    if schedule == "streak30":
+        return (streak - 1) % 30 + 1
+    if schedule == "month30":
+        boundary = today.replace(day=min(30, monthrange(today.year, today.month)[1]))
+        if today < boundary:
+            previous = today.replace(day=1) - timedelta(days=1)
+            boundary = previous.replace(day=min(30, previous.day))
+        start, end = boundary.isoformat(), today.isoformat()
+        return 1 + sum(start <= day < end for day in record["signin_history"])
+    return streak
+
+
+def _reward_generation(record, today, schedule):
+    resets = record.get("reward_resets")
+    if isinstance(resets, dict):
+        for day in sorted(resets, reverse=True):
+            if _same_signin_period(day, today, schedule):
+                return resets[day]
+    return ""
+
+
 def preview_signin_reward(
     group_id: str,
     user_id: str,
@@ -408,7 +475,7 @@ def preview_signin_reward(
 
     record = _record_for_profile(aggregate, profile_id)
     schedule_mode = str(policy.get("schedule_mode", "daily") or "daily").strip().lower()
-    if schedule_mode not in {"daily", "weekly", "monthly", "streak", "custom"}:
+    if schedule_mode not in SIGNIN_SCHEDULE_KEYS:
         schedule_mode = "daily"
     if _same_signin_period(record.get("last_signin"), current_date, schedule_mode):
         period_label = {"weekly": "本周", "monthly": "本月"}.get(schedule_mode, "今天")
@@ -420,10 +487,13 @@ def preview_signin_reward(
             "sign_date": current_date.isoformat(),
         }
     consecutive_days = calculate_next_consecutive_days(record, current_date)
+    reward_day = _reward_day(record, current_date, schedule_mode, consecutive_days)
     return {
         "success": True,
         "code": "preview",
-        "reward": get_signin_reward(consecutive_days, reward_config),
+        "reward_day": reward_day,
+        "reward": get_signin_reward(reward_day, reward_config),
+        "reward_generation": _reward_generation(record, current_date, schedule_mode),
         "consecutive_days": consecutive_days,
         "sign_date": current_date.isoformat(),
         "profile_id": profile_id,
@@ -497,6 +567,12 @@ def reset_signin(
             "message": "该签到记录已更新，请刷新记录列表后重试。",
         }
 
+    # Keep the removed claim identity independently of the visible history.
+    # This creates one new payout per authorized reset and survives bot restarts.
+    resets = selected.get("reward_resets")
+    resets = dict(resets) if isinstance(resets, dict) else {}
+    resets[date_value] = details["record_id"]
+    selected["reward_resets"] = {day: resets[day] for day in sorted(resets)[-SIGNIN_HISTORY_LIMIT:]}
     previous_latest = selected["last_signin"]
     selected["signin_history"] = [
         value for value in selected["signin_history"] if value != date_value
@@ -537,7 +613,7 @@ def reset_signin(
             return {
                 "success": False,
                 "code": "insufficient_points",
-                "message": "当前积分不足以撤回原奖励。可选择「仅记录」保留积分。",
+                "message": "当前积分不足以撤回原奖励。可勾选「保留积分」或在指令末尾加「仅记录」。",
             }
         removed_points = details["reward"]
         user_stats["points"] = before_points - removed_points
@@ -556,6 +632,8 @@ def reset_signin(
         "sign_date": date_value,
         "profile_id": profile_id,
         "record_id": details["record_id"],
+        "profile_name": _signin_plan_name(profile_id, selected.get("profile_name")),
+        "reward_order": details["reward_order"],
         "backend": details["backend"],
         "removed_points": removed_points,
         "before_points": before_points,
@@ -572,6 +650,7 @@ def reset_signin_with_log(
     profile_id=None,
     record_id="",
     remove_reward=True,
+    request_id="",
 ):
     """Run the same audited, single-record operation for chat and web actions."""
     from .audit import add_operation_log
@@ -584,22 +663,43 @@ def reset_signin_with_log(
         remove_reward=remove_reward,
         signin_policy={"profile_id": profile_id} if profile_id is not None else {},
     )
+    if request_id and not result["success"]:
+
+        def remember_failure(raw):
+            stats = _normalize_stats_payload(raw)
+            _advance_signin_revision(stats)
+            raw_errors = stats.get("reset_errors")
+            errors = dict(raw_errors) if isinstance(raw_errors, dict) else {}
+            errors[request_id] = result["message"][:160]
+            stats["reset_errors"] = dict(list(errors.items())[-32:])
+            return stats
+
+        try:
+            update_group_data(group_id, "stats", remember_failure)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            logger.exception(
+                "Unable to save sign-in reset error for group %s", group_id
+            )
     plan = result.get("profile_id", profile_id) or "默认"
     if result.get("success"):
         if result["backend"] == "rcon":
-            detail = "保留服务器发放流水，本期补签只核对原流水"
+            detail = "已发货币保留，下次签到将重新发放奖励"
         elif result["backend"] == "card":
-            detail = "保留已发卡密，本期补签不会再分配一张"
+            detail = "历史已发卡密保留"
         elif result["backend"] == "legacy":
             detail = "历史记录缺少奖励明细，保留原奖励"
         elif not remove_reward:
             detail = "仅重置记录，保留原积分"
         else:
             detail = f"已撤回 {result['removed_points']} 积分"
-        result["message"] = f"方案 {plan}，{detail}"
+        result["message"] = f"「{result['profile_name']}」已重置，{detail}"
     action = "重置签到" if result["success"] else "重置签到失败"
+    if result.get("backend") == "rcon" or str(plan).startswith("~rcon"):
+        action = f"RCON {action}"
     reason = f"{sign_date} | {plan} | {result['message']}"
-    if result["success"]:
+    if result.get("reward_order"):
+        reason += f" | 原发奖流水 {result['reward_order']}"
+    elif result["success"] and result.get("backend") == "local":
         reason += f" | 积分 {result['before_points']} → {result['after_points']}"
     try:
         add_operation_log(
@@ -633,12 +733,15 @@ def signin(
     signin_policy: dict | None = None,
     database_adapter: object | None = None,
     backend: str | None = None,
+    reward_field: str = "",
+    payout_preview: dict | None = None,
+    reward_order: str = "",
 ) -> dict:
     """签到"""
     signin_data = load_signin_data(group_id)
     stats = load_stats(group_id)
 
-    current_date = _current_local_date()
+    current_date = date.fromisoformat(payout_preview["sign_date"]) if payout_preview else _current_local_date()
     today = current_date.isoformat()
     now = int(time.time())
 
@@ -654,7 +757,7 @@ def signin(
     )
     default_record = _record_for_profile(aggregate_user_data)
     user_data = _record_for_profile(aggregate_user_data, profile_id)
-    requested_backend = backend if backend in ("rcon", "card") else "local"
+    requested_backend = "rcon" if backend == "rcon" else "local"
     # Sender display-name fields differ between adapters.  Prefer the current
     # event value, then retain an administratively stored name from either
     # persistence store instead of replacing it with an empty string.
@@ -665,12 +768,15 @@ def signin(
         or str(user_stats.get("user_name", "") or "").strip()
     )
     schedule_mode = str(policy.get("schedule_mode", "daily") or "daily").strip().lower()
-    if schedule_mode not in {"daily", "weekly", "monthly", "streak", "custom"}:
+    if schedule_mode not in SIGNIN_SCHEDULE_KEYS:
         schedule_mode = "daily"
     daily_status = get_daily_signin_status(user_data, current_date)
     period_signed = _same_signin_period(
         user_data.get("last_signin"), current_date, schedule_mode
     )
+    later_claim = bool(payout_preview and user_data["last_signin"] > today)
+    if later_claim:
+        period_signed = any(_same_signin_period(day, current_date, schedule_mode) for day in user_data["signin_history"])
     if period_signed:
         period_label = {"weekly": "本周", "monthly": "本月"}.get(schedule_mode, "今天")
         return {
@@ -683,7 +789,16 @@ def signin(
         }
 
     consecutive_days = calculate_next_consecutive_days(user_data, current_date)
-    reward = get_signin_reward(consecutive_days, reward_config)
+    reward_day = _reward_day(user_data, current_date, schedule_mode, consecutive_days)
+    reward = get_signin_reward(reward_day, reward_config)
+    if payout_preview:
+        if (
+            payout_preview["profile_id"] != profile_id
+            or payout_preview.get("reward_generation", "") != _reward_generation(user_data, current_date, schedule_mode)
+        ):
+            return {"success": False, "message": "该笔签到已变更，请重新签到。"}
+        reward = payout_preview["reward"]
+        reward_day = payout_preview["reward_day"]
 
     database_result = {}
     database_total_days = daily_status["total_days"] + 1
@@ -697,14 +812,25 @@ def signin(
             "user_name": resolved_user_name,
         }
     )
+    if later_claim:
+        # Delivery can finish after a newer period's sign-in, particularly at midnight.
+        updated_signin["last_signin"] = user_data["last_signin"]
+        updated_signin["consecutive_days"] = max(user_data["consecutive_days"], _recent_streak(updated_signin["signin_history"]))
+    if policy.get("profile_name"):
+        updated_signin["profile_name"] = str(policy["profile_name"])[:80]
     details = updated_signin.get("claim_details")
     details = dict(details) if isinstance(details, dict) else {}
     details[today] = {
         "record_id": uuid4().hex,
+        "reward_day": reward_day,
         "backend": requested_backend,
-        "reward": 1 if requested_backend == "card" else reward,
+        "reward": reward,
         "created_at": now,
     }
+    if requested_backend == "rcon" and reward_field in ("amount", "coins", "fragments"):
+        details[today]["reward_field"] = reward_field
+        if re.fullmatch(r"joker-[a-f0-9]{32}", reward_order):
+            details[today]["reward_order"] = reward_order
     retained_dates = set(updated_signin["signin_history"])
     updated_signin["claim_details"] = {
         key: value for key, value in details.items() if key in retained_dates
@@ -760,6 +886,7 @@ def signin(
         "reward": reward,
         "profile_id": profile_id,
         "profile_name": str(policy.get("profile_name", "") or "")[:80],
+        "reward_day": reward_day,
     }
     return result
 
@@ -862,6 +989,76 @@ def get_signin_ranking(group_id: str, limit: int = 10) -> list:
         {"rank": index, **entry}
         for index, entry in enumerate(ranking[:_normalize_signin_ranking_limit(limit)], 1)
     ]
+
+
+def get_local_signin_summary(
+    group_id: str, limit: int = 100, *, group_config: dict | None = None
+) -> tuple[dict, list]:
+    """Project QQ sign-ins for the portal without modifying the shared claim ledger."""
+    if group_config is None:
+        users = load_stats(group_id)["users"]
+        claims = load_signin_data(group_id)
+    else:
+        users = _normalize_stats_payload(group_config.get("stats"))["users"]
+        claims = group_config.get("signin")
+        claims = claims if isinstance(claims, dict) else {}
+    today = _current_local_date().isoformat()
+    ranking = []
+    today_signins = 0
+    for user_id in dict.fromkeys((*users, *claims)):
+        stats = _normalize_user_stats(users.get(user_id))
+        aggregate = normalize_daily_signin_record(claims.get(user_id))
+        profiles = aggregate.get(SIGNIN_PROFILE_RECORDS_KEY)
+        profiles = profiles if isinstance(profiles, dict) else {}
+        local_today = False
+        game_count = 0
+        for profile_id, raw in [
+            ("", _record_for_profile(aggregate)),
+            *profiles.items(),
+        ]:
+            record = normalize_daily_signin_record(raw)
+            if str(profile_id).startswith("~rcon"):
+                game_count += max(record["total_days"], len(record["signin_history"]))
+                continue
+            # Older releases could deliver a game reward under a regular profile.
+            details = record.get("claim_details")
+            details = details if isinstance(details, dict) else {}
+            game_dates = {
+                day
+                for day, claim in details.items()
+                if isinstance(claim, dict) and claim.get("backend") == "rcon"
+            }
+            game_count += len(game_dates)
+            local_today |= today in record["signin_history"] and today not in game_dates
+        recorded = stats.get(
+            "signin_count", stats.get("total_signins", aggregate["total_days"])
+        )
+        count = max(0, _as_non_negative_int(recorded) - game_count)
+        points = _as_int(stats.get("points"))
+        has_reset = aggregate.get("reward_resets") or any(
+            isinstance(record, dict) and record.get("reward_resets")
+            for record in [aggregate.get("default_record"), *profiles.values()]
+        )
+        if (game_count or has_reset) and not (count or points or local_today):
+            continue
+        today_signins += int(local_today)
+        ranking.append(
+            {
+                "user_id": user_id,
+                "user_name": stats.get("user_name", ""),
+                "points": points,
+                "signin_count": count,
+            }
+        )
+    ranking.sort(key=lambda item: item["points"], reverse=True)
+    total_points = sum(row["points"] for row in ranking)
+    group = {
+        "total_users": len(ranking),
+        "today_signins": today_signins,
+        "total_points": total_points,
+        "avg_points": int(total_points / len(ranking)) if ranking else 0,
+    }
+    return group, ranking[:limit]
 
 
 def get_ranking(group_id: str, limit: int = 10) -> list:

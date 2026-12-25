@@ -7,6 +7,17 @@
   <span class="pill {{ 'active' if target_user.is_active else 'expired' }}">{{ '有效账号' if target_user.is_active else '禁止登录' }}</span>
 </section>
 
+<section class="panel">
+  <div class="section-heading"><h2>账号数据</h2></div>
+  <div class="summary-grid">
+    <div><strong>{{ counts.configs }} / {{ counts.groups }}</strong><span>已有配置的群 / 绑定群</span></div>
+    <div><strong>{{ counts.features }}</strong><span>各群功能配置</span></div>
+    <div><strong>{{ counts.replies }}</strong><span>群回复图片</span></div>
+    <div><strong>{{ counts.themes }}</strong><span>个人背景图片</span></div>
+    <div><strong>{{ counts.feedback }}</strong><span>反馈记录</span></div>
+  </div>
+</section>
+
 <div class="dashboard-columns">
   <section class="panel">
     <div class="section-heading"><div><h2>角色与状态</h2><p>不能停用或降级当前管理员自己。</p></div></div>

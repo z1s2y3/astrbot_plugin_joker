@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.532",
+    [string]$Version = "1.11.558",
     [string]$ArchiveSuffix = "windows-plugin",
     [switch]$PreservePreviousReleases
 )
@@ -80,9 +80,11 @@ try {
             "astrbot_plugin_joker/auth/__init__.py",
             "astrbot_plugin_joker/qqadmin/ollama_reply.py",
             "astrbot_plugin_joker/qqadmin/web_sync.py",
+            "astrbot_plugin_joker/scum/rcon_draw.py",
             "astrbot_plugin_joker/web_client/__init__.py",
             "astrbot_plugin_joker/web_client/portal_secrets.py",
             "astrbot_plugin_joker/web_client/feature_schema.py",
+            "astrbot_plugin_joker/web_client/rcon_draw_config.py",
             "astrbot_plugin_joker/web_client/sync_projection.py"
         )
         $missing = @($required | Where-Object { $_ -notin $entryNames })

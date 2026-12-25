@@ -1,0 +1,18 @@
+<div class="signin-recent" data-signin-results="{{ 'rcon-signin' if record_panel and record_panel.game else 'feature-stats' }}">
+  {% if record_panel and not record_panel.game and stats_summary.available %}
+    <p>今日签到 <strong>{{ stats_summary.group.today_signins }}</strong> 人　累计积分 <strong>{{ stats_summary.group.total_points }}</strong></p>
+  {% endif %}
+  {% if record_panel and record_panel.recent and (current_user.is_admin or can_edit) %}
+    <h4>最近签到 <small>北京时间</small></h4>
+    <ul>
+      {% for row in record_panel.recent %}
+      <li>
+        <time>{{ row.time_text or row.sign_date }}</time>
+        <span>{{ row.user_name or row.user_id }}</span>
+        <span>{{ row.profile_name }}</span>
+        <strong>{{ '重置中…' if row.reset_pending else row.reward_text }}</strong>
+      </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</div>

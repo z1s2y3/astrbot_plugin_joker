@@ -125,6 +125,7 @@
     const range = field.type === "number" && (field.min !== "" || field.max !== "");
     if (!range && !(field.maxLength > 0)) return;
     let hint = field.parentElement.querySelector(".field-limit");
+    if (hint?.hasAttribute("data-static-limit")) return;
     if (!hint) { hint = document.createElement("small"); hint.className = "field-limit"; field.insertAdjacentElement("afterend", hint); }
     hint.textContent = range ? `允许范围：${field.min || "不限"}–${field.max || "不限"}${!field.step || field.step === "1" ? "，须为整数" : ""}` : `最多 ${field.maxLength} 字`;
   });

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.11.532",
+    [string]$Version = "1.11.558",
     [switch]$PreservePreviousReleases
 )
 

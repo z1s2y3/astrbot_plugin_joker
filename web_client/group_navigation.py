@@ -1,7 +1,7 @@
 """Shared, three-domain directory for group and global configuration pages."""
 
 FEATURE_LABELS = {
-    "stats": "签到与积分",
+    "stats": "本地签到设置",
     "sub_admin": "分群管理员",
     "timed_message": "定时任务",
     "entertainment": "娱乐总设置",
@@ -41,12 +41,12 @@ GROUP_DOMAINS = (
     ),
     (
         "rcon-data", "RCON 数据", "plug", (
-            ("服务器连接", ("rcon", "bunker_calculator")),
+            ("服务器连接", ("rcon", ("rcon-commands", "游戏与绑定指令"), ("rcon-permissions", "发放与查单权限"), "bunker_calculator")),
             ("玩家与绑定", (
                 ("steam-binding", "SteamID 绑定设置"),
                 ("steam-bindings", "SteamID 绑定列表"),
             )),
-            ("游戏奖励", ("gift_stock",)),
+            ("游戏奖励", (("rcon-signin", "游戏签到设置"), ("rcon-signin-records", "游戏签到记录"), ("rcon-draw", "抽奖"), "gift_stock")),
             ("操作与异常日志", (("rcon-logs", "RCON 与 SteamID 日志"),)),
         ),
     ),
@@ -76,6 +76,7 @@ def group_navigation(features, can_view_console=False, clone_sources=(), *, glob
     remaining = {item["spec"].key: item for item in features}
     entertainment = remaining.get("entertainment")
     stats = remaining.get("stats")
+    rcon = remaining.get("rcon")
     domains = []
     for domain_key, title, icon, sections in GROUP_DOMAINS:
         visible_sections = []
@@ -88,8 +89,14 @@ def group_navigation(features, can_view_console=False, clone_sources=(), *, glob
                         entries.append(("feature-" + key, FEATURE_LABELS.get(key, item["spec"].label), item))
                     continue
                 if global_only:
+                    if key[0] == "steam-binding" and stats:
+                        entries.append((*key, stats))
                     continue
                 target, label = key
+                if target in {"rcon-commands", "rcon-permissions"} and not rcon:
+                    continue
+                if target.startswith(("rcon-signin", "rcon-draw")) and not (stats if target.endswith("records") else rcon):
+                    continue
                 if target == "console-log" and not can_view_console:
                     continue
                 if target == "clone-config" and not clone_sources:
