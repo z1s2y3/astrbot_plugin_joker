@@ -17,13 +17,13 @@
           <h3>{{ pool.name }}</h3>
           <p>群内发送 <code>{{ pool.command.split('|')[0] }}</code> 参与</p>
         </div>
-        <span class="pill{% if pool.enabled %} active{% endif %}">{{ '已启用' if pool.enabled else '已停用' }}</span>
+        <span class="pill{% if pool.enabled and probability.total %} active{% endif %}">{% if not pool.enabled %}已停用{% elif not pool.awards %}待添加奖品{% elif not probability.total %}待设置概率{% else %}已启用{% endif %}</span>
       </header>
 
       <div class="rcon-draw-summary" aria-label="奖池规则摘要">
         <div><strong>{{ pool.fee }}</strong><span>熊币 / 次</span></div>
         <div><strong>{{ pool.daily_limit if pool.daily_limit else '不限' }}</strong><span>每日次数</span></div>
-        <div><strong>{{ '%.2f'|format(probability.total / 100) }}%</strong><span>中奖概率</span></div>
+        <div><strong>{{ '%.2f'|format(probability.total / 100) }}%</strong><span>配置中奖率</span></div>
         <div><strong>{{ pool.get('awards', [])|length }}</strong><span>奖品</span></div>
       </div>
 
@@ -45,7 +45,13 @@
       </details>
 
       <div class="rcon-draw-awards">
-        <div class="rcon-draw-awards-heading"><div><h4>奖品</h4><p>中奖概率合计 {{ '%.2f'|format(probability.total / 100) }}%，其余为未中奖。</p></div></div>
+        <div class="rcon-draw-awards-heading"><div><h4>奖品</h4>
+          {% if probability.total %}
+          <p>未中奖概率 {{ '%.2f'|format((10000 - probability.total) / 100) }}%。限量奖品发完后，其概率计入未中奖。全部发完后暂停扣费。</p>
+          {% else %}
+          <p>请添加奖品并设置中奖概率。当前奖池暂停扣费。</p>
+          {% endif %}
+        </div></div>
         {% for award in pool.get('awards', []) %}
         <details class="rcon-draw-award-card">
           <summary><span><strong>{{ award.name }}</strong><small>{{ '%.2f'|format(award.probability_bp / 100) }}% · {{ '卡密' if award.kind == 'code' else '人工发放' }} · 上限 {{ award.win_limit if award.win_limit else '不限' }}</small></span><span class="chevron" aria-hidden="true">⌄</span></summary>
@@ -59,7 +65,7 @@
                 <label>中奖次数上限<input name="win_limit" type="number" min="0" max="1000000" value="{{ award.win_limit }}" required><small>0 表示不限次数</small></label>
               </div>
               <label>奖品介绍<input name="description" value="{{ award.description }}" maxlength="200"></label>
-              {% if award.kind == 'code' %}<label>追加卡密<textarea name="code_input" rows="2" maxlength="64000" placeholder="每行一条，留空则保留已配置卡密"></textarea><small>已配置 {{ award.codes|length }} 条；中奖后私聊发送。</small></label>{% endif %}
+              <label>追加卡密<textarea name="code_input" rows="2" maxlength="64000" placeholder="每行一条，留空保留原卡密"></textarea><small>选择卡密类型后生效，已配置 {{ award.codes|length }} 条。中奖后私聊发送。</small></label>
               <div class="form-submit-row"><button class="button secondary small" type="submit">保存奖品</button></div>
             </fieldset>
           </form>

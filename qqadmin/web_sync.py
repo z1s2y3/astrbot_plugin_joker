@@ -3535,19 +3535,22 @@ class PortalSyncClient:
     async def _send_liveness_heartbeat(
         self,
         game_authorizations: dict[str, dict],
-        auth_source_complete: bool,
+        game_auth_source_complete: bool,
     ) -> None:
         """Refresh portal liveness without waiting for a full sync transaction."""
         if not self._heartbeat_supported:
             return
         game_auth = [
-            {"group_id": str(group_id), "auth": auth}
+            {
+                "group_id": str(group_id),
+                "auth": _game_authorization_payload_from_info(auth, self.card_pepper),
+            }
             for group_id, auth in game_authorizations.items()
             if self._valid_failure_group_id(group_id) and isinstance(auth, dict)
         ]
         payload = {
             "client_id": self.client_id,
-            "auth_source_complete": bool(auth_source_complete),
+            "game_auth_source_complete": bool(game_auth_source_complete and len(game_auth) <= 5000),
             "game_auth": game_auth[:5000],
         }
         try:
@@ -3617,7 +3620,7 @@ class PortalSyncClient:
     async def sync_once(self) -> dict[str, Any]:
         groups, configs_complete, configs_readable = _load_group_configs_for_sync()
         authorizations, auth_complete = _load_authorizations_for_sync()
-        game_authorizations, game_auth_complete = {}, False
+        game_authorizations, game_auth_complete = _load_game_authorizations_for_sync()
         # Configuration and authorization are two independent local sources.
         # A damaged auth.json must not block a readable group configuration
         # (otherwise every web pull remains stuck at "等待连接"), but it must
@@ -3652,7 +3655,7 @@ class PortalSyncClient:
         local_group_ids = set(group_ids)
         await self._send_liveness_heartbeat(
             game_authorizations,
-            auth_source_complete,
+            game_auth_complete,
         )
         if config_source_complete and callable(self.local_group_ids_callback):
             try:
@@ -3811,9 +3814,7 @@ class PortalSyncClient:
                     include_auth=auth_source_complete,
                     auth_info=authorizations.get(group_id) if auth_source_complete else None,
                     include_game_auth=game_auth_complete,
-                    game_auth_info=(
-                        game_authorizations.get(group_id) if game_auth_complete else None
-                    ),
+                    game_auth_info=game_authorizations.get(group_id, {}),
                 )
         if config_source_complete and auth_source_complete:
             # Keep manually authorized groups visible even when their config
@@ -3829,7 +3830,7 @@ class PortalSyncClient:
                     include_auth=True,
                     auth_info=authorizations.get(group_id),
                     include_game_auth=game_auth_complete,
-                    game_auth_info=game_authorizations.get(group_id),
+                    game_auth_info=game_authorizations.get(group_id, {}),
                 )
         if game_auth_complete:
             # Game authorization is independent from the QQ management card.
@@ -3862,7 +3863,7 @@ class PortalSyncClient:
                     include_auth=True,
                     auth_info=auth_info,
                     include_game_auth=game_auth_complete,
-                    game_auth_info=game_authorizations.get(group_id),
+                    game_auth_info=game_authorizations.get(group_id, {}),
                 )
         if current_groups:
             self._last_sync_group_ids = tuple(sorted(current_groups))

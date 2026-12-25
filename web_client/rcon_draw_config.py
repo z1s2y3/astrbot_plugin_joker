@@ -117,14 +117,16 @@ def normalize_award(raw, previous=None):
     if not isinstance(codes, list):
         raise ValueError("卡密格式无效")
     cleaned_codes = []
+    seen_codes = set()
     for number, value in enumerate(codes, 1):
         code = str(value or "").strip()
         if not code:
             continue
         if len(code) > MAX_CODE_LENGTH or not code.isprintable():
             raise ValueError(f"第 {number} 行卡密无效，每条最多 {MAX_CODE_LENGTH} 个可打印字符")
-        if code in cleaned_codes:
+        if code in seen_codes:
             raise ValueError("同一奖品的卡密不能重复")
+        seen_codes.add(code)
         cleaned_codes.append(code)
     if len(cleaned_codes) > MAX_CODES:
         raise ValueError(f"每个奖品最多设置 {MAX_CODES} 条卡密")
@@ -162,6 +164,7 @@ def validate_modules(raw):
         "当前时间", "赞我", "点赞", "点歌", "搜索视频", "骰子", "猜拳", "随机", "抛硬币",
         "今日运势", "幸运数字", "答案之书", "选歌",
     }
+    reserved = {value.casefold() for value in reserved}
     for raw_pool in raw:
         if not isinstance(raw_pool, dict):
             raise ValueError("奖池资料格式无效")
@@ -172,7 +175,7 @@ def validate_modules(raw):
         pool_names.add(pool["name"].casefold())
         for alias in pool["command"].split("|"):
             token = alias.casefold()
-            if token in commands or token in {value.casefold() for value in reserved}:
+            if token in commands or token in reserved:
                 raise ValueError(f"抽奖指令「{alias}」与其他指令重复")
             commands.add(token)
         awards = raw_pool.get("awards", [])
@@ -216,7 +219,8 @@ def draw_modules_for_view(settings):
 def store_draw_modules(settings, previous=None, *, encrypt=True):
     settings = settings if isinstance(settings, dict) else {}
     previous = previous if isinstance(previous, dict) else {}
-    modules = validate_modules(settings.get("draw_modules", draw_modules_for_view(previous)))
+    modules = (validate_modules(settings["draw_modules"])
+               if "draw_modules" in settings else draw_modules_for_view(previous))
     result = {key: deepcopy(value) for key, value in settings.items() if key not in {"draw_modules", "draw_modules_cipher"}}
     if encrypt:
         if modules:

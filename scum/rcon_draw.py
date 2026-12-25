@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from .gift_inventory import card_id
 from .rcon import RconError, RconReceipt, _WriteRejected
@@ -16,6 +17,9 @@ from .signin import _ledger, fingerprint
 
 ZONE = timezone(timedelta(hours=8))
 MAX_BALANCE = 9_007_199_254_740_991
+# One worker can receive the same QQ event from several bot accounts.
+# Serialize payment and settlement for each pool, without holding SQLite over I/O.
+_pool_locks = WeakValueDictionary()
 
 
 def _schema(db):
@@ -43,6 +47,10 @@ def _schema(db):
         created_at INTEGER NOT NULL
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS rcon_draw_member_day ON rcon_draw_orders(scope_id,member,day,state)")
+    db.execute("""CREATE INDEX IF NOT EXISTS rcon_draw_prize_wins
+                  ON rcon_draw_orders(scope_id,pool_id,prize_id) WHERE state='won'""")
+    db.execute("""CREATE TABLE IF NOT EXISTS rcon_draw_retries (
+        message_order TEXT PRIMARY KEY, original_order TEXT NOT NULL)""")
     columns = {row[1] for row in db.execute("PRAGMA table_info(rcon_draw_orders)")}
     if "delivery_token" not in columns:
         db.execute("ALTER TABLE rcon_draw_orders ADD COLUMN delivery_token TEXT")
@@ -56,15 +64,37 @@ def _database(folder):
     return folder
 
 
-def _create_order(folder, order_id, group, member, steam, pool, address):
+def _create_order(folder, order_id, group, member, steam, pool, address, *, check_prizes=False):
     with _ledger(_database(folder)) as db:
         db.row_factory = sqlite3.Row
         _schema(db)
-        current = db.execute("SELECT * FROM rcon_draw_orders WHERE order_id=?", (order_id,)).fetchone()
+        current = db.execute(
+            """SELECT * FROM rcon_draw_orders WHERE order_id=COALESCE(
+                (SELECT original_order FROM rcon_draw_retries WHERE message_order=?), ?
+            )""", (order_id, order_id),
+        ).fetchone()
         if current:
             if current["scope_id"] != group or current["member"] != member or current["pool_id"] != pool["id"]:
                 raise RconError("本条消息已经关联另一笔抽奖，请重新发送新的指令。")
+            if current["state"] in {"ready", "debit", "paid"} and current["steam"] != steam:
+                raise RconError(f"抽奖绑定已变更，请联系管理员查询流水 {current['order_id']}。")
+            if check_prizes and current["state"] == "ready":
+                _check_prizes(db, group, pool)
             return dict(current)
+        if check_prizes:
+            pending = db.execute(
+                """SELECT * FROM rcon_draw_orders WHERE scope_id=? AND member=? AND pool_id=?
+                   AND state IN ('ready','debit','paid','review') ORDER BY created_at LIMIT 1""",
+                (group, member, pool["id"]),
+            ).fetchone()
+            if pending:
+                if pending["steam"] != steam or pending["address"] != address or pending["state"] == "review":
+                    raise RconError(f"上次抽奖待核对，请联系管理员查询流水 {pending['order_id']}。")
+                if pending["state"] == "ready":
+                    _check_prizes(db, group, pool)
+                db.execute("INSERT INTO rcon_draw_retries VALUES(?,?)", (order_id, pending["order_id"]))
+                return dict(pending)
+            _check_prizes(db, group, pool)
         day = datetime.now(ZONE).date().isoformat()
         limit = int(pool.get("daily_limit", 0) or 0)
         if limit:
@@ -92,18 +122,20 @@ def _order(folder, order_id):
 def _save_order(folder, order_id, state, *, expected=None):
     with _ledger(_database(folder)) as db:
         _schema(db)
-        if expected is None:
-            db.execute("UPDATE rcon_draw_orders SET state=? WHERE order_id=?", (state, order_id))
-        else:
-            db.execute("UPDATE rcon_draw_orders SET state=?,expected_balance=? WHERE order_id=?", (state, expected, order_id))
+        db.execute(
+            """UPDATE rcon_draw_orders SET state=?, expected_balance=COALESCE(?,expected_balance)
+               WHERE order_id=? AND state IN ('ready','debit','paid')""",
+            (state, expected, order_id),
+        )
 
 
-async def _charge(channel, folder, order):
+async def _charge(channel, folder, order, pool):
     order_id, steam = order["order_id"], order["steam"]
     if channel.address != order["address"]:
         await asyncio.to_thread(_save_order, folder, order_id, "review")
         return RconReceipt(order_id, "review", "抽奖期间 RCON 连接发生变化，请管理员核对原扣款流水。")
-    if order["state"] == "ready":
+    new_charge = order["state"] == "ready"
+    if new_charge:
         try:
             player = await channel.player(steam, writable="amount")
             balance = str(player.get("amount", ""))
@@ -111,7 +143,7 @@ async def _charge(channel, folder, order):
                 raise RconError("熊币余额无效，请联系管理员核对服务器数据。")
             if int(balance) < order["fee"]:
                 raise RconError(f"熊币余额不足，本次抽奖需要 {order['fee']} 熊币，当前余额为 {balance}。")
-        except RconError as exc:
+        except RconError:
             await asyncio.to_thread(_save_order, folder, order_id, "declined")
             raise
         await asyncio.to_thread(_save_order, folder, order_id, "debit", expected=balance)
@@ -132,6 +164,8 @@ async def _charge(channel, folder, order):
             if str(exc) != "request_not_found":
                 raise
         if result is None:
+            if not new_charge:
+                await asyncio.to_thread(_check_retry_prizes, folder, order, pool)
             before = int(order["expected_balance"])
             result = await channel.request(
                 "/player/update",
@@ -156,7 +190,11 @@ async def _charge(channel, folder, order):
         await asyncio.to_thread(_save_order, folder, order_id, "review")
         return RconReceipt(order_id, "review", "抽奖扣款流水冲突，请管理员核对原流水。")
     except RconError as exc:
-        return RconReceipt(order_id, "unknown", f"抽奖扣款结果待确认，暂未开奖。请管理员核对流水 {order_id}。", str(exc))
+        return RconReceipt(
+            order_id, "unknown",
+            f"抽奖扣款待确认，请稍后再次发送本奖池指令查询原流水 {order_id}。",
+            str(exc),
+        )
     if receipt.state == "succeeded":
         await asyncio.to_thread(_save_order, folder, order_id, "paid")
         return None
@@ -164,33 +202,71 @@ async def _charge(channel, folder, order):
         await asyncio.to_thread(_save_order, folder, order_id, "declined")
     elif receipt.state == "review":
         await asyncio.to_thread(_save_order, folder, order_id, "review")
+    if receipt.state in {"queued", "running"}:
+        return RconReceipt(order_id, receipt.state, "抽奖扣款处理中，请稍后再次发送本奖池指令查询结果。")
     return RconReceipt(order_id, receipt.state, receipt.message)
 
 
+def _check_prizes(db, group, pool):
+    if type(pool.get("fee")) is not int or not 1 <= pool["fee"] <= 1_000_000_000:
+        raise RconError("奖池费用配置无效，本次未扣费。")
+    total = 0
+    for prize in pool.get("awards", []):
+        if not isinstance(prize, dict) or not prize.get("id") or not prize.get("name"):
+            raise RconError("奖品信息不完整，本次未扣费。")
+        probability = prize.get("probability_bp")
+        if type(probability) is not int or probability < 0 or prize.get("kind") not in {"code", "manual"}:
+            raise RconError("奖品配置无效，本次未扣费。")
+        total += probability
+    if total > 10_000:
+        raise RconError("奖品概率合计超过 100%，本次未扣费。")
+    if not total or not _available_prizes(db, {"scope_id": group}, pool):
+        raise RconError("本奖池暂无可抽取的奖品，本次未扣费，也不占用抽奖次数。")
+
+
+def _check_retry_prizes(folder, order, pool):
+    # A retry may arrive long after a timeout. Never submit a new write
+    # against a depleted pool while resolving an earlier request.
+    with _ledger(_database(folder)) as db:
+        _schema(db)
+        _check_prizes(db, order["scope_id"], pool)
+
+
+def _unclaimed_codes(db, codes):
+    # Batch lookups stay within SQLite's parameter limit even for a full import.
+    available = []
+    for offset in range(0, len(codes), 500):
+        batch = {card_id(code): code for code in codes[offset:offset + 500] if code}
+        if not batch:
+            continue
+        placeholders = ",".join("?" for _ in batch)
+        used = {row[0] for row in db.execute(
+            f"SELECT card FROM claims WHERE card IN ({placeholders})", tuple(batch)
+        )}
+        available.extend((code, key) for key, code in batch.items() if key not in used)
+    return available
+
+
 def _available_prizes(db, order, pool):
+    wins = dict(db.execute(
+        """SELECT prize_id, COUNT(*) FROM rcon_draw_orders
+           WHERE scope_id=? AND pool_id=? AND state='won' GROUP BY prize_id""",
+        (order["scope_id"], pool["id"]),
+    ))
     eligible = []
     for prize in pool.get("awards", []):
         probability = prize.get("probability_bp", 0)
         if type(probability) is not int or probability <= 0:
             continue
         limit = int(prize.get("win_limit", 0) or 0)
-        wins = db.execute(
-            "SELECT COUNT(*) FROM rcon_draw_orders WHERE scope_id=? AND pool_id=? AND prize_id=? AND state='won'",
-            (order["scope_id"], pool["id"], prize["id"]),
-        ).fetchone()[0]
-        if limit and wins >= limit:
+        if limit and wins.get(prize["id"], 0) >= limit:
             continue
+        available = []
         if prize.get("kind") == "code":
-            available = []
-            for code in prize.get("codes", []):
-                code_hash = card_id(code)
-                if not db.execute("SELECT 1 FROM claims WHERE card=?", (code_hash,)).fetchone():
-                    available.append((code, code_hash))
+            available = _unclaimed_codes(db, prize.get("codes", []))
             if not available:
                 continue
-            eligible.append((prize, probability, available))
-        else:
-            eligible.append((prize, probability, []))
+        eligible.append((prize, probability, available))
     return eligible
 
 
@@ -208,18 +284,17 @@ def _record_outcome(folder, order_id, pool):
             raise RconError("抽奖扣款尚未确认，本次未开奖。")
         eligible = _available_prizes(db, order, pool)
         total = sum(weight for _, weight, _ in eligible)
-        if total > 10_000:
-            raise RconError("奖品概率配置无效，请管理员重新保存奖池。")
+        if not total or total > 10_000:
+            # Keep the paid order resumable if stock changed while the receipt was pending.
+            raise RconError(f"扣款已确认，奖池待管理员补货或修正。请稍后重新发送原指令继续开奖，流水 {order_id}。")
         selected = None
-        if total:
-            ticket = secrets.randbelow(10_000)
-            if ticket < total:
-                cursor = 0
-                for prize, weight, available in eligible:
-                    cursor += weight
-                    if ticket < cursor:
-                        selected = (prize, available)
-                        break
+        ticket = secrets.randbelow(10_000)
+        cursor = 0
+        for prize, weight, available in eligible:
+            cursor += weight
+            if ticket < cursor:
+                selected = (prize, available)
+                break
         if selected is None:
             db.execute("UPDATE rcon_draw_orders SET state='empty' WHERE order_id=?", (order_id,))
             return dict(db.execute("SELECT * FROM rcon_draw_orders WHERE order_id=?", (order_id,)).fetchone())
@@ -299,7 +374,7 @@ def resolve_draw_pool(settings, text):
     return ""
 
 
-def list_pools(settings):
+def list_pools(settings, group=None, *, folder=None):
     pools = settings.get("draw_modules", []) if isinstance(settings, dict) else []
     if isinstance(pools, dict):
         pools = list(pools.values())
@@ -307,12 +382,27 @@ def list_pools(settings):
     if not active:
         return "本群暂无启用的抽奖奖池。"
     lines = ["抽奖奖池"]
-    for pool in active:
-        aliases = str(pool.get("command", "")).split("|")
-        awards = pool.get("awards", []) if isinstance(pool.get("awards"), list) else []
-        total = sum(prize.get("probability_bp", 0) for prize in awards if isinstance(prize, dict))
-        lines.append(f"{pool.get('name', '抽奖')} · 每次 {pool.get('fee', 0)} 熊币 · 空奖 {max(0, 10_000 - total) / 100:g}% · 指令：{aliases[0] if aliases else '抽奖'}")
+    if group is None:
+        for pool in active:
+            total = sum(prize.get("probability_bp", 0) for prize in pool.get("awards", []))
+            lines.append(_pool_summary(pool, total))
+    else:
+        with _ledger(_database(folder)) as db:
+            _schema(db)
+            for pool in active:
+                eligible = _available_prizes(db, {"scope_id": str(group)}, pool)
+                lines.append(_pool_summary(pool, sum(weight for _, weight, _ in eligible)))
     return "\n".join(lines)
+
+
+def _pool_summary(pool, total):
+    name = pool.get("name", "抽奖")
+    if not total:
+        return f"{name} · 暂无可抽奖品，已暂停"
+    command = pool["command"].split("|")[0]
+    limit = pool.get("daily_limit")
+    quota = f"每日限 {limit} 次" if limit else "每日不限次数"
+    return f"{name} · {pool['fee']} 熊币/次 · {quota} · 空奖 {(10_000 - total) / 100:g}% · 指令：{command}"
 
 
 async def draw(channel, group, member, steam, pool, source, send_private, *, folder=None):
@@ -321,26 +411,22 @@ async def draw(channel, group, member, steam, pool, source, send_private, *, fol
     if not isinstance(pool, dict) or not pool.get("enabled"):
         raise RconError("这个抽奖奖池当前未启用。")
     order_id = "joker-" + fingerprint(f"rcon-draw:{group}:{member}:{pool['id']}:{source}")[:32]
-    order = await asyncio.to_thread(_create_order, folder, order_id, str(group), str(member), str(steam), pool, channel.address)
-    if order["state"] in {"won", "empty"}:
-        if order["state"] == "empty":
-            return f"本次抽奖已处理，结果为空奖，已扣除 {order['fee']} 熊币。"
-        if order["prize_kind"] == "code" and not order["delivered"]:
-            sent = await _send_code(folder, order, send_private)
-            if sent:
-                return f"恭喜抽中「{order['prize_name']}」，卡密已私聊发送。已扣除 {order['fee']} 熊币。"
-            return f"恭喜抽中「{order['prize_name']}」，请开启机器人私聊后在群内发送「领取抽奖奖品」。已扣除 {order['fee']} 熊币。"
-        return f"恭喜抽中「{order['prize_name']}」！{order['description']} 已扣除 {order['fee']} 熊币。".strip()
-    charge = await _charge(channel, folder, order)
-    if charge is not None:
-        return charge
-    order = await asyncio.to_thread(_order, folder, order_id)
-    if order["state"] == "paid":
-        order = await asyncio.to_thread(_record_outcome, folder, order_id, pool)
+    lock_key = (asyncio.get_running_loop(), str(folder), str(group), pool["id"])
+    lock = _pool_locks.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        order = await asyncio.to_thread(
+            _create_order, folder, order_id, str(group), str(member), str(steam), pool,
+            channel.address, check_prizes=True,
+        )
+        if order["state"] not in {"won", "empty"}:
+            charge = await _charge(channel, folder, order, pool)
+            if charge is not None:
+                return charge
+            order = await asyncio.to_thread(_record_outcome, folder, order["order_id"], pool)
     if order["state"] == "empty":
-        return f"很遗憾，本次是空奖。已扣除 {order['fee']} 熊币。"
+        return f"本次是空奖，已扣除 {order['fee']} 熊币。"
     if order["prize_kind"] == "code":
-        sent = await _send_code(folder, order, send_private)
+        sent = order["delivered"] or await _send_code(folder, order, send_private)
         if sent:
             return f"恭喜抽中「{order['prize_name']}」，卡密已私聊发送。已扣除 {order['fee']} 熊币。"
         return f"恭喜抽中「{order['prize_name']}」，请开启机器人私聊后在群内发送「领取抽奖奖品」。已扣除 {order['fee']} 熊币。"

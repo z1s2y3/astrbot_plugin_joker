@@ -508,6 +508,7 @@ def reset_signin(
     signin_policy: dict | None = None,
     record_id: str = "",
     remove_reward: bool = True,
+    allow_rcon: bool = True,
     **_unused: object,
 ) -> dict:
     """Reset exactly one local claim while retaining external reward receipts."""
@@ -539,6 +540,7 @@ def reset_signin(
         matches = [
             key
             for key, record in [("", default_record), *profiles.items()]
+            if allow_rcon or not str(key).startswith("~rcon")
             if date_value in normalize_daily_signin_record(record)["signin_history"]
         ]
         if len(matches) > 1:
@@ -559,6 +561,8 @@ def reset_signin(
         }
 
     details = _claim_details(selected, date_value)
+    if not allow_rcon and (profile_id.startswith("~rcon") or details["backend"] == "rcon"):
+        return {"success": False, "code": "not_found", "message": "未找到该日期的本地签到记录。"}
     requested_record_id = str(record_id or "").strip()
     if requested_record_id and requested_record_id != details["record_id"]:
         return {
@@ -651,6 +655,7 @@ def reset_signin_with_log(
     record_id="",
     remove_reward=True,
     request_id="",
+    allow_rcon=True,
 ):
     """Run the same audited, single-record operation for chat and web actions."""
     from .audit import add_operation_log
@@ -661,6 +666,7 @@ def reset_signin_with_log(
         sign_date,
         record_id=record_id,
         remove_reward=remove_reward,
+        allow_rcon=allow_rcon,
         signin_policy={"profile_id": profile_id} if profile_id is not None else {},
     )
     if request_id and not result["success"]:

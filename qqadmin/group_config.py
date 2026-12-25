@@ -1424,10 +1424,11 @@ def clone_group_config(source_group_id: str, target_group_id: str):
     target_config["group_id"] = target_group_id
     target_config["updated_at"] = int(time.time())
     target_features = target_config["features"]
-    target_features.pop("gift_stock", None)
     saved_features = existing_target_config.get("features", {})
-    if isinstance(saved_features, dict) and "gift_stock" in saved_features:
-        target_features["gift_stock"] = deepcopy(saved_features["gift_stock"])
+    for key in ("gift_stock", "rcon", "bunker_calculator"):
+        target_features.pop(key, None)
+        if isinstance(saved_features, dict) and key in saved_features:
+            target_features[key] = deepcopy(saved_features[key])
     _preserve_power_status(existing_target_config, target_config)
     # Authorization and list membership are target-group state, not settings
     # that may be copied from another group.  The auth manager remains the

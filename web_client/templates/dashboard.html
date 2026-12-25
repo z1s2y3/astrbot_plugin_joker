@@ -97,16 +97,20 @@
     <div class="card-topline">
       <span class="status-dot {{ 'online' if item.powered_on else 'offline' }}"></span>
       <span>{{ '已开机' if item.powered_on else '已关机' }}</span>
-      <span class="pill {{ 'active' if item.auth.active else 'expired' }}">{{ '授权有效' if item.auth.active else ('授权待验证' if item.auth.state == 'unverified' else '授权过期') }}</span>
+      {% if item.access.role != 'rcon' %}
+      <span class="pill {{ 'active' if item.auth.active else 'expired' }}">{{ '群管已授权' if item.auth.active else ('群管待验证' if item.auth.state == 'unverified' else '群管未授权') }}</span>
+      {% endif %}
+      <span class="pill {{ 'active' if item.rcon_active else 'expired' }}">{{ 'RCON 已授权' if item.rcon_active else 'RCON 未授权' }}</span>
       <span class="pill {{ 'active' if item.sync.online else 'expired' }}" data-dashboard-group-badge>{{ item.sync.badge|default('尚未连通') }}</span>
     </div>
     <h2><a href="/user/groups/{{ item.access.group_id }}">{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}</a></h2>
     <p class="muted">QQ 群 {{ item.access.group_id }}</p>
-    <p>{{ item.auth.expire_text }}</p>
+    {% if item.access.role != 'rcon' %}<p>群管 · {{ item.auth.expire_text }}</p>{% endif %}
     <div class="card-meta"><span>{{ item.enabled_count }} 项功能已开启<span data-dashboard-group-pending{% if not item.sync.pending %} hidden{% endif %}> · 网页已保存</span></span></div>
     <nav class="group-card-actions" aria-label="{{ item.group_display_name|default('群 ' ~ item.access.group_id) }}的功能">
       <a href="/user/groups/{{ item.access.group_id }}#group-feature-overview">功能总览</a>
-      <a href="/user/groups/{{ item.access.group_id }}#group-message-history">聊天记录</a>
+      {% if item.rcon_active %}<a href="/user/groups/{{ item.access.group_id }}#feature-rcon">RCON 数据</a>{% endif %}
+      {% if item.access.role != 'rcon' %}<a href="/user/groups/{{ item.access.group_id }}#group-message-history">聊天记录</a>{% endif %}
     </nav>
   </article>
   {% else %}
@@ -120,7 +124,7 @@
     <div class="section-heading"><div><h2>登记群聊</h2></div></div>
     <form method="post" action="/user/licenses/claim" class="form-stack">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <label>群聊已激活卡密<input name="license_key" autocomplete="off" maxlength="96" required></label>
+      <label>群内已激活的群管卡密或 RCON 授权码<input name="license_key" autocomplete="off" maxlength="96" required></label>
       <button class="button primary" type="submit">验证并登记群组</button>
     </form>
   </section>

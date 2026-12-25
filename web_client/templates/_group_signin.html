@@ -51,6 +51,7 @@
   {% for profile in signin_profiles %}{{ signin_profile_editor(profile, 'update', '编辑本地签到方案') }}{% endfor %}
 </section>
 
+{% with can_edit=can_edit_rcon, edit_block_reason=rcon_block_reason %}
 <article class="feature-card group-section-panel group-settings-panel" id="steam-binding" data-group-section-panel="steam-binding">
   <div class="feature-title">
     <div><h3>SteamID 绑定设置</h3><p>成员可私聊发送 /绑定SteamID {{ group_id }} 17位SteamID。群内绑定使用当前群号，回复仅显示号码尾号。</p></div>
@@ -114,8 +115,13 @@
     {% with pagination = binding_pagination %}{% include "_pagination.html" %}{% endwith %}
   {% endif %}
 </section>
+{% endwith %}
 
 {% for record_panel in signin_record_panels %}
+  {% if record_panel.game %}
+    {% set can_edit = can_edit_rcon %}
+    {% set edit_block_reason = rcon_block_reason %}
+  {% endif %}
   {% include "_signin_records.html" %}
 {% endfor %}
 

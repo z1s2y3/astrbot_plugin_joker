@@ -51,9 +51,11 @@ except ImportError:  # pragma: no cover - package imported through its parent
         game_signin_plans,
         split_command_aliases,
     )
-from .models import AuditLog, GroupAccess, GroupClientSync, GroupConfigSnapshot, User, utcnow
+from .models import AuditLog, GameAuthorization, GroupAccess, GroupClientSync, GroupConfigSnapshot, User, utcnow
 from . import remote_store, reply_asset_service
-from .security import card_fingerprint, mask_card, normalize_card, validate_group_id
+from .security import (
+    card_fingerprint, game_card_fingerprint, mask_card, normalize_card, normalize_game_card, validate_group_id,
+)
 from .settings import Settings, configured_data_mode
 from .site_data import needs_group_defaults, portal_defaults
 from .sync_projection import project_group_config
@@ -230,6 +232,49 @@ def _expire_datetime(expire: int) -> datetime | None:
         return None
 
 
+def _claim_rcon_card(db: Session, user: User, raw_card: str, settings: Settings) -> GroupAccess:
+    """Bind a previously activated card without granting access to QQ management."""
+    card = normalize_game_card(raw_card)
+    fingerprint = game_card_fingerprint(card, settings.card_pepper)
+    snapshot = None
+    if remote_data_mode():
+        license_row = db.scalar(
+            select(GameAuthorization).where(GameAuthorization.card_fingerprint == fingerprint)
+        )
+        if license_row is None:
+            raise PortalError("未找到已激活的 RCON 授权码，请先在目标群激活并等待机器人同步。")
+        group_id = validate_group_id(license_row.group_id)
+        snapshot = remote_store.get_snapshot(db, group_id, for_update=True)
+        if not snapshot:
+            raise PortalError("该群尚未完成同步，请稍后重试。")
+        db.refresh(license_row, with_for_update=True)
+        if license_row.card_fingerprint != fingerprint or license_row.state != "active":
+            raise PortalError("该 RCON 授权码已失效，请使用当前授权码。")
+        expire = license_row.expire
+    else:
+        cards = _plugin_module("auth.game_manager").list_game_authorizations()
+        group_id = next((gid for gid, info in cards.items() if info.get("key") == card), None)
+        if not group_id:
+            raise PortalError("请先在目标群激活 RCON 授权码。")
+        expire = cards[group_id]["expire"]
+    if expire != -1 and expire <= int(time.time()):
+        raise PortalError("该 RCON 授权码已过期，请先在目标群续期。")
+    access = db.scalar(select(GroupAccess).where(GroupAccess.group_id == group_id).with_for_update())
+    if access and access.user_id != user.id:
+        raise PortalError("该群已经绑定其他客户账号，请联系管理员处理")
+    if access is None:
+        access = GroupAccess(user_id=user.id, group_id=group_id, role="rcon")
+        db.add(access)
+    if access.role == "rcon":
+        access.card_fingerprint = fingerprint
+        access.card_mask = card[:7] + "****" + card[-5:]
+        access.expires_at = _expire_datetime(expire)
+    if snapshot is not None:
+        snapshot.refresh_requested = True
+        snapshot.refresh_requested_at = utcnow()
+    return access
+
+
 def claim_activated_card(
     db: Session,
     user: User,
@@ -237,6 +282,8 @@ def claim_activated_card(
     settings: Settings,
 ) -> GroupAccess:
     """Claim the group attached to a card already activated in group chat."""
+    if raw_card.strip().upper().startswith("JG"):
+        return _claim_rcon_card(db, user, raw_card, settings)
     card = normalize_card(raw_card)
     fingerprint = card_fingerprint(card, settings.card_pepper)
 
@@ -295,6 +342,7 @@ def claim_activated_card(
             )
             db.add(owner)
         else:
+            owner.role = "owner"
             owner.card_fingerprint = fingerprint
             owner.card_mask = snapshot.auth_card_mask or mask_card(card)
             owner.activated_at = activated_at
@@ -351,6 +399,7 @@ def claim_activated_card(
         )
         db.add(owner)
     else:
+        owner.role = "owner"
         owner.card_fingerprint = fingerprint
         owner.card_mask = mask_card(card)
         owner.activated_at = activated_at
@@ -424,10 +473,7 @@ def clone_group_config(
 
         def mutate(target_config):
             candidate = deepcopy(cloned)
-            # The destination keeps its own switch state.  All other projected
-            # feature settings and web-managed rules are copied from the source.
-            # Read the destination only after its row lock is held: otherwise a
-            # concurrent power save can be lost together with its whole config.
+            # Keep group-scoped RCON settings, inventory and power on the destination.
             candidate.pop("portal_actions", None)
             if "portal_actions" in target_config:
                 candidate["portal_actions"] = deepcopy(target_config["portal_actions"])
@@ -438,9 +484,10 @@ def clone_group_config(
                 else {}
             )
             if isinstance(source_features, dict):
-                source_features.pop("gift_stock", None)
-                if isinstance(target_features, dict) and "gift_stock" in target_features:
-                    source_features["gift_stock"] = deepcopy(target_features["gift_stock"])
+                for key in ("gift_stock", "rcon", "bunker_calculator"):
+                    source_features.pop(key, None)
+                    if isinstance(target_features, dict) and key in target_features:
+                        source_features[key] = deepcopy(target_features[key])
             if (
                 isinstance(source_features, dict)
                 and isinstance(target_features, dict)
@@ -476,49 +523,58 @@ def clone_group_config(
     return module.get_group_config(target)
 
 
-def user_has_login_entitlement(db: Session, user: User) -> bool:
-    """Return whether a customer may still sign in to manage claimed groups.
+def has_group_rcon_access(group_id: str, db: Session) -> bool:
+    """Check the group-specific web grant or a live independent RCON card."""
+    if remote_data_mode():
+        rcon = db.scalar(
+            select(GroupConfigSnapshot.config_json[("features", "rcon")])
+            .where(GroupConfigSnapshot.group_id == group_id)
+        )
+        if isinstance(rcon, dict) and rcon.get("authorized") is True:
+            return True
+        return remote_store.get_game_authorization_status(db, group_id)["active"]
+    config = group_config_module().load_group_config(group_id) or {}
+    features = config.get("features") or {}
+    rcon = features.get("rcon") if isinstance(features, dict) else None
+    if isinstance(rcon, dict) and rcon.get("authorized") is True:
+        return True
+    return _plugin_module("auth.game_manager").is_game_authorized(group_id)
 
-    A portal username/password remains the authentication credential; a card is
-    only the group-authorization credential.  Accounts with no claimed group
-    are allowed to sign in so a newly registered customer can claim their
-    first activated card.  Once an account owns a group, deleting/revoking all
-    of its corresponding group authorizations blocks both new and existing
-    sessions without deleting the account or its audit history.
-    """
+
+def user_has_login_entitlement(db: Session, user: User) -> bool:
+    """Allow existing owners to sign in while either service is active."""
     if user.is_admin:
         return True
-    group_ids = list(
-        db.scalars(
-            select(GroupAccess.group_id).where(GroupAccess.user_id == user.id)
+    if remote_data_mode():
+        # A single indexed query also covers customers with many expired QQ cards.
+        now = int(time.time())
+        group_license = (
+            (GroupAccess.role != "rcon")
+            & (GroupConfigSnapshot.auth_state == "active")
+            & ((GroupConfigSnapshot.auth_expire == -1) | (GroupConfigSnapshot.auth_expire > now))
         )
-    )
+        game_license = (
+            (GameAuthorization.state == "active")
+            & ((GameAuthorization.expire == -1) | (GameAuthorization.expire > now))
+        )
+        direct_grant = GroupConfigSnapshot.config_json[("features", "rcon", "authorized")].as_boolean()
+        access = db.scalar(
+            select(GroupAccess.id)
+            .outerjoin(GroupConfigSnapshot, GroupConfigSnapshot.group_id == GroupAccess.group_id)
+            .outerjoin(GameAuthorization, GameAuthorization.group_id == GroupAccess.group_id)
+            .where(GroupAccess.user_id == user.id, group_license | game_license | direct_grant.is_(True))
+            .limit(1)
+        )
+        if access is not None:
+            return True
+        # New customers need access to the card registration form.
+        return db.scalar(select(GroupAccess.id).where(GroupAccess.user_id == user.id).limit(1)) is None
+    roles = dict(db.execute(
+        select(GroupAccess.group_id, GroupAccess.role).where(GroupAccess.user_id == user.id)
+    ).all())
+    group_ids = roles.keys()
     if not group_ids:
         return True
-    if remote_data_mode():
-        # One indexed join avoids one database round-trip per owned group on
-        # every authenticated page request.
-        return db.scalar(
-            select(GroupAccess.id)
-            .join(
-                GroupConfigSnapshot,
-                GroupConfigSnapshot.group_id == GroupAccess.group_id,
-            )
-            .where(
-                GroupAccess.user_id == user.id,
-                # A username/password authenticates the customer, while a
-                # currently active group card authorizes portal access.  An
-                # expired snapshot must not keep an otherwise revoked account
-                # signed in merely because it still has historical data.
-                GroupConfigSnapshot.auth_state == "active",
-                (
-                    (GroupConfigSnapshot.auth_expire == -1)
-                    | (GroupConfigSnapshot.auth_expire > int(time.time()))
-                ),
-            )
-            .limit(1)
-        ) is not None
-
     # Local mode has the canonical authorization JSON available in one read.
     # ``list_all_authorizations`` intentionally returns historical records too
     # (the admin page needs to show expired entries), so membership alone is
@@ -528,16 +584,18 @@ def user_has_login_entitlement(db: Session, user: User) -> bool:
     manager = auth_manager()
     authorizations = manager.list_all_authorizations()
     if not isinstance(authorizations, dict):
-        return False
+        authorizations = {}
     now = int(time.time())
     for group_id in group_ids:
+        if roles[group_id] == "rcon":
+            continue
         info = authorizations.get(str(group_id))
         if not isinstance(info, dict):
             continue
         expire = _safe_expire_value(info.get("expire", 0))
         if expire == -1 or expire > now:
             return True
-    return False
+    return any(has_group_rcon_access(gid, db) for gid in group_ids)
 
 
 def create_admin_account(
@@ -791,6 +849,7 @@ def list_user_groups(db: Session, user_id: int) -> list[dict[str, Any]]:
                 "access": access,
                 "group_display_name": get_group_display_name(config, access.group_id),
                 "auth": auth,
+                "rcon_active": has_group_rcon_access(access.group_id, db),
                 "expires_at": expires_at,
                 "powered_on": features.get("power_status") == "on",
                 "enabled_count": enabled_count,
@@ -820,6 +879,7 @@ def known_group_ids(db: Session) -> set[str]:
     group_ids.update(
         str(group_id) for group_id in auth_manager().list_all_authorizations().keys()
     )
+    group_ids.update(_plugin_module("auth.game_manager").list_game_authorizations())
     group_ids.update(
         str(group_id) for group_id in db.scalars(select(GroupAccess.group_id))
     )
@@ -3431,6 +3491,15 @@ def _validate_game_signin_commands(features):
             if token in seen or (plan.get("rcon_signin") and token in reserved):
                 raise PortalError(f"指令「{alias}」已被使用，请为每个签到方案填写独立指令。")
             seen.add(token)
+    from .rcon_draw_config import draw_modules_for_view
+    reserved.update({
+        "地堡计算", "地堡计算器", "激活卡密", "激活游戏卡密", "验证游戏卡密",
+        "激活rcon授权", "激活rcon卡密", "我的绑定", "绑定列表", "解绑steamid",
+    })
+    for pool in draw_modules_for_view(features.get("rcon") or {}):
+        for alias in pool["command"].split("|"):
+            if alias.casefold() in reserved or alias.casefold() in seen:
+                raise PortalError(f"抽奖指令「{alias}」与已有指令冲突，请更换指令。")
 
 
 def apply_game_signin_plan(group_id, operation, plan_id, name, values, db=None, updated_by=None):
@@ -3957,6 +4026,7 @@ def _save_rcon_draw_mutation(group_id: str, mutate, db, updated_by):
         current.pop("draw_modules_cipher", None)
         current["draw_modules"] = next_pools
         features["rcon"] = current
+        _validate_game_signin_commands(features)
         config["features"] = features
         return config
 
@@ -5190,8 +5260,6 @@ def add_group_sub_admin(
                 existing["user_id"] = user_id
                 admins.append(existing)
         if existing is None:
-            if scope == "rcon":
-                raise PortalError("这位成员已不在分群管理员列表中")
             if not selected:
                 raise PortalError("请至少选择一项分群管理员权限")
             existing = {"user_id": user_id, "added_by": operator_id, "added_at": int(time.time()), "permissions": []}
@@ -5203,6 +5271,8 @@ def add_group_sub_admin(
             previous = []
         preserved = [key for key in previous if isinstance(key, str) and key not in scopes[scope]]
         existing["permissions"] = preserved + [key for key in SUB_ADMIN_PERMISSION_KEYS if key in selected]
+        if not existing["permissions"]:
+            admins.remove(existing)
         return admins
 
     if remote_data_mode():

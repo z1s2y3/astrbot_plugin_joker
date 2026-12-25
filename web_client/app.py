@@ -195,7 +195,6 @@ from .services import (
     claim_activated_card,
     clone_group_config,
     delete_auto_reply,
-    delete_group_sub_admin,
     delete_timed_task,
     delete_unused_license_key,
     delete_user_reply,
@@ -214,6 +213,7 @@ from .services import (
     toggle_timed_task,
     update_timed_task,
     upsert_snapshot,
+    has_group_rcon_access,
     user_has_login_entitlement,
 )
 from .session_middleware import PortalSessionMiddleware
@@ -425,7 +425,7 @@ def _process_sync_exchange(
         auth_source_complete = bool(authoritative_group_ids)
     config_source_complete = bool(config_source_complete)
     auth_source_complete = bool(auth_source_complete)
-    game_auth_source_complete = False
+    game_auth_source_complete = bool(game_auth_source_complete)
     # A missing/corrupt config source cannot fulfill a web configuration
     # request.  Keep that exchange heartbeat-only.  An auth-only degradation
     # is handled by ``remote_store.apply_bot_exchange`` as a config-only
@@ -679,11 +679,28 @@ def _process_sync_heartbeat(
 def _process_sync_heartbeat_details(
     client_id: str,
     game_auth: list,
-    auth_source_complete: bool,
+    game_auth_source_complete: bool,
 ) -> None:
     db = get_session_factory()()
     try:
         remote_store.touch_client_liveness(db, client_id)
+        if game_auth_source_complete:
+            # Only reconcile this worker's previously accepted cards. New
+            # groups go through the scoped exchange and its client checks.
+            inventory = {
+                str(item["group_id"]): item["auth"] for item in game_auth
+                if isinstance(item, dict) and item.get("group_id") and isinstance(item.get("auth"), dict)
+            }
+            owned = db.scalars(
+                select(GameAuthorization.group_id).where(
+                    GameAuthorization.client_id == client_id,
+                    GameAuthorization.state != "missing",
+                )
+            ).all()
+            for group_id in owned:
+                remote_store.apply_game_authorization_heartbeat(
+                    db, client_id, group_id, inventory.get(group_id, {"state": "missing"})
+                )
         db.commit()
 
     except Exception:
@@ -1191,10 +1208,7 @@ def _signin_record_panels(request, records, actions, reset_errors):
         for row in records:
             if not isinstance(row, dict):
                 continue
-            is_game = row.get("backend") == "rcon" or str(
-                row.get("profile_id", "")
-            ).startswith("~rcon")
-            if is_game == game:
+            if _is_game_signin(row) == game:
                 channel_rows.append(row)
         channel_rows.sort(
             key=lambda row: (row["sign_date"], row.get("created_at") or 0), reverse=True
@@ -1611,12 +1625,69 @@ def _group_edit_status(
     return True, ""
 
 
+def _is_game_signin(record: dict) -> bool:
+    return record.get("backend") == "rcon" or str(record.get("profile_id", "")).startswith("~rcon")
+
+
+def _rcon_edit_status(group_id: str, db: Session) -> tuple[bool, str]:
+    if has_group_rcon_access(group_id, db):
+        return True, ""
+    return False, "本群 RCON 授权未开通或已过期，请激活 RCON 授权码或联系站点管理员。"
+
+
+def _filter_runtime_access(runtime: dict, *, rcon: bool, group: bool) -> dict:
+    if group and rcon:
+        return runtime
+    result = dict(runtime) if group else {}
+    for key in ("operations", "errors"):
+        panel = runtime.get(key) or {}
+        rows = [
+            row for row in panel.get("recent", []) if isinstance(row, dict)
+            and (rcon if row.get("domain") == "rcon" else group)
+        ]
+        result[key] = {**panel, "recent": rows} if group else {"recent": rows}
+    return result
+
+
+def _rcon_only_view(group_id: str, view: dict) -> dict:
+    """Build a limited view for an account registered with a game card."""
+    result = _fallback_group_view(group_id)
+    for key in ("group_display_name", "sync", "execution_bindings", "runtime_panels"):
+        if key in view:
+            result[key] = view[key]
+    result["features"] = []
+    for item in view.get("features", []):
+        key = item["spec"].key
+        if key in {"rcon", "bunker_calculator", "gift_stock"}:
+            result["features"].append(item)
+        elif key == "stats":
+            values = {k: v for k, v in item["values"].items() if k in STEAM_BINDING_FIELDS}
+            result["features"].append({**item, "values": values})
+    result["group_command_groups"] = [
+        item for item in view.get("group_command_groups", []) if item.get("domain") == "rcon"
+    ]
+    result["sub_admins"] = [
+        {"user_id": admin["user_id"], "permissions": ["rcon"]}
+        for admin in view.get("sub_admins", []) if "rcon" in (admin.get("permissions") or [])
+    ]
+    stats = view.get("stats_summary") or {}
+    for key in ("steam_bindings", "signin_records", "signin_records_reported", "reset_errors"):
+        if key in stats:
+            result["stats_summary"][key] = stats[key]
+    config = view.get("config") or {}
+    result["config"]["features"]["gift_stock"] = (config.get("features") or {}).get("gift_stock", {})
+    result["config"]["portal_actions"] = config.get("portal_actions", [])
+    return result
+
+
 def _owned_group_or_redirect(
     request: Request,
     db: Session,
     user: User,
     group_id: str,
     require_active: bool = False,
+    *,
+    rcon: bool = False,
 ):
     route_path = request.url.path
     if route_path.startswith("/admin/") and not user.is_admin:
@@ -1630,22 +1701,21 @@ def _owned_group_or_redirect(
         if group_id not in known_group_ids(db):
             _flash(request, "该群没有授权或分群配置记录", "error")
             return _redirect("/admin")
-        if require_active:
-            editable, reason = _group_edit_status(group_id, db)
-            if not editable:
-                _flash(request, reason, "warning")
-                return _redirect(f"/admin/groups/{quote(group_id)}")
-        return access or SimpleNamespace(group_id=group_id, role="admin")
-    if access is None:
+        access = access or SimpleNamespace(group_id=group_id, role="admin")
+    elif access is None:
         _flash(request, "你没有该群的网页管理权限", "error")
         return _redirect("/user")
-    if require_active:
-        editable, reason = _group_edit_status(group_id, db)
+    elif access.role == "rcon" and not rcon:
+        _flash(request, "该账号仅登记了本群的 RCON 授权。", "warning")
+        return _redirect("/user")
+    if require_active or (not user.is_admin and access.role == "rcon"):
+        check_access = _rcon_edit_status if rcon else _group_edit_status
+        editable, reason = check_access(group_id, db)
         if not editable:
-            # Keep the card-specific wording for expired customers while
-            # making an offline Windows connection distinguishable.
             _flash(request, reason, "warning")
-            return _redirect(f"/user/groups/{quote(group_id)}")
+            if not require_active:
+                return _redirect("/user")
+            return _redirect(_group_path(user, group_id))
     return access
 
 
@@ -2628,8 +2698,8 @@ def create_app() -> FastAPI:
         game_auth = payload.get("game_auth", [])
         if not isinstance(game_auth, list) or len(game_auth) > 5000:
             return JSONResponse({"detail": "游戏心跳数据格式无效"}, status_code=400)
-        auth_source_complete = payload.get("auth_source_complete", True)
-        if not isinstance(auth_source_complete, bool):
+        game_auth_source_complete = payload.get("game_auth_source_complete", False)
+        if not isinstance(game_auth_source_complete, bool):
             return JSONResponse({"detail": "授权来源状态格式无效"}, status_code=400)
         try:
             result = await run_in_threadpool(_process_sync_heartbeat, client_id)
@@ -2638,7 +2708,7 @@ def create_app() -> FastAPI:
                     _process_sync_heartbeat_details,
                     client_id,
                     game_auth,
-                    auth_source_complete,
+                    game_auth_source_complete,
                 )
             return result
         except Exception:
@@ -2758,22 +2828,6 @@ def create_app() -> FastAPI:
                 timeout=settings.sync_exchange_timeout_seconds,
                 lock_keys=exchange_lock_keys,
             )
-            game_auth_rows = [
-                {
-                    "group_id": item.get("group_id"),
-                    "auth": item.get("game_auth"),
-                }
-                for item in groups
-                if isinstance(item, dict)
-                and isinstance(item.get("game_auth"), dict)
-            ]
-            if game_auth_source_complete and game_auth_rows:
-                background_tasks.add_task(
-                    _process_sync_heartbeat_details,
-                    client_id,
-                    game_auth_rows,
-                    game_auth_source_complete,
-                )
             return result
         except SyncQueueBusy:
             raise
@@ -3789,7 +3843,7 @@ def create_app() -> FastAPI:
             # customer straight to the group page makes the account/password
             # and group-card roles clear, and avoids looking like the card was
             # accepted but no editable configuration was opened.
-            return _redirect(_group_path(user, group_id))
+            return _redirect(_group_path(user, group_id, "#feature-rcon" if access.role == "rcon" else ""))
         return _redirect("/user")
 
 
@@ -5583,13 +5637,13 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id)
+        access = _owned_group_or_redirect(request, db, user, group_id, rcon=True)
         if isinstance(access, RedirectResponse):
             return access
+        can_edit_rcon, rcon_block_reason = _rcon_edit_status(group_id, db)
         if request.headers.get("X-Gift-Inventory") == "1":
-            can_edit, reason = _group_edit_status(group_id, db)
-            if not (can_edit or user.is_admin):
-                return JSONResponse({"detail": reason}, status_code=403)
+            if not (can_edit_rcon or user.is_admin):
+                return JSONResponse({"detail": rcon_block_reason}, status_code=403)
             if remote_data_mode():
                 # The snapshot is the complete compatibility copy. Only the gift feature is needed here.
                 stock = db.scalar(select(GroupConfigSnapshot.config_json[("features", "gift_stock")]).where(
@@ -5598,7 +5652,7 @@ def create_app() -> FastAPI:
                 features = group_config_module().load_group_config(group_id).get("features")
                 stock = features.get("gift_stock", {}) if isinstance(features, dict) else {}
             path = _group_path(user, group_id)
-            inventory = _gift_inventory_context(request, group_id, stock, db, can_view=True, can_edit=can_edit, page_path=path)
+            inventory = _gift_inventory_context(request, group_id, stock, db, can_view=True, can_edit=can_edit_rcon, page_path=path)
             headers = {"Cache-Control": "private, no-store", "Vary": "X-Gift-Inventory, X-Gift-Catalog, Accept-Encoding"}
             if inventory["gift_page_revision"]:
                 headers["ETag"] = f'W/"{inventory["gift_page_revision"]}"'
@@ -5607,7 +5661,7 @@ def create_app() -> FastAPI:
             return templates.TemplateResponse(
                 request=request, name="_gift_inventory.html",
                 context={**inventory, "products": inventory["gift_products"], "endpoint": path + "/features/gift_stock",
-                         "csrf_token": ensure_csrf_token(request.session), "can_edit": can_edit},
+                         "csrf_token": ensure_csrf_token(request.session), "can_edit": can_edit_rcon},
                 headers=headers,
             )
         # Rendering is deliberately read-only.  The portal must not queue a
@@ -5661,10 +5715,23 @@ def create_app() -> FastAPI:
             )
             can_edit = False
             edit_block_reason = "分群状态暂时无法确认，请刷新页面后重试。"
+        rcon_only = not user.is_admin and access.role == "rcon"
+        if rcon_only:
+            can_edit = False
+            edit_block_reason = "账号已登记本群 RCON 授权。"
+            view = _rcon_only_view(group_id, view)
+        view["runtime_panels"] = _filter_runtime_access(
+            view.get("runtime_panels") or {}, rcon=can_edit_rcon or user.is_admin, group=not rcon_only
+        )
         stats = view.get("stats_summary") or {}
         records = stats.pop("signin_records", [])
-        if not (user.is_admin or can_edit) or not isinstance(records, list):
+        if not isinstance(records, list):
             records = []
+        elif not user.is_admin:
+            records = [
+                row for row in records if isinstance(row, dict)
+                and (can_edit_rcon if _is_game_signin(row) else can_edit)
+            ]
         from .sync_projection import project_group_config
 
         queued = view.get("config", {}).get("portal_actions", [])
@@ -5697,8 +5764,8 @@ def create_app() -> FastAPI:
                     if user.is_admin
                     else "/user/groups",
                     "csrf_token": ensure_csrf_token(request.session),
-                    "can_edit": can_edit,
-                    "edit_block_reason": edit_block_reason,
+                    "can_edit": can_edit_rcon if requested_panel.startswith("rcon-") else can_edit,
+                    "edit_block_reason": rcon_block_reason if requested_panel.startswith("rcon-") else edit_block_reason,
                     "stats_summary": stats,
                 },
                 headers={
@@ -5762,7 +5829,7 @@ def create_app() -> FastAPI:
         ):
             console_filter_error = "开始时间不能晚于结束时间。"
         can_view_console = (
-            settings.data_mode == "remote" and user_can_view_console(user, console_settings)
+            not rcon_only and settings.data_mode == "remote" and user_can_view_console(user, console_settings)
         )
         console_events = []
         console_pagination = _pagination_context(
@@ -5840,7 +5907,7 @@ def create_app() -> FastAPI:
             else:
                 clone_sources = set(
                     db.scalars(
-                        select(GroupAccess.group_id).where(GroupAccess.user_id == user.id)
+                        select(GroupAccess.group_id).where(GroupAccess.user_id == user.id, GroupAccess.role != "rcon")
                     )
                 )
         except Exception:
@@ -5857,7 +5924,7 @@ def create_app() -> FastAPI:
         )
         binding_filter = request.query_params.get("binding_filter", "").strip()[:80]
         bindings = stats.pop("steam_bindings", [])
-        if not (user.is_admin or can_edit) or not isinstance(bindings, list):
+        if not (user.is_admin or can_edit_rcon) or not isinstance(bindings, list):
             bindings = []
         if binding_filter:
             query = binding_filter.casefold()
@@ -5882,7 +5949,7 @@ def create_app() -> FastAPI:
         ]
         gift_inventory = _gift_inventory_context(
             request, group_id, view.get("config", {}).get("features", {}).get("gift_stock", {}),
-            db, can_view=can_edit or user.is_admin, can_edit=can_edit, page_path=_group_path(user, group_id),
+            db, can_view=can_edit_rcon or user.is_admin, can_edit=can_edit_rcon, page_path=_group_path(user, group_id),
         )
         return templates.TemplateResponse(
             request=request,
@@ -5895,6 +5962,9 @@ def create_app() -> FastAPI:
                 group_prefix="/admin/groups" if user.is_admin else "/user/groups",
                 access=access,
                 can_edit=can_edit,
+                rcon_only=rcon_only,
+                can_edit_rcon=can_edit_rcon,
+                rcon_block_reason=rcon_block_reason,
                 edit_block_reason=edit_block_reason,
                 can_view_console=can_view_console,
                 console_enabled=console_settings["enabled"],
@@ -6062,7 +6132,7 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id)
+        access = _owned_group_or_redirect(request, db, user, group_id, rcon=True)
         if isinstance(access, RedirectResponse):
             return access
 
@@ -6129,7 +6199,7 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id)
+        access = _owned_group_or_redirect(request, db, user, group_id, rcon=True)
         if isinstance(access, RedirectResponse):
             return access
 
@@ -6166,6 +6236,11 @@ def create_app() -> FastAPI:
         if settings.data_mode == "remote":
             raw_runtime = remote_store.get_runtime_json(db, group_id)
         runtime = _normalize_runtime_panels(raw_runtime, include_members=False)
+        runtime = _filter_runtime_access(
+            runtime,
+            rcon=user.is_admin or has_group_rcon_access(group_id, db),
+            group=user.is_admin or access.role != "rcon",
+        )
         return JSONResponse(
             {
                 "group_id": str(group_id),
@@ -6520,9 +6595,6 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
         form = await _validated_form(request)
         spec = FEATURE_BY_KEY.get(feature_key)
         if spec is None:
@@ -6531,6 +6603,10 @@ def create_app() -> FastAPI:
         validation_field = ""
         stats_section = form.get("stats_section") if feature_key == "stats" else None
         binding_only = stats_section == "steam-binding"
+        is_rcon = feature_key in {"rcon", "bunker_calculator", "gift_stock"} or binding_only
+        access = _owned_group_or_redirect(request, db, user, group_id, True, rcon=is_rcon)
+        if isinstance(access, RedirectResponse):
+            return access
         saved_product = ""
         gift_import_result = {}
         try:
@@ -6623,14 +6699,10 @@ def create_app() -> FastAPI:
                 )
                 fields = spec.fields
                 if feature_key == "stats":
-                    # Older tabs submit both groups of settings in one form.
-                    fields = [field for field in fields if field.key != "signin_profiles"]
-                    if stats_section == "local-signin":
-                        fields = [field for field in fields if field.key not in STEAM_BINDING_FIELDS]
-                    elif binding_only:
-                        fields = [field for field in fields if field.key in STEAM_BINDING_FIELDS]
-                    elif "bind_command" not in form:
-                        fields = [field for field in fields if field.key not in STEAM_BINDING_FIELDS]
+                    fields = [
+                        field for field in fields if field.key != "signin_profiles"
+                        and (field.key in STEAM_BINDING_FIELDS) == binding_only
+                    ]
                 values = {}
                 for field in fields:
                     if bunker_previous and field.key != "enabled" and field.key not in form:
@@ -6815,7 +6887,7 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id, False)
+        access = _owned_group_or_redirect(request, db, user, group_id, True, rcon=True)
         if isinstance(access, RedirectResponse):
             return access
         form = await _validated_form(request)
@@ -6856,12 +6928,17 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
         form = await _validated_form(request)
         reset_anchor = "#rcon-signin-records" if form.get("return_section") == "rcon-signin-records" else "#signin-records"
         action = str(form.get("action", "")).strip().lower()
+        is_rcon = action in {"unbind_steam_id", "unbind_steam_binding"} or (
+            action == "reset_signin_mirror" and (
+                reset_anchor == "#rcon-signin-records" or str(form.get("profile_id", "")).strip().startswith("~rcon")
+            )
+        )
+        access = _owned_group_or_redirect(request, db, user, group_id, True, rcon=is_rcon)
+        if isinstance(access, RedirectResponse):
+            return access
         allowed = {
             "refresh_members",
             "mute_member",
@@ -6959,17 +7036,20 @@ def create_app() -> FastAPI:
                 selected = {key: str(form.get(key, "")).strip() for key in keys}
                 if not stats.get("signin_records_reported") or not selected["record_id"] or not any(
                     row.get("user_id") == user_ids[0]
+                    and _is_game_signin(row) == is_rcon
                     and all(row.get(key) == selected[key] for key in keys)
                     for row in stats.get("signin_records", [])
                 ):
                     raise PortalError("签到记录已变更或主执行端离线，请刷新后重试。")
                 item.update(selected, operator_id=f"web:{user.id}", remove_reward=form.get("keep_reward") != "1")
+                if is_rcon:
+                    item["backend"] = "rcon"
                 if settings.data_mode != "remote":
                     from .services import _plugin_module
 
                     result = _plugin_module("qqadmin.stats").reset_signin_with_log(
                         group_id, item["operator_id"], user_ids[0], **selected,
-                        remove_reward=item["remove_reward"],
+                        remove_reward=item["remove_reward"], allow_rcon=is_rcon,
                     )
                     _snapshot_and_log(request, db, user, group_id, "reset_signin", result["message"], item)
                     _flash(request, result["message"], "success" if result["success"] else "error")
@@ -7241,7 +7321,7 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
+        access = _owned_group_or_redirect(request, db, user, group_id, True, rcon=True)
         if isinstance(access, RedirectResponse):
             return access
         form = await _validated_form(request)
@@ -7300,7 +7380,10 @@ def create_app() -> FastAPI:
                 {"authorized": authorized},
             )
             db.commit()
-            _flash(request, "本群 RCON 授权已开通" if authorized else "本群 RCON 授权已关闭", "success")
+            notice = "本群 RCON 网页直接授权已开通" if authorized else "本群 RCON 网页直接授权已关闭"
+            if not authorized and has_group_rcon_access(group_id, db):
+                notice += "，已激活的 RCON 授权码仍然有效"
+            _flash(request, notice, "success")
         except (PortalError, ValueError) as exc:
             db.rollback()
             _flash(request, str(exc), "error")
@@ -7322,7 +7405,7 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
+        access = _owned_group_or_redirect(request, db, user, group_id, True, rcon=True)
         if isinstance(access, RedirectResponse):
             return access
         form = await _validated_form(request)
@@ -7588,18 +7671,20 @@ def create_app() -> FastAPI:
         user = _require_user(request, db)
         if isinstance(user, RedirectResponse):
             return user
-        access = _owned_group_or_redirect(request, db, user, group_id, True)
-        if isinstance(access, RedirectResponse):
-            return access
         form = await _validated_form(request)
         target = str(form.get("user_id", "")).strip()
         permissions = [str(item).strip() for item in form.getlist("permissions")]
         scope = str(form.get("permission_scope", "all"))
+        access = _owned_group_or_redirect(request, db, user, group_id, True, rcon=scope == "rcon")
+        if isinstance(access, RedirectResponse):
+            return access
         if scope == "all" and not permissions:
             # A missing checkbox payload must not create an unrestricted
             # sub-admin.  Keep the safe, useful default for keyboard/manual
             # submissions as well as the normal browser form.
             permissions = ["reply"]
+        if scope == "all":
+            scope = "group"
         try:
             add_group_sub_admin(
                 group_id,
@@ -7626,9 +7711,13 @@ def create_app() -> FastAPI:
         if isinstance(access, RedirectResponse):
             return access
         await _validated_form(request)
-        delete_group_sub_admin(group_id, target_id, db, user.id)
-        _snapshot_and_log(request, db, user, group_id, "sub_admin_delete", "删除分群管理员", {"user_id": target_id})
-        _flash(request, "分群管理员已删除", "success")
+        try:
+            add_group_sub_admin(group_id, target_id, str(user.id), db, permissions=[], scope="group")
+            _snapshot_and_log(request, db, user, group_id, "sub_admin_delete", "移除群管权限", {"user_id": target_id})
+            _flash(request, "已移除群管权限", "success")
+        except PortalError as exc:
+            db.rollback()
+            _flash(request, str(exc), "error")
         return _redirect(_group_path(user, group_id, "#sub-admins"))
 
     @app.post("/user/groups/{group_id}/player-replies")

@@ -130,7 +130,7 @@ _install_aiocqhttp_resultstore_guard()
 # even when multiple plugin instances share this Python process.
 _GROUP_EVENT_ACTION_CLAIMS: dict[str, float] = {}
 _STEAM_BIND_COMMAND = re.compile(
-    r"/?\s*绑定\s*steam(?:\s*id)?(?=$|[\s:：0-9])[\s:：]*(.*)",
+    r"[/／]?\s*绑定\s*steam(?:\s*id)?(?=$|[\s:：0-9])[\s:：]*(.*)",
     re.IGNORECASE | re.DOTALL,
 )
 _STEAM_LIST_COMMAND = re.compile(
@@ -265,7 +265,7 @@ from .qqadmin import (
     get_group_config, get_group_feature_setting, get_group_feature_detail,
     update_group_feature_config, is_feature_enabled,
     set_feature_enabled, list_all_groups, reset_group_config, clone_group_config,
-    load_group_configs, remove_group_config, clone_global_config_to_group,
+    load_group_config, load_group_configs, remove_group_config, clone_global_config_to_group,
     
     # 定时消息
     add_timed_message, get_timed_messages, delete_timed_message,
@@ -328,7 +328,7 @@ def _compact_reply_text(text: str) -> str:
     return compact
 
 
-@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.558")
+@register("astrbot_plugin_joker", "Joker", "QQ 群管插件", "1.11.559")
 class MyPlugin(Star):
     _MEMBER_REFRESH_WARNING_COOLDOWN_SECONDS = 300
     _GROUP_BOT_ACTIVITY_TTL_SECONDS = 120
@@ -1113,6 +1113,16 @@ class MyPlugin(Star):
         for source_candidate in list(actions or [])[:32]:
             if not isinstance(source_candidate, dict):
                 continue
+            action = source_candidate.get("action")
+            game_action = action in ("unbind_steam_id", "unbind_steam_binding") or (
+                action == "reset_signin_mirror"
+                and (
+                    source_candidate.get("backend") == "rcon"
+                    or str(source_candidate.get("profile_id", "")).startswith("~rcon")
+                )
+            )
+            if game_action and not self._rcon_authorized(group_id):
+                continue
             raw_user_ids = source_candidate.get("user_ids")
             if source_candidate.get("action") == "reset_signin_mirror" and raw_user_ids is not None:
                 continue
@@ -1242,6 +1252,7 @@ class MyPlugin(Star):
                 str(group_id), raw["operator_id"], str(raw["user_id"]), raw.get("sign_date"),
                 profile_id=raw.get("profile_id", ""), record_id=raw["record_id"],
                 remove_reward=raw.get("remove_reward") is True, request_id=raw["request_id"],
+                allow_rcon=self._rcon_authorized(group_id),
             )
             self._on_local_runtime_changed(str(group_id))
         unique_actions = [item for item in unique_actions if item.get("action") != "reset_signin_mirror"]
@@ -3580,7 +3591,7 @@ class MyPlugin(Star):
         self._music_share_seen: dict[str, float] = {}
         self._music_share_seen_ttl = 30.0
         
-        logger.debug("Joker 插件初始化完成，版本 1.11.558")
+        logger.debug("Joker 插件初始化完成，版本 1.11.559")
 
     @staticmethod
     def _write_json_atomic(path: str, data: dict) -> None:
@@ -4364,15 +4375,21 @@ class MyPlugin(Star):
         text = str(message or "").strip().lstrip("/／").strip()
         return bool(text) and text.split(maxsplit=1)[0] in self._rcon_auth_activation_commands
 
+    @staticmethod
+    def _rcon_settings(group_id: str) -> dict:
+        # Inspecting unlicensed traffic must not initialize a group file.
+        config = load_group_config(group_id) or {}
+        features = config.get("features")
+        settings = features.get("rcon") if isinstance(features, dict) else None
+        return settings if isinstance(settings, dict) else {}
+
     def _rcon_authorized(self, group_id: object, settings: dict | None = None) -> bool:
         """Return the independent RCON entitlement for one QQ group."""
         normalized_group = str(group_id or "").strip()
         if not normalized_group or normalized_group == "None":
             return False
         if settings is None:
-            settings = get_group_feature_detail(
-                normalized_group, "rcon", self.config
-            ) or {}
+            settings = self._rcon_settings(normalized_group)
         if has_rcon_authorization(settings):
             return True
         try:
@@ -4381,48 +4398,108 @@ class MyPlugin(Star):
             logger.debug("读取 RCON 独立授权失败 group=%s", normalized_group, exc_info=True)
             return False
 
-    @staticmethod
-    def _rcon_group_powered_on(group_id: object) -> bool:
-        normalized_group = str(group_id or "").strip()
-        if not normalized_group or normalized_group == "None":
-            return False
+    def _bunker_request(self, event, message):
+        """Keep the route on the event after a multi-step calculation finishes."""
+        if hasattr(event, "get_extra"):
+            cached = event.get_extra("_joker_bunker_request", None)
+            if cached is not None:
+                return cached or None
+        group_id = self._get_group_id_from_event(event)
+        if not group_id:
+            return None
+        cmd = message.strip().lstrip("/／").strip()
+        bunker_images = []
         try:
-            from .qqadmin.group_config import get_group_data
-
-            features = get_group_data(normalized_group, "features", {})
+            from astrbot.core.message.components import Image, Plain
+            bunker_components = event.get_messages()
+            bunker_images = [component for component in bunker_components if isinstance(component, Image)]
+            if bunker_images:
+                bunker_plain = "".join(component.text for component in bunker_components if isinstance(component, Plain)).strip().lstrip("/／")
+                if bunker_plain.split(maxsplit=1) and bunker_plain.split(maxsplit=1)[0] in {"地堡计算", "地堡计算器"}:
+                    cmd = bunker_plain
         except Exception:
-            return False
-        if not isinstance(features, dict):
-            return False
-        return str(features.get("power_status") or "on").strip().lower() == "on"
+            pass
+        bunker_parts = cmd.split(maxsplit=1)
+        calculator = getattr(self, "_bunker_calculator_chat", None)
+        bunker_scope = (
+            self._get_event_platform_id(event), self._get_event_self_id(event),
+            group_id, self._get_sender_id_from_event(event),
+        )
+        bunker_requested = bool(bunker_parts and bunker_parts[0] in {"地堡计算", "地堡计算器"})
+        if not bunker_requested and not (
+            calculator is not None and (
+                calculator.accepts(bunker_scope, cmd)
+                or (bunker_images and calculator.pending(bunker_scope))
+            )
+        ):
+            if hasattr(event, "set_extra"):
+                event.set_extra("_joker_bunker_request", False)
+            return None
+        request = (bunker_scope, cmd, bunker_images, bunker_requested)
+        if hasattr(event, "set_extra"):
+            event.set_extra("_joker_bunker_request", request)
+        return request
+
+    async def _handle_bunker_request(self, event, request):
+        bunker_scope, cmd, bunker_images, bunker_requested = request
+        group_id = bunker_scope[2]
+        calculator = getattr(self, "_bunker_calculator_chat", None)
+        from .qqadmin.audit import get_pending_verification
+        if get_pending_verification(group_id, bunker_scope[3]):
+            if calculator is not None:
+                calculator.clear(bunker_scope)
+            if bunker_requested:
+                yield self._yield_plain(event, "请先完成入群验证，再使用地堡计算。")
+                event.stop_event()
+            return
+        if not self._claim_group_event_action(event, "bunker_calculator", cmd):
+            event.stop_event()
+            return
+        settings = get_group_feature_detail(group_id, "bunker_calculator", self.config)
+        if not settings.get("enabled", True):
+            if calculator is not None:
+                calculator.clear(bunker_scope)
+            active = getattr(self, "_bunker_vision_tasks", {}).pop(bunker_scope, None)
+            if active is not None:
+                active.cancel()
+            if bunker_requested:
+                yield self._yield_plain(event, "本群地堡计算器已关闭。")
+                event.stop_event()
+                return
+        else:
+            if calculator is None:
+                from .bunker_calculator import BunkerCalculatorChat
+                calculator = BunkerCalculatorChat()
+                self._bunker_calculator_chat = calculator
+            if bunker_images:
+                if not calculator.pending(bunker_scope):
+                    calculator.handle(bunker_scope, "地堡计算")
+                answer = self._start_bunker_image(event, bunker_scope, bunker_images, settings)
+            else:
+                answer = calculator.handle(bunker_scope, cmd)
+                if bunker_requested or cmd in {"重来", "重新计算"} or not calculator.pending(bunker_scope):
+                    active = getattr(self, "_bunker_vision_tasks", {}).pop(bunker_scope, None)
+                    if active is not None:
+                        active.cancel()
+            if answer is not None:
+                yield self._yield_plain(event, answer)
+                event.stop_event()
+                return
 
     def _is_rcon_message(self, event: AstrMessageEvent, message: str | None = None) -> bool:
         """Identify RCON commands before the normal group-auth gate runs."""
         text = self._get_event_message_text(event) if message is None else str(message or "")
         group_id = self._get_group_id_from_event(event)
-        if not group_id or not text.strip():
+        if not group_id or self._is_rcon_auth_activation_command(text):
+            return False
+        if self._bunker_request(event, text):
+            return True
+        if not text.strip():
             return False
         if text.lstrip("/／").casefold() == "查看steamid绑定 /绑定列表":
             text = text.split()[0]
-        settings = get_group_feature_detail(group_id, "rcon", self.config) or {}
-        from .scum.rcon_draw import resolve_draw_pool
-
-        if resolve_draw_pool(settings, text):
+        if match_rcon_command(text):
             return True
-        command = match_rcon_command(text)
-        if command:
-            return True
-        parts = text.split(maxsplit=1)
-        if parts and match_game_signin(settings, parts[0]):
-            return True
-        if text.startswith(("/", "／")) or bool(
-            getattr(event, "is_at_or_wake_command", False)
-        ):
-            dynamic_command = self._match_signin_dynamic_command(
-                event, text.lstrip("/／")
-            )
-            if dynamic_command and dynamic_command[0] in {"bind", "disabled_bind"}:
-                return True
         if (
             _STEAM_BIND_COMMAND.fullmatch(text)
             or _STEAM_LIST_COMMAND.fullmatch(text)
@@ -4435,7 +4512,20 @@ class MyPlugin(Star):
             re.IGNORECASE,
         ):
             return True
-        return bool(re.fullmatch(r"[0-9]{17}", text.strip()))
+        if re.fullmatch(r"[0-9]{17}", text.strip()):
+            return True
+        settings = self._rcon_settings(group_id)
+        from .scum.rcon_draw import resolve_draw_pool
+
+        if resolve_draw_pool(settings, text):
+            return True
+        token = text.split(maxsplit=1)[0]
+        if match_game_signin(settings, token, include_disabled=True):
+            return True
+        if text.startswith(("/", "／")) or getattr(event, "is_at_or_wake_command", False):
+            dynamic_command = self._match_signin_dynamic_command(event, text.lstrip("/／"))
+            return bool(dynamic_command and dynamic_command[0] in {"bind", "disabled_bind"})
+        return False
 
     def _active_rcon_command_sender(self, event: AstrMessageEvent) -> tuple[str, str]:
         """Resolve a RCON sender without requiring QQ group-management auth."""
@@ -4448,7 +4538,6 @@ class MyPlugin(Star):
             or not self._rcon_authorized(group)
             or not self._portal_execution_client_allowed()
             or not self._event_allows_primary_group_bot(event, group)
-            or not self._is_group_powered_on(event)
         ):
             return "", ""
         return group, user
@@ -4554,6 +4643,8 @@ class MyPlugin(Star):
     def _should_send_expired_auth_prompt(self, event) -> bool:
         """Rate-limit the private notice for an expired, still-powered group."""
         message = (event.message_str or "").strip()
+        if self._is_rcon_message(event, message):
+            return False
         if not message.startswith("/") or not message.lstrip("/").strip():
             return False
 
@@ -8475,7 +8566,7 @@ class MyPlugin(Star):
             if self._is_rcon_auth_activation_command(message):
                 return True
             if self._is_rcon_message(event, message):
-                return self._rcon_authorized(group_id) and self._is_group_powered_on(event)
+                return self._rcon_authorized(group_id)
             return self._can_send_group_message(group_id)
         return not self._is_group_event(event)
 
@@ -8492,7 +8583,8 @@ class MyPlugin(Star):
         if not message.startswith("/") or not message.lstrip("/").strip():
             return False
         if (
-            self._is_auth_command(message)
+            self._is_rcon_message(event, message)
+            or self._is_auth_command(message)
             or self._is_power_command(message)
             or self._is_entertainment_control_command(message)
         ):
@@ -12101,7 +12193,10 @@ class MyPlugin(Star):
         """Prevent framework-managed replies from bypassing the outbound gate."""
         if not self._is_group_event(event):
             return
-        if not self._event_allows_primary_group_bot(event):
+        is_rcon = self._is_rcon_message(event)
+        if not self._event_allows_primary_group_bot(event) or (
+            is_rcon and not self._can_send_event_message(event)
+        ):
             try:
                 event.clear_result()
             except AttributeError:
@@ -12109,6 +12204,8 @@ class MyPlugin(Star):
                 if result is not None and hasattr(result, "chain"):
                     result.chain.clear()
             event.stop_event()
+            return
+        if is_rcon:
             return
         if self._is_controlled_group_response(event) or self._can_send_event_message(event):
             return
@@ -12160,7 +12257,7 @@ class MyPlugin(Star):
             is_group = bool(source_group_id)
             if source_is_group_event and (
                 not source_group_id
-                or not self._can_send_group_message(source_group_id)
+                or not self._can_send_event_message(event)
             ) and not self._is_controlled_group_response(event):
                 try:
                     event.clear_result()
@@ -12168,7 +12265,12 @@ class MyPlugin(Star):
                     pass
                 event.stop_event()
                 return
-
+            # Group-management recall settings must not intercept RCON replies.
+            if is_group and (
+                self._is_rcon_message(event)
+                or self._is_rcon_auth_activation_command(self._get_event_message_text(event))
+            ):
+                return
             group_id = source_group_id
             if not group_id or group_id == "None":
                 # 私聊场景
@@ -12234,7 +12336,7 @@ class MyPlugin(Star):
             try:
                 if is_group:
                     if (
-                        not self._can_send_group_message(session_id)
+                        not self._can_send_event_message(event)
                         and not self._is_controlled_group_response(event)
                     ):
                         return
@@ -13340,8 +13442,7 @@ class MyPlugin(Star):
                 calculator.image_pending(scope, token)
                 and self._portal_execution_client_allowed()
                 and self._event_allows_primary_group_bot(event, scope[2])
-                and self._check_group_authorized(event)
-                and self._is_group_powered_on(event)
+                and self._rcon_authorized(scope[2])
                 and get_group_feature_detail(scope[2], "bunker_calculator", self.config).get("enabled", True)
                 and get_group_feature_detail(scope[2], "bunker_calculator", self.config).get("image_enabled", True)
             )
@@ -15032,7 +15133,7 @@ class MyPlugin(Star):
         if sub_type == "leave":
             try:
                 signin_detail = self._get_signin_policy(group_id)
-                if bool(signin_detail.get("unbind_steam_on_leave", False)):
+                if self._rcon_authorized(group_id) and signin_detail.get("unbind_steam_on_leave", False):
                     removed_binding = unbind_steam_id(group_id, user_id)
                     if removed_binding.get("success"):
                         logger.info(
@@ -17260,7 +17361,7 @@ class MyPlugin(Star):
         binding = self._steam_binding_match(event, message)
         if (
             not binding
-            and not message.startswith("/")
+            and not message.startswith(("/", "／"))
             and not getattr(event, "is_at_or_wake_command", False)
         ):
             return None
@@ -17270,7 +17371,7 @@ class MyPlugin(Star):
             return None
         # AstrBot can strip the wake prefix before delivering message_str.
         original = str(getattr(event.message_obj, "message_str", "") or "").strip()
-        if command.startswith("/") or original.startswith("/"):
+        if command.startswith(("/", "／")) or original.startswith(("/", "／")):
             return route if self._is_slash_prefix_allowed(event) else None
         return route if route[0] in {"bind", "disabled_bind"} else None
 
@@ -17322,7 +17423,7 @@ class MyPlugin(Star):
         group_id = self._get_group_id_from_event(event)
         if not group_id:
             return None
-        text = str(command_text or "").strip().lstrip("/")
+        text = str(command_text or "").strip().lstrip("/／")
         if not text:
             return None
         # ``/绑定id`` and ``/id绑定`` belong to the SCUM server binding
@@ -20151,9 +20252,7 @@ class MyPlugin(Star):
     async def rcon_commands(self, event: AstrMessageEvent):
         message = self._get_event_message_text(event)
         group_id = self._get_group_id_from_event(event)
-        settings = {}
-        if group_id:
-            settings = get_group_feature_detail(group_id, "rcon", self.config) or {}
+        settings = self._rcon_settings(group_id) if group_id else {}
         from .scum.rcon_draw import resolve_draw_pool
 
         draw_pool_id = resolve_draw_pool(settings, message)
@@ -20162,7 +20261,7 @@ class MyPlugin(Star):
             parts = message.split(maxsplit=1)
             if not parts or not group_id or len(parts[0].lstrip("/／")) > 32:
                 return
-            if not match_game_signin(settings, parts[0]):
+            if not match_game_signin(settings, parts[0], include_disabled=True):
                 return
             command = "rcon_signin"
         if not self._rcon_authorized(group_id, settings):
@@ -20181,22 +20280,24 @@ class MyPlugin(Star):
         if gift_command:
             stock = get_group_feature_detail(group, "gift_stock", self.config) or {}
             owner = stock.get("shop_client")
-            if not owner:
-                return
-            local_id = getattr(getattr(self, "_portal_sync_client", None), "client_id", "")
-            if not local_id:
-                from .qqadmin.web_sync import _persistent_client_id
-                local_id = _persistent_client_id()
-            if owner != local_id:
-                return
+            if owner:
+                local_id = getattr(getattr(self, "_portal_sync_client", None), "client_id", "")
+                if not local_id:
+                    from .qqadmin.web_sync import _persistent_client_id
+                    local_id = _persistent_client_id()
+                if owner != local_id:
+                    return
         if not self._claim_group_event_action(event, "gift_purchase" if gift_command else "rcon", claim):
             event.stop_event()
             return
         diagnostic = ""
         try:
-            reply = await self._execute_rcon_command(
-                event, group, user, command, message, draw_pool_id=draw_pool_id
-            )
+            if gift_command and not owner:
+                reply = "本群尚未配置礼品卡执行端，请联系管理员。"
+            else:
+                reply = await self._execute_rcon_command(
+                    event, group, user, command, message, draw_pool_id=draw_pool_id
+                )
         except RconError as exc:
             diagnostic = f" | 接口错误 {exc}"
             reply = exc.user_message()
@@ -20208,6 +20309,9 @@ class MyPlugin(Star):
                 type(exc).__name__,
             )
             reply = "RCON 处理失败，请联系管理员核对服务器状态。"
+        if not self._rcon_authorized(group):
+            event.stop_event()
+            return
         parts = message.split()
         target = user
         detail = ""
@@ -20285,6 +20389,10 @@ class MyPlugin(Star):
     ):
         from .qqadmin.audit import get_pending_verification
 
+        async def send_private(text):
+            if not self._rcon_authorized(group):
+                return False
+            return await self._send_private_text(event, user, text, report=False, allow_legacy=False)
         if command == "redeem":
             return "请按购买后机器人私聊发送的使用说明操作。"
         if get_pending_verification(group, user):
@@ -20301,12 +20409,9 @@ class MyPlugin(Star):
                 return "用法：/奖池" if command == "draw_list" else "用法：/领取抽奖奖品"
             from .scum.rcon_draw import claim_prize, list_pools
 
-            async def send_private(text):
-                return await self._send_private_text(event, user, text, report=False, allow_legacy=False)
-
             if command == "draw_list":
                 settings = get_group_feature_detail(group, "rcon", self.config) or {}
-                return list_pools(settings)
+                return await asyncio.to_thread(list_pools, settings, group)
             return await claim_prize(group, user, send_private)
         if command in {"receipt", "adjust", "build"} and not await self._is_admin_or_owner_async(
             event, required_sub_admin_permission="rcon"
@@ -20333,12 +20438,9 @@ class MyPlugin(Star):
                     raise RconError("礼品卡执行端已变更，请稍后重试。")
                 return current.get("products", {}).get(name)
 
-            async def send_card(text):
-                return await self._send_private_text(event, user, text, report=False, allow_legacy=False)
-
             try:
                 return await purchase(channel, group, user, steam, self._get_event_message_id(event),
-                                      name, products.get(name), send_card, redelivery_only=redelivery_only,
+                                      name, products.get(name), send_private, redelivery_only=redelivery_only,
                                       current_product=current_product)
             finally:
                 self._on_local_runtime_changed(str(group))
@@ -20356,8 +20458,6 @@ class MyPlugin(Star):
                 return "该游戏签到方案已停用或指令已修改。"
             if len(parts) != 1:
                 return f"用法：/{parts[0].lstrip('/／')}"
-            if not await self._check_feature_permission_async(event, "stats", "use", required_sub_admin_permission="stats"):
-                return "当前签到权限不足。"
             return await self._rcon_game_signin(channel, group, user, *matched)
         if command == "rcon_draw":
             if len(parts) != 1:
@@ -20379,9 +20479,6 @@ class MyPlugin(Star):
             if not steam:
                 return f"请先私聊机器人发送 /绑定SteamID {group} 17位SteamID。"
             from .scum.rcon_draw import draw
-
-            async def send_private(text):
-                return await self._send_private_text(event, user, text, report=False, allow_legacy=False)
 
             return await draw(
                 channel,
@@ -20458,7 +20555,11 @@ class MyPlugin(Star):
 
     def _force_steam_game_name_enabled(self, group_id: str) -> bool:
         stats = get_group_feature_detail(group_id, "stats", self.config) or {}
-        return isinstance(stats, dict) and stats.get("force_steam_game_name") is True
+        return (
+            isinstance(stats, dict)
+            and stats.get("force_steam_game_name") is True
+            and self._rcon_authorized(group_id)
+        )
 
     def _steam_group_card_text(self, group_id: str, user_id: str, game_name: str) -> str:
         """Shorten the display name only, before applying the group prefix."""
@@ -20499,7 +20600,7 @@ class MyPlugin(Star):
     ) -> str:
         """Return the actual QQ card on success, including any prefix."""
         card = self._steam_group_card_text(group_id, user_id, game_name)
-        if not card:
+        if not card or not self._rcon_authorized(group_id):
             return ""
         try:
             client = bot if callable(getattr(bot, "call_action", None)) else None
@@ -20919,8 +21020,8 @@ class MyPlugin(Star):
                 reply = "本群已关闭斜杠前缀，请去掉 / 后重新发送。"
             elif unbind:
                 target, args = self._signin_target(event)
-                if not self.enable_binding or not await self._can_manage_signins(event):
-                    reply = "解绑需要开启绑定功能并拥有本群签到管理权限。"
+                if not self.enable_binding or not await self._is_admin_or_owner_async(event, "rcon"):
+                    reply = "解绑需要开启绑定功能并拥有本群 RCON 管理权限。"
                 elif not target or args:
                     reply = "用法：/解绑SteamID QQ号或SteamID"
                 else:
@@ -20950,8 +21051,8 @@ class MyPlugin(Star):
 
         if not self.enable_binding:
             return "SteamID 绑定功能已关闭，请联系机器人主人。"
-        if not await self._can_manage_signins(event):
-            return "查看绑定列表需要签到管理权限。发送 /我的绑定 可查询自己的绑定。"
+        if not await self._is_admin_or_owner_async(event, "rcon"):
+            return "查看绑定列表需要 RCON 管理权限。发送 /我的绑定 可查询自己的绑定。"
         page_size = 15
         if re.fullmatch(r"[1-9][0-9]{4,11}", argument):
             row = get_steam_binding(group, user_id=argument)
@@ -21061,13 +21162,8 @@ class MyPlugin(Star):
                 )
                 return
             submitted_value = parts[1]
-            if (
-                not self._portal_execution_client_allowed()
-                or not self._rcon_group_powered_on(group_id)
-            ):
-                yield self._yield_plain(
-                    event, "该群未启用机器人服务或你填写的群号无效，无法私聊绑定。"
-                )
+            if not self._portal_execution_client_allowed():
+                event.stop_event()
                 return
             try:
                 client = self._get_event_action_client(event, group_id)
@@ -21103,6 +21199,9 @@ class MyPlugin(Star):
                     event, "无法确认你是该群成员；请确认群号正确且机器人已在群内。"
                 )
                 return
+        if not self._rcon_authorized(group_id):
+            event.stop_event()
+            return
         policy = self._get_signin_policy(group_id)
         if not private_binding:
             from .qqadmin.audit import get_pending_verification
@@ -21141,12 +21240,6 @@ class MyPlugin(Star):
                     f"本群仅支持私聊绑定。请私聊机器人发送：/绑定SteamID {group_id} <17位SteamID64>",
                 )
                 return
-            if not await self._check_feature_permission_async(
-                event, "stats", "use", required_sub_admin_permission="stats"
-            ):
-                self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, "权限不足")
-                yield self._yield_plain(event, "当前签到权限不足，无法绑定 SteamID。")
-                return
             parts = submitted_value.split()
             if len(parts) == 2 and parts[0] == group_id:
                 submitted_value = parts[1]
@@ -21175,6 +21268,9 @@ class MyPlugin(Star):
         game_name = ""
         if channel.enabled:
             validation = await self._validate_group_steam_id(group_id, submitted_value)
+            if not self._rcon_authorized(group_id):
+                event.stop_event()
+                return
             if not validation["success"]:
                 self._log_player_action(group_id, user_id, "绑定SteamID未完成", user_id, validation["code"])
                 template = {
@@ -21361,6 +21457,11 @@ class MyPlugin(Star):
         else:
             page = int(args[0]) if args else 1
             rows = get_recent_signin_records(group, user_id=target)
+            if not self._rcon_authorized(group):
+                rows = [
+                    row for row in rows if row.get("backend") != "rcon"
+                    and not str(row.get("profile_id", "")).startswith("~rcon")
+                ]
             pages = (len(rows) + 9) // 10
             if not rows:
                 reply = f"QQ {target} 暂无签到记录。"
@@ -21405,6 +21506,9 @@ class MyPlugin(Star):
         profile_id = args[1] if len(args) == 2 else None
         if profile_id == "默认":
             profile_id = ""
+        if profile_id and profile_id.startswith("~rcon") and not self._rcon_authorized(group):
+            event.stop_event()
+            return
         if not await self._can_manage_signins(event):
             reply = "重置签到需要本群管理员或获签到管理授权的分群管理员。"
         elif (
@@ -21420,6 +21524,7 @@ class MyPlugin(Star):
                 target,
                 sign_date,
                 profile_id=profile_id,
+                allow_rcon=self._rcon_authorized(group),
                 remove_reward=not keep_reward,
             )
             success = result["success"]
@@ -22660,7 +22765,7 @@ class MyPlugin(Star):
             or self._rcon(group_id).settings != channel.settings
             or not self._force_steam_game_name_enabled(group_id)
             or not self._portal_execution_client_allowed()
-            or not self._can_send_group_message(group_id)
+            or not self._rcon_authorized(group_id)
         ):
             return ""
         if current.get("user_name") != game_name:
@@ -22702,7 +22807,7 @@ class MyPlugin(Star):
         force_game_name = bool(
             binding.get("steam_id")
         ) and self._force_steam_game_name_enabled(group_id)
-        if not config_bool(detail.get("enabled"), True):
+        if not self._can_send_group_message(group_id) or not config_bool(detail.get("enabled"), True):
             if not force_game_name:
                 return
             detail = {}
@@ -28105,12 +28210,15 @@ class MyPlugin(Star):
             event.stop_event()
             return
 
-        is_owner = self._is_owner(event)
-        is_whitelist_group = self._is_in_whitelist(self._get_group_id_from_event(event))
-        # RCON handlers run first. Only custom SteamID bindings still need
-        # routing here, and their grant must never unlock group commands.
+        # Keep all RCON routes outside the group-management license and power gates.
         if self._is_rcon_message(event, message):
             if self._active_rcon_command_sender(event)[0]:
+                request = self._bunker_request(event, message)
+                if request:
+                    async for result in self._handle_bunker_request(event, request):
+                        yield result
+                    event.stop_event()
+                    return
                 route = self._signin_message_route(event, message)
                 if route and route[0] in {"bind", "disabled_bind"}:
                     async for result in self._dispatch_signin_route(event, route):
@@ -28118,6 +28226,14 @@ class MyPlugin(Star):
                     return
             event.stop_event()
             return
+        # Steam name enforcement also runs for a group with only an RCON card.
+        if group_id and self._force_steam_game_name_enabled(group_id) and not self._can_send_group_message(group_id):
+            sender_id = self._get_sender_id_from_event(event)
+            account_id = self._get_event_self_id(event)
+            if sender_id and sender_id != account_id:
+                self._schedule_member_identity_policy(group_id, sender_id, account_id, event=event)
+        is_owner = self._is_owner(event)
+        is_whitelist_group = self._is_in_whitelist(self._get_group_id_from_event(event))
         # 卡密激活必须能在未授权群完成，并会在事务提交后自动开机。
         # 其余命令中，授权只豁免主人授权管理命令；主人执行普通群管
         # 指令时仍然必须满足当前群的授权和开机状态。
@@ -28201,67 +28317,6 @@ class MyPlugin(Star):
                 yield result
             event.stop_event()
             return
-
-        bunker_images = []
-        try:
-            from astrbot.core.message.components import Image, Plain
-            bunker_components = event.get_messages()
-            bunker_images = [component for component in bunker_components if isinstance(component, Image)]
-            if bunker_images:
-                bunker_plain = "".join(component.text for component in bunker_components if isinstance(component, Plain)).strip().lstrip("/")
-                if bunker_plain.split(maxsplit=1) and bunker_plain.split(maxsplit=1)[0] in {"地堡计算", "地堡计算器"}:
-                    cmd = bunker_plain
-        except Exception:
-            pass
-        bunker_parts = cmd.split(maxsplit=1)
-        calculator = getattr(self, "_bunker_calculator_chat", None)
-        bunker_scope = (
-            self._get_event_platform_id(event), self._get_event_self_id(event),
-            group_id, self._get_sender_id_from_event(event),
-        )
-        bunker_requested = bool(bunker_parts and bunker_parts[0] in {"地堡计算", "地堡计算器"})
-        if bunker_requested or calculator is not None and (calculator.accepts(bunker_scope, cmd) or bunker_images and calculator.pending(bunker_scope)):
-            from .qqadmin.audit import get_pending_verification
-            if get_pending_verification(group_id, bunker_scope[3]):
-                if calculator is not None:
-                    calculator.clear(bunker_scope)
-                if bunker_requested:
-                    yield self._yield_plain(event, "请先完成入群验证，再使用地堡计算。")
-                    event.stop_event()
-                return
-            if not self._claim_group_event_action(event, "bunker_calculator", cmd):
-                event.stop_event()
-                return
-            settings = get_group_feature_detail(group_id, "bunker_calculator", self.config)
-            if not settings.get("enabled", True):
-                if calculator is not None:
-                    calculator.clear(bunker_scope)
-                active = getattr(self, "_bunker_vision_tasks", {}).pop(bunker_scope, None)
-                if active is not None:
-                    active.cancel()
-                if bunker_requested:
-                    yield self._yield_plain(event, "本群地堡计算器已关闭。")
-                    event.stop_event()
-                    return
-            else:
-                if calculator is None:
-                    from .bunker_calculator import BunkerCalculatorChat
-                    calculator = BunkerCalculatorChat()
-                    self._bunker_calculator_chat = calculator
-                if bunker_images:
-                    if not calculator.pending(bunker_scope):
-                        calculator.handle(bunker_scope, "地堡计算")
-                    answer = self._start_bunker_image(event, bunker_scope, bunker_images, settings)
-                else:
-                    answer = calculator.handle(bunker_scope, cmd)
-                    if bunker_requested or cmd in {"重来", "重新计算"} or not calculator.pending(bunker_scope):
-                        active = getattr(self, "_bunker_vision_tasks", {}).pop(bunker_scope, None)
-                        if active is not None:
-                            active.cancel()
-                if answer is not None:
-                    yield self._yield_plain(event, answer)
-                    event.stop_event()
-                    return
 
         # ==================== 步骤1.5: SCUM 动态命令 ====================
         # 查询命令名称可由 Linux 网页按分群修改。装饰器命令只能在

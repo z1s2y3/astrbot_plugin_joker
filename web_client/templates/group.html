@@ -3,6 +3,7 @@
 {% block title %}{{ group_display_name|default('群 ' ~ group_id) }} · {{ portal_name }}{% endblock %}
 {% set managed_feature_keys = ("reply", "player_reply", "timed_message", "sub_admin") %}
 {% set directory = group_navigation(features, can_view_console, clone_sources) %}
+{% if rcon_only %}{% set directory = directory|selectattr(0, 'equalto', 'rcon-data')|list %}{% endif %}
 {% set group_records = [('group-message-history', '聊天记录'), ('member-management', '成员管理'), ('blacklist-data', '黑名单记录'), ('runtime-data', '群管运行记录')] %}
 {# Keep primary controls visible. Each folded section remains part of the same form. #}
 {% set setting_groups = {
@@ -254,8 +255,10 @@
 <div class="license-warning"><strong>{{ sync.badge }}</strong><span>{{ sync.detail }}</span></div>
 {% endif %}
 
-{% if not can_edit %}
-<div class="license-warning"><strong>当前配置只读</strong><span>{{ edit_block_reason|default('授权无效或已过期，请激活新卡密或由主人续期。') }}</span></div>
+{% if rcon_only %}
+<div class="license-warning neutral"><strong>RCON 已授权</strong><span>可管理本群的服务器连接、游戏奖励和玩家绑定。</span></div>
+{% elif not can_edit %}
+<div class="license-warning"><strong>群管配置只读</strong><span>{{ edit_block_reason|default('授权无效或已过期，请激活新卡密或由主人续期。') }}</span></div>
 {% elif not powered_on %}
 <div class="license-warning neutral"><strong>当前已关机</strong><span>配置可保存，机器人关机期间不执行群管功能。</span></div>
 {% elif not sync.online and request.app.state.settings.data_mode == 'remote' %}
@@ -702,6 +705,10 @@
 
 {% include '_group_ai_reply.html' %}
 {% for item in features if item.spec.key not in managed_feature_keys and item.spec.key not in ('entertainment', 'ai_reply') %}
+    {% if item.spec.key in ('rcon', 'gift_stock', 'bunker_calculator') %}
+      {% set can_edit = can_edit_rcon %}
+      {% set edit_block_reason = rcon_block_reason %}
+    {% endif %}
     <article class="feature-card group-section-panel group-settings-panel" id="feature-{{ item.spec.key }}" data-group-section-panel="feature-{{ item.spec.key }}">
       {% if item.spec.key != 'gift_stock' %}
       <div class="feature-title">
@@ -712,15 +719,15 @@
       </div>
       {% if item.spec.key == 'rcon' %}
       <div class="rcon-authorization-banner">
-        <span class="pill{% if item['values'].get('authorized') %} active{% endif %}">{{ 'RCON 已授权' if item['values'].get('authorized') else 'RCON 未授权' }}</span>
-        <p>{% if item['values'].get('authorized') %}本群已开通独立 RCON 授权。{% else %}网页端未直接授权。已在机器人端激活的 RCON 授权码按其有效期生效。{% endif %}</p>
+        <span class="pill{% if can_edit_rcon %} active{% endif %}">{{ 'RCON 已授权' if can_edit_rcon else 'RCON 未授权' }}</span>
+        <p>{% if item['values'].get('authorized') %}本群已开通网页直接授权。{% elif can_edit_rcon %}本群已激活 RCON 授权码。{% else %}{{ rcon_block_reason }}{% endif %}</p>
         {% if current_user.is_admin %}
         <form method="post" action="/admin/groups/{{ group_id }}/rcon-authorization" data-no-draft>
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="authorized" value="{{ '0' if item['values'].get('authorized') else '1' }}">
-          <button class="button {{ 'danger' if item['values'].get('authorized') else 'primary' }} small" type="submit">{{ '关闭 RCON 授权' if item['values'].get('authorized') else '开通 RCON 授权' }}</button>
+          <button class="button {{ 'danger' if item['values'].get('authorized') else 'primary' }} small" type="submit">{{ '关闭网页直接授权' if item['values'].get('authorized') else '开通网页直接授权' }}</button>
         </form>
-        {% else %}<small>请联系站点管理员开通本群 RCON 授权。</small>{% endif %}
+        {% endif %}
       </div>
       {% endif %}
       {% endif %}
@@ -987,7 +994,7 @@
         <fieldset {% if not can_edit %}disabled{% endif %}><div class="inline-edit-heading"><div><strong>QQ {{ admin.user_id }}</strong><small>权限只对当前分群生效。</small></div></div><div class="permission-picker compact-permission-picker" role="group" aria-label="QQ {{ admin.user_id }} 的权限"><div>{% for permission, label in group_permissions %}<label class="checkbox-box"><input type="checkbox" name="permissions" value="{{ permission }}" {% if permission in (admin.permissions or []) %}checked{% endif %}> {{ label }}</label>{% endfor %}</div></div><div class="form-submit-row"><small>只保存这一位管理员的权限。</small><button class="button secondary small" type="submit">保存权限</button></div></fieldset>
       </form>
 
-      <form method="post" action="{{ group_prefix }}/{{ group_id }}/sub-admins/{{ admin.user_id }}/delete" class="inline-delete-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button danger small" {% if not can_edit %}disabled{% endif %}>删除管理员</button></form>
+      <form method="post" action="{{ group_prefix }}/{{ group_id }}/sub-admins/{{ admin.user_id }}/delete" class="inline-delete-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button danger small" {% if not can_edit %}disabled{% endif %}>移除群管权限</button></form>
     </article>
   {% else %}<div class="empty-state compact">暂无分群管理员</div>{% endfor %}
   </div>
@@ -995,16 +1002,25 @@
 
 <section class="panel management-panel group-section-panel" id="rcon-permissions" data-group-section-panel="rcon-permissions">
   <div class="section-heading"><div><h2>发放与查单权限</h2><p>选择可在本群管理游戏奖励的分群管理员。</p></div></div>
+  <form method="post" action="{{ group_prefix }}/{{ group_id }}/sub-admins" class="management-form" data-no-draft>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="permission_scope" value="rcon">
+    <input type="hidden" name="permissions" value="rcon">
+    <fieldset {% if not can_edit_rcon %}disabled{% endif %}>
+      <label>管理员 QQ 号<input name="user_id" inputmode="numeric" pattern="[0-9]{5,20}" maxlength="20" required></label>
+      <button class="button primary small" type="submit">授予 RCON 管理权限</button>
+    </fieldset>
+  </form>
   <div class="item-list" data-searchable-list data-page-size="10" data-search-placeholder="搜索管理员 QQ 号">
     {% for admin in sub_admins %}
     <form class="list-item" method="post" action="{{ group_prefix }}/{{ group_id }}/sub-admins" data-collection-item data-group-draft-form>
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="user_id" value="{{ admin.user_id }}"><input type="hidden" name="permission_scope" value="rcon">
-      <fieldset {% if not can_edit %}disabled{% endif %}>
+      <fieldset {% if not can_edit_rcon %}disabled{% endif %}>
         <label class="checkbox-box"><input type="checkbox" name="permissions" value="rcon" {% if 'rcon' in (admin.permissions or []) %}checked{% endif %}> QQ {{ admin.user_id }} 可发放奖励与查单</label>
         <button class="button secondary small" type="submit">保存权限</button>
       </fieldset>
     </form>
-    {% else %}<div class="empty-state compact">请先添加分群管理员。</div>{% endfor %}
+    {% else %}<div class="empty-state compact">暂无管理员。</div>{% endfor %}
   </div>
 </section>
 

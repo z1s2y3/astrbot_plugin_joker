@@ -9,6 +9,16 @@ from copy import deepcopy
 # remains available even on a freshly installed portal.
 UPDATE_LOG: tuple[dict[str, object], ...] = (
     {
+        "version": "1.11.559",
+        "date": "2026-12-26",
+        "title": "RCON 独立授权校验与抽奖扣费保护",
+        "items": (
+            "机器人处理 RCON 业务指令和发送回复时只核对本群 RCON 授权。群管未开通、已到期或关机时，已授权的 RCON 功能仍可使用。没有有效 RCON 授权时，业务指令静默跳过，不执行、不扣费、不写入消息缓存和操作记录。",
+            "网页支持登记已在群内激活的 RCON 授权码。服务器连接、SteamID 绑定、地堡计算、游戏签到、礼品卡、抽奖和发放权限统一使用独立授权。单独登记 RCON 的账号仅管理对应群的 RCON 功能。",
+            "抽奖在扣费前检查可用奖品、库存、中奖上限和概率。奖池列表显示空奖概率与每日上限。重复消息和扣款超时重试会复用原流水，私聊失败可在原群发送「领取抽奖奖品」补领。",
+        ),
+    },
+    {
         "version": "1.11.558",
         "date": "2026-12-26",
         "title": "RCON 独立授权、操作人 QQ 和抽奖管理",

@@ -99,6 +99,14 @@ def _secure_projection(config: object, previous: object = None, *, from_worker: 
         return projected
     previous_features = previous.get("features") if isinstance(previous, dict) else {}
     previous_features = previous_features if isinstance(previous_features, dict) else {}
+    previous_rcon = previous_features.get("rcon")
+    if from_worker and isinstance(previous_rcon, dict):
+        # The web grant belongs to the group, independently of a worker's card.
+        channel = features.get("rcon")
+        if not isinstance(channel, dict):
+            features["rcon"] = deepcopy(previous_rcon)
+        else:
+            channel["authorized"] = previous_rcon.get("authorized") is True
     previous_stock = previous_features.get("gift_stock")
     if from_worker and "gift_stock" not in features and isinstance(previous_stock, dict):
         # Older Windows clients omit this feature from their full snapshots and ACKs.
@@ -221,9 +229,13 @@ def apply_game_authorization_heartbeat(
         )
     )
     if row is None:
+        if state == "missing":
+            return
         row = GameAuthorization(group_id=normalized_group_id)
         db.add(row)
     else:
+        if row.client_id and row.client_id != normalized_client_id and state != "active":
+            return
         # Heartbeats arrive frequently and do not need a pessimistic read lock.
         # Avoid touching an unchanged row for every exchange; this keeps the
         # background heartbeat from competing with configuration writes.
@@ -300,8 +312,8 @@ def get_game_authorization_for_client(
 def get_game_authorization_status(db: Session, group_id: object) -> dict[str, Any]:
     """Return a safe, group-scoped game heartbeat view for the web UI.
 
-    The raw card and fingerprint never leave the local Windows plugin.  This
-    projection is intentionally read-only and is separate from ordinary QQ
+    The status excludes both the raw card and the worker fingerprint.
+    It is separate from ordinary QQ
     authorization so a database-only group can still show its game status.
     """
     normalized_group_id = str(group_id or "").strip()
@@ -3991,11 +4003,21 @@ def apply_bot_exchange(
                 continue
             _touch_liveness_if_stale(state, now)
         if has_game_auth and not (has_config or has_auth):
-            continue
+            if item["game_auth"].get("state") != "active" or not AUTH_CARD_FINGERPRINT_RE.fullmatch(
+                str(item["game_auth"].get("card_fingerprint") or "")
+            ):
+                apply_game_authorization_heartbeat(db, normalized_client_id, group_id, item["game_auth"])
+                continue
         # Re-read under the same row lock even when the heartbeat query above
         # already saw this group.  It keeps the decision to accept the local
         # projection and the pending-revision check atomic with a web save.
         snapshot = get_snapshot(db, group_id, for_update=True, with_config=has_config)
+        if has_game_auth and (
+            snapshot is None or not snapshot.client_id or snapshot.client_id == normalized_client_id
+        ):
+            apply_game_authorization_heartbeat(db, normalized_client_id, group_id, item["game_auth"])
+        if not (has_config or has_auth) and snapshot is not None:
+            continue
         incoming = (
             _secure_projection(
                 config,

@@ -549,6 +549,8 @@ def _project_root_value(key: str, value: Any) -> Any:
                         continue
                     item["sign_date"] = sign_date
                     item["profile_id"] = profile_id
+                    if raw.get("backend") == "rcon":
+                        item["backend"] = "rcon"
                     item["record_id"] = record_id
                     item["operator_id"] = operator
                     raw_remove_reward = raw.get("remove_reward", False)

@@ -235,12 +235,12 @@ def game_signin_plans(settings):
             yield RCON_SIGNIN_PROFILE + "-" + plan["id"], plan
 
 
-def match_game_signin(settings, token):
+def match_game_signin(settings, token, *, include_disabled=False):
     folded = token.lstrip("/／").casefold()
     if not folded or len(folded) > MAX_COMMAND_ALIAS_LENGTH:
         return None
     for scope, plan in game_signin_plans(settings):
-        if plan.get("rcon_signin") is not True:
+        if not include_disabled and plan.get("rcon_signin") is not True:
             continue
         command = plan.get("rcon_signin_command") or ("游戏签到" if scope == RCON_SIGNIN_PROFILE else "")
         if command and any(folded == alias.casefold() for alias in split_command_aliases(command, "游戏签到")):

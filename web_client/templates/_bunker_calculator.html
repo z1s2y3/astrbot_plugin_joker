@@ -2,6 +2,7 @@
   <p>群内发送 <code>地堡计算</code> 后发截图或手机照片，按返回行号操作。保留完整八行、右侧目标值，以及左侧 INPUT 或未拨动开关时的底部数字。</p><details class="bunker-manual-input"><summary>网页手动计算</summary>
   <form data-bunker-form method="post" action="{{ group_prefix }}/{{ group_id }}/bunker-calculator/calculate" data-no-draft>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <fieldset {% if not can_edit %}disabled{% endif %}>
     <div class="form-grid three">
       <label>初始数<input name="initial" inputmode="decimal" maxlength="15" required placeholder="10"></label>
       <label>A 列目标<input name="target_a" inputmode="decimal" maxlength="15" required placeholder="12"></label>
@@ -12,6 +13,7 @@
     </div>
     <small>支持 +、-、*、/（×、÷ 也可），只填数字按加法；空白按 +0。每行开关同时控制 A、B 两列，运算顺序以屏幕行顺序为准。</small>
     <div class="row-actions"><button class="button primary" type="submit">计算开关</button><button class="button secondary" type="reset">清空</button></div>
+    </fieldset>
     <div class="bunker-result" role="status" aria-live="polite" data-bunker-result hidden></div>
   </form>
   </details>
